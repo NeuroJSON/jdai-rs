@@ -651,6 +651,67 @@ pub fn parse_bytes(s: &[u8], o: &JsonReadOptions) -> Result<Value> {
     })
 }
 
+/// A JSON string, with its quotes and no trailing white space: `"` `"` escaped,
+/// a control as `\u00xx` (C++ `json_quote`, as the JSON-Mmap table writer uses
+/// it).
+pub fn quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    let mut run = 0usize;
+
+    for (k, c) in s.char_indices() {
+        let esc: Option<&str> = match c {
+            '"' => Some("\\\""),
+            '\\' => Some("\\\\"),
+            '\u{8}' => Some("\\b"),
+            '\u{c}' => Some("\\f"),
+            '\n' => Some("\\n"),
+            '\r' => Some("\\r"),
+            '\t' => Some("\\t"),
+            _ if c < '\u{20}' => Some(""),
+            _ => None,
+        };
+
+        let Some(esc) = esc else { continue };
+
+        out.push_str(&s[run..k]);
+        run = k + c.len_utf8();
+
+        if esc.is_empty() {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push_str(esc);
+        }
+    }
+
+    out.push_str(&s[run..]);
+    out.push('"');
+    out
+}
+
+/// The value at `s[at]`, ending by `end` (the bytes are not read past it);
+/// `at` is left past the value. C++ `parse_json(p, end, at, o)`.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] with the byte offset when the text is not JSON.
+pub fn parse_one_at(
+    s: &[u8],
+    end: usize,
+    at: usize,
+    o: &JsonReadOptions,
+) -> Result<(Value, usize)> {
+    let end = end.min(s.len());
+    let mut r = Reader {
+        s: &s[..end],
+        o,
+        depth: 0,
+    };
+    let mut at = at.min(end);
+    let v = r.value(&mut at)?;
+    Ok((v, at))
+}
+
 /// The writer.
 struct Writer<'a> {
     o: &'a JsonWriteOptions,

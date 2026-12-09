@@ -18,11 +18,17 @@
 //! - `before`, `after`: the insignificant bytes around it (white space in JSON,
 //!   the no-op `N` in BJData), room an in-place update may use
 //!
-//! This module is the table itself and the path syntax over a document; reading
-//! a table from a file and writing one with fixed-width numbers live with the
-//! file layer that uses them.
+//! This module also holds the table bytes themselves: [`table_bytes`] writes a
+//! table with fixed-width numbers (so its size does not depend on the values
+//! it holds, and an update can rewrite it in place), [`fast_table`] reads one
+//! straight into an [`MmapTable`] without building a [`Value`], and
+//! [`inline_table`] finds the table at the start of a mapped document.
 
+use crate::bjdata;
+use crate::bjwrite;
 use crate::dtype::DType;
+use crate::error::{Error, Result};
+use crate::json;
 use crate::value::Value;
 
 /// One locator of a [`MmapTable`]: the bytes of one value of a document.
@@ -324,6 +330,598 @@ pub fn mmap_steps(path: &str) -> Option<(u64, Vec<MmapStep>)> {
     Some((r, steps))
 }
 
+/// Payloads of top-level annotated arrays at least this large get their own
+/// locator (C++ `mmapi::kPayloadLocatorMin`).
+pub const PAYLOAD_LOCATOR_MIN: u64 = 4096;
+
+/// Whether a member name is a payload key worth a locator (C++
+/// `mmapi::payload_key`).
+pub fn payload_key(k: &str) -> bool {
+    k == "_ArrayZipData_" || k == "_ArrayData_"
+}
+
+/// The table's bytes, every locator number (and integer metadata) of fixed
+/// width: BJData int64 `L`, or JSON numbers padded with spaces to 20
+/// characters; one record per line in JSON. C++ `mmapi::table_bytes`.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] when a metadata value of the table is neither an
+/// integer nor a string.
+pub fn table_bytes(t: &MmapTable, j: bool) -> Result<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(b'[');
+
+    if j {
+        out.push(b'\n');
+    }
+
+    let mut first = true;
+
+    for (name, v) in &t.meta {
+        if !first && j {
+            out.extend_from_slice(b",\n");
+        }
+
+        first = false;
+        let fixed = v.is_integer();
+
+        if j {
+            out.push(b'[');
+            out.extend_from_slice(json::quote(name).as_bytes());
+            out.push(b',');
+
+            if fixed {
+                js_number(&mut out, v.as_u64()?);
+            } else {
+                out.extend_from_slice(
+                    json::dump(v, &json::JsonWriteOptions::default())?.as_bytes(),
+                );
+            }
+
+            out.push(b']');
+        } else {
+            out.push(b'[');
+            bj_string(&mut out, name);
+
+            if fixed {
+                bj_int64(&mut out, v.as_u64()?);
+            } else {
+                let b = bjwrite::dump(v, &bjwrite::WriteOptions::default())?;
+                out.extend_from_slice(&b);
+            }
+
+            out.push(b']');
+        }
+    }
+
+    for e in &t.entries {
+        if !first && j {
+            out.extend_from_slice(b",\n");
+        }
+
+        first = false;
+        let f = [e.start, e.length, e.before, e.after];
+
+        if j {
+            out.push(b'[');
+            out.extend_from_slice(json::quote(&e.path).as_bytes());
+            out.extend_from_slice(b",[");
+
+            for (k, &x) in f.iter().enumerate() {
+                if k != 0 {
+                    out.push(b',');
+                }
+
+                js_number(&mut out, x);
+            }
+
+            out.extend_from_slice(b"]]");
+        } else {
+            out.push(b'[');
+            bj_string(&mut out, &e.path);
+            out.push(b'[');
+
+            for &x in f.iter() {
+                bj_int64(&mut out, x);
+            }
+
+            out.extend_from_slice(b"]]");
+        }
+    }
+
+    if j {
+        out.push(b'\n');
+    }
+
+    out.push(b']');
+    Ok(out)
+}
+
+/// A BJData int64 (`L`, little-endian) of `v`.
+fn bj_int64(out: &mut Vec<u8>, v: u64) {
+    out.push(b'L');
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+/// A BJData string.
+fn bj_string(out: &mut Vec<u8>, s: &str) {
+    // a string always encodes, and the bytes are ASCII or UTF-8
+    let b = bjwrite::dump(&Value::string(s), &bjwrite::WriteOptions::default()).unwrap_or_default();
+    out.extend_from_slice(&b);
+}
+
+/// The digits of the largest uint64.
+const JSON_WIDTH: usize = 20;
+
+/// A JSON integer, padded with spaces to [`JSON_WIDTH`] characters.
+fn js_number(out: &mut Vec<u8>, v: u64) {
+    let d = v.to_string();
+    out.extend_from_slice(d.as_bytes());
+
+    for _ in d.len().min(JSON_WIDTH)..JSON_WIDTH {
+        out.push(b' ');
+    }
+}
+
+/// The reader of [`fast_table`]: every step false on anything unexpected.
+struct TableScan<'a> {
+    p: &'a [u8],
+    n: usize,
+    at: usize,
+    json: bool,
+}
+
+impl<'a> TableScan<'a> {
+    fn skip(&mut self) {
+        if self.json {
+            while self.at < self.n && matches!(self.p[self.at], b' ' | b'\n' | b'\r' | b'\t') {
+                self.at += 1;
+            }
+        } else {
+            while self.at < self.n && self.p[self.at] == b'N' {
+                self.at += 1;
+            }
+        }
+    }
+
+    fn lit(&mut self, c: u8) -> bool {
+        self.skip();
+
+        if self.at < self.n && self.p[self.at] == c {
+            self.at += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn peek(&mut self, c: u8) -> bool {
+        self.skip();
+        self.at < self.n && self.p[self.at] == c
+    }
+
+    /// A BJData integer of marker `m` (little-endian).
+    fn bj_int(&mut self, m: u8, v: &mut i64, neg: &mut bool) -> bool {
+        const SIZES: [usize; 8] = [1, 1, 2, 2, 4, 4, 8, 8];
+        const MARKS: [u8; 8] = [b'i', b'U', b'I', b'u', b'l', b'm', b'L', b'M'];
+        let mut k = 0;
+
+        while k < 8 && MARKS[k] != m {
+            k += 1;
+        }
+
+        if k == 8 || self.at + SIZES[k] > self.n {
+            return false;
+        }
+
+        let mut u: u64 = 0;
+
+        for b in 0..SIZES[k] {
+            u |= (self.p[self.at + b] as u64) << (8 * b);
+        }
+
+        self.at += SIZES[k];
+        let is_signed = k % 2 == 0;
+        let bits = 8 * SIZES[k];
+
+        if is_signed && bits < 64 && (u >> (bits - 1)) & 1 == 1 {
+            *v = (u | !0u64 << bits) as i64;
+        } else {
+            *v = u as i64;
+        }
+
+        *neg = is_signed && *v < 0;
+        true
+    }
+
+    fn uint(&mut self, out: &mut u64) -> bool {
+        self.skip();
+
+        if self.at >= self.n {
+            return false;
+        }
+
+        if self.json {
+            let a = self.at;
+            let mut v: u64 = 0;
+
+            while self.at < self.n && self.p[self.at].is_ascii_digit() && self.at - a < JSON_WIDTH {
+                v = v * 10 + (self.p[self.at] - b'0') as u64;
+                self.at += 1;
+            }
+
+            if self.at == a
+                || (self.at < self.n
+                    && (matches!(self.p[self.at], b'.' | b'e' | b'E')
+                        || self.p[self.at].is_ascii_digit()))
+            {
+                return false;
+            }
+
+            *out = v;
+            return true;
+        }
+
+        let mut v: i64 = 0;
+        let mut neg = false;
+
+        if self.at >= self.n {
+            return false;
+        }
+
+        let m = self.p[self.at];
+        self.at += 1;
+
+        if !self.bj_int(m, &mut v, &mut neg) || neg {
+            return false;
+        }
+
+        *out = v as u64;
+        true
+    }
+
+    fn str(&mut self, s: &mut String) -> bool {
+        let mut q = String::new();
+
+        if !self.view(&mut q) {
+            return false;
+        }
+
+        *s = q;
+        true
+    }
+
+    /// A string where it lies in the input (no copy).
+    fn view(&mut self, q: &mut String) -> bool {
+        self.skip();
+
+        if self.at >= self.n {
+            return false;
+        }
+
+        if self.json {
+            if self.p[self.at] != b'"' {
+                return false;
+            }
+
+            self.at += 1; // past the opening quote
+            let a = self.at;
+
+            while self.at < self.n && self.p[self.at] != b'"' {
+                if self.p[self.at] == b'\\' || self.p[self.at] < 0x20 {
+                    return false; // escapes: the general parser
+                }
+
+                self.at += 1;
+            }
+
+            if self.at >= self.n {
+                return false;
+            }
+
+            *q = String::from_utf8_lossy(&self.p[a..self.at]).into_owned();
+            self.at += 1;
+            return true;
+        }
+
+        if self.p[self.at] == b'C' && self.at + 1 < self.n {
+            // a one-character string ("$")
+            *q = String::from_utf8_lossy(&self.p[self.at + 1..self.at + 2]).into_owned();
+            self.at += 2;
+            return true;
+        }
+
+        if self.p[self.at] != b'S' {
+            return false;
+        }
+
+        self.at += 1;
+
+        if self.at >= self.n {
+            return false;
+        }
+
+        let m = self.p[self.at];
+        self.at += 1;
+        let mut l64: i64 = 0;
+        let mut neg = false;
+
+        if !self.bj_int(m, &mut l64, &mut neg) || neg || self.at + l64 as usize > self.n {
+            return false;
+        }
+
+        *q = String::from_utf8_lossy(&self.p[self.at..self.at + l64 as usize]).into_owned();
+        self.at += l64 as usize;
+        true
+    }
+}
+
+/// Whether a locator path is wanted: `$`, one of `want`, or a path holding one.
+fn wanted(q: &str, want: &[String]) -> bool {
+    if q == "$" {
+        return true;
+    }
+
+    for w in want {
+        if w.len() >= q.len()
+            && w.starts_with(q)
+            && (w.len() == q.len() || matches!(w.as_bytes()[q.len()], b'.' | b'['))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// A direct table at `p[at]` read straight into `t`, no [`Value`] built:
+/// records `[name, value]` with string or integer metadata and locators of 1
+/// to 4 integers (as jdai and jsonlab write them). `at` is left past the
+/// table. `want` (optional): keep only the locators of `$`, of these paths
+/// and of the paths holding them. C++ `mmapi::fast_table`.
+pub fn fast_table(
+    p: &[u8],
+    json: bool,
+    at: &mut usize,
+    t: &mut MmapTable,
+    want: Option<&[String]>,
+) -> bool {
+    let mut s = TableScan {
+        p,
+        n: p.len(),
+        at: *at,
+        json,
+    };
+    let mut out = MmapTable::default();
+    let mut versioned = false;
+
+    if !s.lit(b'[') {
+        return false;
+    }
+
+    let mut first = true;
+
+    loop {
+        if s.lit(b']') {
+            break;
+        }
+
+        if !first && json && !s.lit(b',') {
+            return false;
+        }
+
+        first = false;
+        let mut nq = String::new();
+
+        if !s.lit(b'[') || !s.view(&mut nq) || (json && !s.lit(b',')) {
+            return false;
+        }
+
+        if nq.starts_with('$') {
+            let mut f = [0u64; 4];
+            let mut k = 0;
+
+            if !s.lit(b'[') {
+                return false;
+            }
+
+            while !s.lit(b']') {
+                if k == 4 || (k != 0 && json && !s.lit(b',')) || !s.uint(&mut f[k]) {
+                    return false;
+                }
+
+                k += 1;
+            }
+
+            if let Some(want) = want {
+                if !wanted(&nq, want) {
+                    if !s.lit(b']') {
+                        return false;
+                    }
+
+                    continue; // not asked for
+                }
+            }
+
+            out.entries.push(MmapEntry {
+                path: nq,
+                start: f[0],
+                length: f[1],
+                before: f[2],
+                after: f[3],
+                fields: k,
+            });
+        } else {
+            let name = nq;
+            let mut sv = String::new();
+            let mut iv: u64 = 0;
+
+            if s.peek(b'"') || (!json && (s.peek(b'S') || s.peek(b'C'))) {
+                if !s.str(&mut sv) {
+                    return false;
+                }
+
+                versioned |= name == "MmapVersion";
+                out.meta.push((name, Value::string(sv)));
+            } else if s.uint(&mut iv) {
+                versioned |= name == "MmapVersion";
+                out.meta.push((name, Value::uinteger(iv, DType::UInt64)));
+            } else {
+                return false; // other metadata: the general parser
+            }
+        }
+
+        if !s.lit(b']') {
+            return false;
+        }
+    }
+
+    if out.entries.is_empty() && !versioned {
+        return false;
+    }
+
+    *t = out;
+    *at = s.at;
+    true
+}
+
+/// A table among the members of an object (the embedded form), up to `depth`
+/// levels down. C++ `mmapi::embedded_table`.
+pub fn embedded_table(v: &Value, depth: i32, t: &mut MmapTable) -> bool {
+    let members = match v.as_object() {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+
+    for (_, val) in members {
+        if val.is_array() {
+            if let Some(nt) = MmapTable::from_value(val) {
+                if !nt.entries.is_empty() {
+                    *t = nt;
+                    return true;
+                }
+            }
+        }
+    }
+
+    if depth > 1 {
+        for (_, val) in members {
+            if embedded_table(val, depth - 1, t) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// The inline table at the start of `p`: the first root itself (direct form),
+/// or a member of it up to two levels down when it is an object (embedded
+/// form: jsonlab's jsave puts it at `WorkspaceHeader._MMap_`); its table, and
+/// `docbase`, the offset of the byte after that first root (where locator
+/// positions count from). `embedded` (optional): set to whether it was
+/// embedded. C++ `mmapi::inline_table`.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] when the first root is not a table, or the bytes after
+/// the table are not a document.
+pub fn inline_table(
+    p: &[u8],
+    j: bool,
+    t: &mut MmapTable,
+    docbase: &mut usize,
+    embedded: Option<&mut bool>,
+) -> Result<()> {
+    let mut at = 0;
+
+    if j && p.len() >= 3 && &p[..3] == b"\xEF\xBB\xBF" {
+        at = 3;
+    }
+
+    // a table starts with "[[" (white space or no-op bytes aside) and a string
+    let mut q = at;
+
+    while q < p.len()
+        && (if j {
+            matches!(p[q], b' ' | b'\t' | b'\n' | b'\r')
+        } else {
+            p[q] == b'N'
+        })
+    {
+        q += 1;
+    }
+
+    if q + 2 >= p.len() || (p[q] != b'[' && p[q] != b'{') {
+        return Err(Error::bad("mmap: no inline table"));
+    }
+
+    let mut inside = false;
+    let mut first = Value::Null;
+    let mut fat = q;
+    let fast = p[q] == b'[' && fast_table(p, j, &mut fat, t, None);
+
+    if fast {
+        at = fat; // the common case: read without building a Value
+    } else if j {
+        let o = json::JsonReadOptions::default();
+        first = json::parse_one_at(p, p.len(), q, &o)?.0;
+    } else {
+        // the table is the only thing kept; the document after it is not parsed
+        let o = bjdata::ReadOptions::default();
+        first = bjdata::parse_at(&p[q..], &o)?.0;
+    }
+
+    if !fast {
+        if p[q] == b'[' {
+            match MmapTable::from_value(&first) {
+                Some(nt) => {
+                    *t = nt;
+                }
+                None => return Err(Error::bad("mmap: the first root is not a table")),
+            }
+        } else if embedded_table(&first, 2, t) {
+            inside = true;
+        } else {
+            return Err(Error::bad("mmap: no embedded table"));
+        }
+    }
+
+    // a table describes the document after it: nothing follows, nothing to describe
+    let mut rest = at;
+
+    while rest < p.len()
+        && (if j {
+            matches!(p[rest], b' ' | b'\t' | b'\n' | b'\r')
+        } else {
+            p[rest] == b'N'
+        })
+    {
+        rest += 1;
+    }
+
+    if rest >= p.len() {
+        return Err(Error::bad("mmap: the table has no document after it"));
+    }
+
+    if let Some(e) = embedded {
+        *e = inside;
+    }
+
+    // positions count from the byte after the table's last significant byte
+    let mut end = at;
+
+    if j {
+        while end > 0 && matches!(p[end - 1], b' ' | b'\t' | b'\n' | b'\r') {
+            end -= 1;
+        }
+    }
+
+    *docbase = end;
+    Ok(())
+}
+
 /// The value at a path in a document (root `0` only), or `None` when there is
 /// none.
 pub fn mmap_lookup<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
@@ -351,6 +949,21 @@ pub fn mmap_lookup<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
 mod tests {
     use super::*;
     use crate::value::{NdArray, Order};
+
+    /// Pad a string with spaces to at least `w` characters.
+    trait PadTo {
+        fn pad_to_width(&self, w: usize) -> String;
+    }
+
+    impl PadTo for str {
+        fn pad_to_width(&self, w: usize) -> String {
+            if self.len() >= w {
+                self.to_string()
+            } else {
+                format!("{}{}", self, " ".repeat(w - self.len()))
+            }
+        }
+    }
 
     fn u64_arr(v: &[u64]) -> Value {
         let mut b = Vec::with_capacity(v.len() * 8);
@@ -701,5 +1314,304 @@ mod tests {
         t.find_mut("$.a").unwrap().start = 9;
         assert_eq!(t.find("$.a").unwrap().start, 9);
         assert!(t.find_mut("$.z").is_none());
+    }
+
+    fn sample_table() -> MmapTable {
+        MmapTable {
+            meta: vec![
+                ("MmapVersion".to_string(), Value::string("0.5")),
+                (
+                    "ReferenceFileBytes".to_string(),
+                    Value::uinteger(1234, DType::UInt64),
+                ),
+            ],
+            entries: vec![
+                MmapEntry {
+                    path: "$".into(),
+                    start: 1,
+                    length: 100,
+                    before: 0,
+                    after: 0,
+                    fields: 2,
+                },
+                MmapEntry {
+                    path: "$.a".into(),
+                    start: 5,
+                    length: 10,
+                    before: 2,
+                    after: 1,
+                    fields: 4,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn table_bytes_writes_fixed_width_json() {
+        let t = sample_table();
+        let b = table_bytes(&t, true).unwrap();
+        let s = String::from_utf8(b.clone()).unwrap();
+
+        // one record per line, every locator number padded to 20 characters
+        assert!(s.starts_with("[\n"));
+        assert!(s.ends_with("\n]\n") || s.ends_with("\n]"));
+        assert!(s.contains("[\"MmapVersion\",\"0.5\"]"));
+        // the integer metadata and the locator numbers are space-padded
+        assert!(s.contains(&"1234".pad_to_width(20)));
+        assert!(s.contains(&"1".pad_to_width(20)));
+        assert!(s.contains(&"100".pad_to_width(20)));
+        assert!(s.contains(&"5".pad_to_width(20)));
+        // and the bytes read back as the same table
+        let v = crate::json::parse_bytes(&b, &Default::default()).unwrap();
+        let back = MmapTable::from_value(&v).unwrap();
+        assert_eq!(back.entries.len(), 2);
+        assert_eq!(back.entries[1].after, 1);
+    }
+
+    #[test]
+    fn table_bytes_writes_fixed_width_bjdata() {
+        let t = sample_table();
+        let b = table_bytes(&t, false).unwrap();
+        // every locator number is an L int64: the table's size does not depend
+        // on the values it holds
+        let again = table_bytes(&sample_table(), false).unwrap();
+        assert_eq!(b, again);
+        // a bigger number keeps the width: same length
+        let mut t2 = sample_table();
+        t2.entries[0].start = u64::MAX;
+        let b2 = table_bytes(&t2, false).unwrap();
+        assert_eq!(b.len(), b2.len());
+        // it reads back as the same table (the fixed-width form always holds
+        // four locator numbers, so every entry comes back with fields 4)
+        let v = bjdata::parse(&b, &Default::default()).unwrap();
+        let back = MmapTable::from_value(&v).unwrap();
+        assert_eq!(back.meta.len(), t.meta.len());
+
+        for (k, (name, val)) in back.meta.iter().enumerate() {
+            assert_eq!(name, &t.meta[k].0);
+
+            if t.meta[k].1.is_integer() {
+                assert_eq!(val.as_u64().unwrap(), t.meta[k].1.as_u64().unwrap());
+            } else {
+                assert_eq!(val.as_str().unwrap(), t.meta[k].1.as_str().unwrap());
+            }
+        }
+
+        assert_eq!(back.entries.len(), t.entries.len());
+
+        for (k, e) in back.entries.iter().enumerate() {
+            assert_eq!(e.path, t.entries[k].path);
+            assert_eq!(e.start, t.entries[k].start);
+            assert_eq!(e.length, t.entries[k].length);
+            assert_eq!(e.before, t.entries[k].before);
+            assert_eq!(e.after, t.entries[k].after);
+            assert_eq!(e.fields, 4);
+        }
+    }
+
+    #[test]
+    fn fast_table_reads_a_direct_table() {
+        let t = sample_table();
+        let b = table_bytes(&t, false).unwrap();
+        let mut at = 0;
+        let mut got = MmapTable::default();
+        assert!(fast_table(&b, false, &mut at, &mut got, None));
+        assert_eq!(at, b.len());
+        assert_eq!(got.entries.len(), 2);
+        assert_eq!(got.entries[0].path, "$");
+        assert_eq!(got.entries[1].fields, 4);
+        assert_eq!(got.meta.len(), 2);
+        assert_eq!(got.meta[0].1.as_str().unwrap(), "0.5");
+        assert_eq!(got.meta[1].1.as_u64().unwrap(), 1234);
+
+        // JSON too, with its one-record-per-line layout
+        let bj = table_bytes(&t, true).unwrap();
+        let mut at = 0;
+        let mut got = MmapTable::default();
+        assert!(fast_table(&bj, true, &mut at, &mut got, None));
+        assert_eq!(got.entries.len(), 2);
+
+        // no table: not a list, or nothing in it
+        let mut at = 0;
+        let mut got = MmapTable::default();
+        assert!(!fast_table(b"{\"a\":1}", false, &mut at, &mut got, None));
+        assert!(!fast_table(b"[]", false, &mut at, &mut got, None));
+        // a list of records with no path and no MmapVersion is not a table
+        let mut at = 0;
+        let mut got = MmapTable::default();
+        assert!(!fast_table(
+            b"[ [\"Author\",\"me\"] ]",
+            true,
+            &mut at,
+            &mut got,
+            None
+        ));
+    }
+
+    #[test]
+    fn fast_table_keeps_only_the_wanted_paths() {
+        let t = sample_table();
+        let b = table_bytes(&t, false).unwrap();
+        let want = vec!["$.a".to_string()];
+        let mut at = 0;
+        let mut got = MmapTable::default();
+        assert!(fast_table(&b, false, &mut at, &mut got, Some(&want)));
+        // "$" is always kept; $.a is asked for; the rest is dropped
+        assert_eq!(got.entries.len(), 2);
+        assert_eq!(got.entries[0].path, "$");
+        assert_eq!(got.entries[1].path, "$.a");
+
+        // the ancestors of a wanted path are kept too (a keyed read parses the
+        // whole listed value, then walks the rest of the path inside it)
+        let mut t2 = sample_table();
+        t2.entries.push(MmapEntry {
+            path: "$.a.b".into(),
+            start: 7,
+            length: 3,
+            fields: 2,
+            ..Default::default()
+        });
+        let b2 = table_bytes(&t2, false).unwrap();
+        let mut at = 0;
+        let mut got = MmapTable::default();
+        assert!(fast_table(
+            &b2,
+            false,
+            &mut at,
+            &mut got,
+            Some(&["$.a.b".to_string()])
+        ));
+        // "$", "$.a" (the ancestor holding it) and "$.a.b" itself
+        assert_eq!(got.entries.len(), 3);
+
+        // a path below the wanted one is not kept
+        let mut at = 0;
+        let mut got = MmapTable::default();
+        assert!(fast_table(
+            &b2,
+            false,
+            &mut at,
+            &mut got,
+            Some(&["$.a".to_string()])
+        ));
+        assert_eq!(got.entries.len(), 2);
+    }
+
+    #[test]
+    fn inline_table_finds_a_direct_table() {
+        let t = sample_table();
+        let doc = br#"{"a":1}"#.to_vec();
+        let mut bytes = table_bytes(&t, true).unwrap();
+        bytes.extend_from_slice(&doc);
+        // no white space between them: the document starts right after
+        let mut got = MmapTable::default();
+        let mut docbase = 0;
+        let mut embedded = None;
+        inline_table(&bytes, true, &mut got, &mut docbase, embedded.as_mut()).unwrap();
+        assert_eq!(docbase, bytes.len() - doc.len());
+        assert_eq!(got.entries.len(), 2);
+
+        // a BOM is skipped
+        let mut bom = b"\xEF\xBB\xBF".to_vec();
+        bom.extend_from_slice(&bytes);
+        let mut got = MmapTable::default();
+        let mut docbase = 0;
+        inline_table(&bom, true, &mut got, &mut docbase, None).unwrap();
+        assert_eq!(docbase, bom.len() - doc.len());
+
+        // nothing after the table: no document to describe
+        let only = table_bytes(&t, true).unwrap();
+        let mut got = MmapTable::default();
+        let mut docbase = 0;
+        assert!(inline_table(&only, true, &mut got, &mut docbase, None).is_err());
+    }
+
+    #[test]
+    fn inline_table_finds_an_embedded_table() {
+        // an object whose member holds the table (jsonlab's jsave form)
+        let t = sample_table();
+        let tv = t.to_value();
+        let doc = r#"{"WorkspaceHeader":{"_MMap_":[["MmapVersion","0.5"]]},"data":[1,2]}"#;
+        let tvs = crate::json::dump(&tv, &Default::default()).unwrap();
+        let bytes =
+            format!(r#"{{"WorkspaceHeader":{{"_MMap_":{tvs}}},"data":[1,2]}}"#).into_bytes();
+        let _ = doc;
+        let mut got = MmapTable::default();
+        let mut docbase = 0;
+        let mut embedded = false;
+        inline_table(&bytes, true, &mut got, &mut docbase, Some(&mut embedded)).unwrap();
+        assert!(embedded);
+        assert_eq!(got.entries.len(), 2);
+    }
+
+    #[test]
+    fn inline_table_rejects_what_is_not_a_table() {
+        // a document that is not a list of records
+        let bytes = br#"{"a":1} {"b":2}"#.to_vec();
+        let mut got = MmapTable::default();
+        let mut docbase = 0;
+        assert!(inline_table(&bytes, true, &mut got, &mut docbase, None).is_err());
+
+        // an empty buffer
+        assert!(inline_table(b"", true, &mut got, &mut docbase, None).is_err());
+
+        // BJData: a list of records, then a document
+        let t = sample_table();
+        let mut bytes = table_bytes(&t, false).unwrap();
+        bytes.extend_from_slice(b"\x5B\x01\x02\x5D"); // [1, 2]
+        let doc_at = bytes.len() - 4;
+        let mut got = MmapTable::default();
+        let mut docbase = 0;
+        inline_table(&bytes, false, &mut got, &mut docbase, None).unwrap();
+        assert_eq!(docbase, doc_at);
+    }
+
+    #[test]
+    fn embedded_table_searches_the_members() {
+        let t = sample_table();
+        let mut out = MmapTable::default();
+
+        // a table among the members of the object
+        let v = Value::map(vec![("x".to_string(), t.to_value())]);
+        assert!(embedded_table(&v, 2, &mut out));
+        assert_eq!(out.entries.len(), 2);
+
+        // one level down
+        let v = Value::map(vec![(
+            "h".to_string(),
+            Value::map(vec![("t".to_string(), t.to_value())]),
+        )]);
+        assert!(embedded_table(&v, 2, &mut out));
+        assert_eq!(out.entries.len(), 2);
+
+        // too deep for the depth limit
+        let v = Value::map(vec![(
+            "h".to_string(),
+            Value::map(vec![(
+                "i".to_string(),
+                Value::map(vec![("t".to_string(), t.to_value())]),
+            )]),
+        )]);
+        assert!(!embedded_table(&v, 2, &mut out));
+
+        // no table anywhere
+        let v = Value::map(vec![("x".to_string(), Value::integer(1, DType::Int64))]);
+        assert!(!embedded_table(&v, 2, &mut out));
+
+        // not an object
+        assert!(!embedded_table(
+            &Value::integer(1, DType::Int64),
+            2,
+            &mut out
+        ));
+    }
+
+    #[test]
+    fn payload_keys_are_the_array_payloads() {
+        assert!(payload_key("_ArrayZipData_"));
+        assert!(payload_key("_ArrayData_"));
+        assert!(!payload_key("_ArraySize_"));
+        assert!(!payload_key("x"));
+        assert_eq!(PAYLOAD_LOCATOR_MIN, 4096);
     }
 }
