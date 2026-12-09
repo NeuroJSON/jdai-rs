@@ -1,0 +1,16 @@
+[package]
+name = "jdai"
+description = "A fast, safe Rust port of jdai: JSON, BJData, UBJSON and MessagePack with JData annotations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+jdai-codecs = { workspace = true }
+indexmap = "2"
+memmap2 = "0.9"
+ryu = "1.0.23"
+
+[dev-dependencies]

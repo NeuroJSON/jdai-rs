@@ -1,0 +1,15 @@
+[package]
+name = "jdaiconv"
+description = "Convert between jdai-rs formats from the command line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "jdaiconv"
+path = "src/main.rs"
+
+[dependencies]
+jdai = { workspace = true }

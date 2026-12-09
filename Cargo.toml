@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/jdai", "crates/jdai-codecs", "crates/jdaiconv"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause OR GPL-3.0-or-later"
+authors = ["Qianqian Fang <q.fang@neu.edu>"]
+repository = "https://github.com/NeuroJSON/jdai-rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+[workspace.dependencies]
+jdai-codecs = { path = "crates/jdai-codecs", version = "0.1.0" }
+jdai = { path = "crates/jdai", version = "0.1.0" }
+
