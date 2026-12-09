@@ -1,0 +1,1380 @@
+// Copyright (c) 2026 Qianqian Fang. All rights reserved.
+// Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
+
+//! The BJData (Draft 4) and UBJSON (Draft 12) reader.
+//!
+//! A document becomes a [`Value`] tree: typed arrays are copied in one block
+//! keeping their memory order, structure-of-arrays records are filled field by
+//! field — as objects, or as columns on request — and dictionary strings are
+//! shared between records. The JData annotations (`_ArrayType_`,
+//! `_ArrayZipData_`, ...) are interpreted by the JData layer, not here.
+
+use crate::dtype::{half_to_f32, DType};
+use crate::error::{Error, Result};
+use crate::value::{NdArray, Order, Value};
+
+/// The deepest nesting a document may have, as C++ `ReadOptions::max_depth`.
+pub const MAX_DEPTH: usize = 1024;
+
+/// How binary documents are read.
+#[derive(Clone, Debug)]
+pub struct ReadOptions {
+    /// UBJSON Draft 12: big-endian numbers, and no `u`/`m`/`M`/`h`/`B`/`E`
+    /// markers
+    pub ubjson: bool,
+    /// deeper nesting than this is an error
+    pub max_depth: usize,
+    /// structure-of-arrays records as an object of columns — an N-D array per
+    /// numeric field, shaped by the record count — instead of an array of objects
+    pub soa_columns: bool,
+    /// with [`soa_columns`](Self::soa_columns): the object of columns starts with
+    /// a member named `\x01SoA` holding the record dims and the layout, so a
+    /// consumer can tell it from an ordinary object
+    pub soa_marker: bool,
+}
+
+impl Default for ReadOptions {
+    fn default() -> ReadOptions {
+        ReadOptions {
+            ubjson: false,
+            max_depth: MAX_DEPTH,
+            soa_columns: false,
+            soa_marker: false,
+        }
+    }
+}
+
+impl ReadOptions {
+    /// The default options, as C++ `ReadOptions()` (BJData, no columnar SoA).
+    pub fn new() -> ReadOptions {
+        ReadOptions::default()
+    }
+}
+
+/// The most elements an array may have (2^56): room left to multiply by an
+/// element size.
+const MAX_ELEMENTS: u64 = 1 << 56;
+
+/// The product of the dimensions, or `None` when it would pass
+/// [`MAX_ELEMENTS`] — C++ `bits::dims_product`.
+fn dims_product(dims: &[u64]) -> Option<u64> {
+    let mut total: u64 = 1;
+
+    for &d in dims {
+        if d != 0 && total > MAX_ELEMENTS / d {
+            return None;
+        }
+
+        total = total.saturating_mul(d);
+    }
+
+    Some(total)
+}
+
+/// Bytes per element of a marker, or 0 when the marker is not a number.
+fn fixed_size(m: u8) -> usize {
+    match m {
+        b'i' | b'U' | b'C' | b'B' => 1,
+        b'I' | b'u' | b'h' => 2,
+        b'l' | b'm' | b'd' => 4,
+        b'L' | b'M' | b'D' => 8,
+        _ => 0,
+    }
+}
+
+/// The width of an integer marker and whether it is signed: 'i', 'I', 'l' and
+/// 'L' are signed, the rest unsigned.
+fn int_width(t: u8) -> Option<(usize, bool)> {
+    let (nb, sign) = match t {
+        b'i' => (1, true),
+        b'U' => (1, false),
+        b'I' => (2, true),
+        b'u' => (2, false),
+        b'l' => (4, true),
+        b'm' => (4, false),
+        b'L' => (8, true),
+        b'M' => (8, false),
+        _ => return None,
+    };
+
+    Some((nb, sign))
+}
+
+/// The width of a dictionary index: 1, 2, 4 or 8 bytes.
+fn dict_width(k: usize) -> usize {
+    if k <= 255 {
+        1
+    } else if k <= 65535 {
+        2
+    } else if k <= 4294967295 {
+        4
+    } else {
+        8
+    }
+}
+
+/// The result of [`Reader::uniform`]: the element type, whether its leaves are
+/// booleans, the shape to append to the record dims, and the path from the
+/// field to every leaf.
+type Uniform = (DType, bool, Vec<u64>, Vec<Vec<usize>>);
+
+/// One field of a structure-of-arrays schema, or one element of an array field.
+#[derive(Clone)]
+struct Field {
+    name: String,
+    /// 'f' a fixed number, 'T'/'Z' a boolean or null, 'S'/'H' fixed text,
+    /// 'd' a dictionary index, 'O' an offset-table index, '{' members, '[' elements
+    kind: u8,
+    /// for 'f'
+    dt: DType,
+    /// payload bytes per record
+    width: usize,
+    /// '{' members, '[' elements
+    sub: Vec<Field>,
+    /// 'd': the strings (or bignums)
+    dict: Vec<Value>,
+    /// 'O': the index into the offset tables that follow the payload
+    oslot: usize,
+    /// where record `e`'s bytes are: `col + e * stride`, as an absolute byte
+    /// offset (set per payload; not for '{' or '[')
+    col: usize,
+    stride: usize,
+}
+
+impl Field {
+    fn new(name: impl Into<String>) -> Field {
+        Field {
+            name: name.into(),
+            kind: 0,
+            dt: DType::Double,
+            width: 0,
+            sub: Vec::new(),
+            dict: Vec::new(),
+            oslot: 0,
+            col: 0,
+            stride: 0,
+        }
+    }
+}
+
+/// The offset table and text buffer of one 'O' field, after the payload.
+struct TextTable {
+    off: Vec<u64>,
+    /// where the text bytes are, as an absolute offset
+    text: usize,
+}
+
+/// The reader: a byte slice, its position, and the options.
+struct Reader<'a> {
+    p: &'a [u8],
+    at: usize,
+    o: &'a ReadOptions,
+    /// numbers are big-endian (UBJSON)
+    big: bool,
+    /// multi-byte numbers need their bytes reversed
+    swap: bool,
+    depth: usize,
+}
+
+impl Reader<'_> {
+    fn new<'a>(p: &'a [u8], at: usize, o: &'a ReadOptions) -> Reader<'a> {
+        Reader {
+            p,
+            at,
+            o,
+            big: o.ubjson,
+            swap: o.ubjson == cfg!(target_endian = "little"),
+            depth: 0,
+        }
+    }
+
+    /// C++ `bad`: the message carries the "bjdata: " prefix and the position.
+    fn bad(&self, what: &str) -> Error {
+        Error::malformed(format!("bjdata: {what}"), self.at)
+    }
+
+    /// C++ `throw Error("bjdata: unexpected end of data", n)`: the position is
+    /// the end of the input, not where the read stopped.
+    fn truncated(&self) -> Error {
+        Error::malformed("bjdata: unexpected end of data", self.p.len())
+    }
+
+    /// True when `k` bytes are left at the position.
+    fn need(&self, k: u64) -> Result<()> {
+        if k > (self.p.len() - self.at) as u64 {
+            return Err(self.truncated());
+        }
+
+        Ok(())
+    }
+
+    fn peek(&self) -> Result<u8> {
+        self.p.get(self.at).copied().ok_or_else(|| self.truncated())
+    }
+
+    fn next(&mut self) -> Result<u8> {
+        let c = self.peek()?;
+        self.at += 1;
+        Ok(c)
+    }
+
+    fn skip_noop(&mut self) {
+        while self.at < self.p.len() && self.p[self.at] == b'N' {
+            self.at += 1;
+        }
+    }
+
+    /// A no-op may take the place of a key, never of the value after one (the
+    /// spec's No-Op); checked only when the value has a marker, so an untyped
+    /// object.
+    fn value_after_key(&self) -> Result<()> {
+        if self.at < self.p.len() && self.p[self.at] == b'N' {
+            return Err(self.bad("a no-op between a key and its value"));
+        }
+
+        Ok(())
+    }
+
+    /// An object member's key, with the no-ops before it skipped; `typed` is the
+    /// object's value type, or 0 when it has none.
+    fn member_key(&mut self, typed: u8) -> Result<String> {
+        self.skip_noop();
+        let key = self.text()?;
+
+        if typed == 0 {
+            self.value_after_key()?;
+        }
+
+        Ok(key)
+    }
+
+    /// `nb` bytes at `q` as an unsigned integer in the file's byte order.
+    fn word(&self, q: usize, nb: usize) -> u64 {
+        let mut v: u64 = 0;
+
+        for b in 0..nb {
+            let byte = self.p[q + if self.big { nb - 1 - b } else { b }];
+            v |= u64::from(byte) << (8 * b);
+        }
+
+        v
+    }
+
+    /// An integer of marker `t`, as an i64; a uint64 above i64::MAX wraps and is
+    /// rejected where it is a count.
+    fn integer_of(&mut self, t: u8) -> Result<i64> {
+        let (nb, sign) = int_width(t).ok_or_else(|| {
+            self.bad(&format!(
+                "expected an integer marker, found '{}'",
+                t as char
+            ))
+        })?;
+        self.need(nb as u64)?;
+        let mut v = self.word(self.at, nb);
+        self.at += nb;
+
+        if sign && nb < 8 && (v >> (8 * nb - 1)) & 1 == 1 {
+            v |= !0u64 << (8 * nb);
+        }
+
+        Ok(v as i64)
+    }
+
+    /// A count or a length: a marker and its integer.
+    fn count(&mut self) -> Result<u64> {
+        let m = self.next()?;
+        let c = self.integer_of(m)?;
+
+        if c < 0 {
+            return Err(self.bad("a negative length or count"));
+        }
+
+        Ok(c as u64)
+    }
+
+    fn text(&mut self) -> Result<String> {
+        let len = self.count()?;
+        self.need(len)?;
+        let q = self.at;
+        self.at += len as usize;
+        Ok(string_at(self.p, q, len as usize))
+    }
+
+    /// A length-prefixed run of bytes as they are (a `H` bignum or JData byte
+    /// stream need not be UTF-8)
+    fn text_bytes(&mut self) -> Result<Vec<u8>> {
+        let len = self.count()?;
+        self.need(len)?;
+        let q = self.at;
+        self.at += len as usize;
+        Ok(self.p[q..q + len as usize].to_vec())
+    }
+
+    // ---- scalars ----
+
+    /// A number of the fixed-size marker `m` at `q` (no bounds check).
+    fn number_at(&self, m: u8, q: usize) -> Value {
+        match m {
+            b'i' => Value::integer(i64::from(self.p[q] as i8), DType::Int8),
+            b'U' => Value::uinteger(u64::from(self.p[q]), DType::UInt8),
+            b'B' => Value::uinteger(u64::from(self.p[q]), DType::Byte),
+            b'C' => Value::string(string_at(self.p, q, 1)),
+            b'I' => Value::integer(i64::from(self.word(q, 2) as u16 as i16), DType::Int16),
+            b'u' => Value::uinteger(self.word(q, 2), DType::UInt16),
+            b'l' => Value::integer(i64::from(self.word(q, 4) as u32 as i32), DType::Int32),
+            b'm' => Value::uinteger(self.word(q, 4), DType::UInt32),
+            b'L' => Value::integer(self.word(q, 8) as i64, DType::Int64),
+            b'M' => Value::uinteger(self.word(q, 8), DType::UInt64),
+            b'h' => {
+                let h = self.word(q, 2) as u16;
+                Value::number(DType::Half, f64::from(half_to_f32(h)))
+            }
+            b'd' => {
+                let w = self.word(q, 4) as u32;
+                Value::number(DType::Single, f64::from(f32::from_bits(w)))
+            }
+            b'D' => Value::number(DType::Double, f64::from_bits(self.word(q, 8))),
+            _ => Value::Null,
+        }
+    }
+
+    /// A value whose marker `m` was just read.
+    fn value_of(&mut self, m: u8) -> Result<Value> {
+        let fs = fixed_size(m);
+
+        if fs != 0 {
+            self.need(fs as u64)?;
+            let v = self.number_at(m, self.at);
+            self.at += fs;
+            return Ok(v);
+        }
+
+        match m {
+            b'Z' => Ok(Value::Null),
+            b'T' => Ok(Value::Bool(true)),
+            b'F' => Ok(Value::Bool(false)),
+            b'S' => Ok(Value::string(self.text()?)),
+            b'H' => Ok(Value::bignum(self.text_bytes()?)),
+            b'[' => self.array(),
+            b'{' => self.object(),
+            b'E' => {
+                let type_id = self.count()?;
+                let len = self.count()?;
+                self.need(len)?;
+                let b = self.p[self.at..self.at + len as usize].to_vec();
+                self.at += len as usize;
+                Ok(Value::extension(type_id, b))
+            }
+            _ => {
+                self.at -= 1;
+                Err(self.bad(&format!("an unknown marker 0x{m:02X}")))
+            }
+        }
+    }
+
+    fn value(&mut self) -> Result<Value> {
+        self.skip_noop();
+        self.depth += 1;
+
+        if self.depth > self.o.max_depth {
+            return Err(self.bad("the data are nested too deeply"));
+        }
+
+        let m = self.next()?;
+        let v = self.value_of(m);
+        self.depth -= 1;
+        v
+    }
+
+    // ---- N-D dimensions ----
+
+    /// A list of nonnegative integers in array syntax (at `[` already consumed);
+    /// `nested` is set when its first element is itself an array — the
+    /// column-major wrapper.
+    fn dims_list(&mut self, allow_nested: bool) -> Result<(Vec<u64>, bool)> {
+        let mut d = Vec::new();
+        let mut t = 0u8;
+        let mut k = 0u64;
+        let mut counted = false;
+
+        if self.peek()? == b'$' {
+            self.at += 1;
+            t = self.next()?;
+
+            if self.next()? != b'#' {
+                return Err(self.bad("a typed dimension list without a count"));
+            }
+
+            k = self.count()?;
+            counted = true;
+        } else if self.peek()? == b'#' {
+            self.at += 1;
+            k = self.count()?;
+            counted = true;
+        }
+
+        if t == 0 && allow_nested && self.peek()? == b'[' {
+            // [[dims]]: column-major, and the outer list holds exactly the inner
+            // one
+            self.at += 1;
+            let (inner, _) = self.dims_list(false)?;
+            d = inner;
+
+            let ok = if counted {
+                k == 1
+            } else {
+                self.next()? == b']'
+            };
+
+            if !ok {
+                return Err(self.bad("a column-major dimension list must wrap exactly one list"));
+            }
+
+            return Ok((d, true));
+        }
+
+        if counted {
+            if k > (self.p.len() - self.at) as u64 {
+                return Err(self.bad("a dimension list longer than the data"));
+            }
+
+            for _ in 0..k {
+                let m = if t != 0 { t } else { self.next()? };
+                let x = self.integer_of(m)?;
+
+                if x < 0 {
+                    return Err(self.bad("a negative dimension"));
+                }
+
+                d.push(x as u64);
+            }
+
+            return Ok((d, false));
+        }
+
+        while self.peek()? != b']' {
+            let m = self.next()?;
+            let x = self.integer_of(m)?;
+
+            if x < 0 {
+                return Err(self.bad("a negative dimension"));
+            }
+
+            d.push(x as u64);
+        }
+
+        self.at += 1;
+        Ok((d, false))
+    }
+
+    /// What follows `#`: a count (1-D) or an N-D list, with its memory order.
+    fn dims_after_hash(&mut self) -> Result<(Vec<u64>, Order)> {
+        if self.peek()? != b'[' {
+            let k = self.count()?;
+            return Ok((vec![k], Order::RowMajor));
+        }
+
+        self.at += 1;
+        let (d, nested) = self.dims_list(!self.big)?;
+        let order = if nested {
+            Order::ColMajor
+        } else {
+            Order::RowMajor
+        };
+        Ok((d, order))
+    }
+
+    fn product(&self, dims: &[u64]) -> Result<u64> {
+        dims_product(dims).ok_or_else(|| self.bad("array dimensions are too large"))
+    }
+
+    // ---- containers ----
+
+    /// A typed array of fixed-size elements: one N-D array (a 1-D char array
+    /// becomes text).
+    fn typed_array(&mut self, t: u8, dims: Vec<u64>, order: Order) -> Result<Value> {
+        let dt = DType::from_marker(t as char)
+            .filter(|d| *d != DType::Bool)
+            .ok_or_else(|| self.bad(&format!("a typed array of '{}'", t as char)))?;
+
+        let total = self.product(&dims)?;
+        let es = dt.size();
+
+        if total > (self.p.len() - self.at) as u64 / es as u64 {
+            return Err(self.truncated());
+        }
+
+        let bytes = total as usize * es;
+
+        if dt == DType::Char && dims.len() == 1 {
+            let s = string_at(self.p, self.at, bytes);
+            self.at += bytes;
+            return Ok(Value::string(s));
+        }
+
+        let mut a = NdArray::make(dt, &dims, order, false)?;
+
+        if bytes != 0 {
+            a.bytes_mut()[..bytes].copy_from_slice(&self.p[self.at..self.at + bytes]);
+
+            if self.swap && es > 1 {
+                for k in 0..total as usize {
+                    let e = &mut a.bytes_mut()[k * es..k * es + es];
+                    e.reverse();
+                }
+            }
+        }
+
+        self.at += bytes;
+        Ok(Value::nd(a))
+    }
+
+    fn array(&mut self) -> Result<Value> {
+        let mut items = Vec::new();
+
+        if self.peek()? == b'$' {
+            self.at += 1;
+            let t = self.next()?;
+
+            if t == b'{' && !self.big {
+                self.at -= 1;
+                return self.soa(false);
+            }
+
+            if self.next()? != b'#' {
+                return Err(self.bad("a typed array without a count"));
+            }
+
+            let (dims, order) = self.dims_after_hash()?;
+
+            if fixed_size(t) != 0 {
+                return self.typed_array(t, dims, order);
+            }
+
+            if !self.big {
+                return Err(self.bad(&format!("'{}' is not allowed as an array type", t as char)));
+            }
+
+            // UBJSON: any type, each element without its marker
+            let k = self.product(&dims)?;
+
+            if !matches!(t, b'Z' | b'T' | b'F' | b'N') && k > (self.p.len() - self.at) as u64 {
+                return Err(self.bad("a count larger than the data"));
+            }
+
+            if k > 1 << 32 {
+                return Err(self.bad("a count of zero-length elements that is too large"));
+            }
+
+            for _ in 0..k {
+                items.push(self.value_of(t)?);
+            }
+
+            return Ok(Value::list(items));
+        }
+
+        if self.peek()? == b'#' {
+            self.at += 1;
+            let k = self.count()?;
+
+            if k > (self.p.len() - self.at) as u64 {
+                return Err(self.bad("a count larger than the data"));
+            }
+
+            for _ in 0..k {
+                items.push(self.value()?);
+            }
+
+            return Ok(Value::list(items));
+        }
+
+        loop {
+            self.skip_noop();
+
+            if self.peek()? == b']' {
+                self.at += 1;
+                break;
+            }
+
+            items.push(self.value()?);
+        }
+
+        Ok(Value::list(items))
+    }
+
+    fn object(&mut self) -> Result<Value> {
+        let mut m = Vec::new();
+        let mut t = 0u8;
+
+        if self.peek()? == b'$' {
+            self.at += 1;
+            t = self.next()?;
+
+            if t == b'{' && !self.big {
+                self.at -= 1;
+                return self.soa(true);
+            }
+
+            if fixed_size(t) == 0 && !self.big {
+                return Err(self.bad(&format!("'{}' is not allowed as an object type", t as char)));
+            }
+
+            if self.peek()? != b'#' {
+                return Err(self.bad("a typed object without a count"));
+            }
+        }
+
+        if self.peek()? == b'#' {
+            self.at += 1;
+            let k = self.count()?;
+
+            if k > (self.p.len() - self.at) as u64 {
+                return Err(self.bad("a count larger than the data"));
+            }
+
+            for _ in 0..k {
+                let key = self.member_key(t)?;
+                let v = if t != 0 {
+                    self.value_of(t)?
+                } else {
+                    self.value()?
+                };
+                m.push((key, v));
+            }
+
+            return Ok(Value::map(m));
+        }
+
+        loop {
+            self.skip_noop();
+
+            if self.peek()? == b'}' {
+                self.at += 1;
+                break;
+            }
+
+            let key = self.member_key(0)?;
+            let v = self.value()?;
+            m.push((key, v));
+        }
+
+        Ok(Value::map(m))
+    }
+
+    // ---- structure-of-arrays ----
+
+    /// One type-spec of a schema, after its name.
+    fn type_spec(&mut self, f: &mut Field) -> Result<()> {
+        let m = self.next()?;
+        let fs = fixed_size(m);
+        let dt = DType::from_marker(m as char);
+
+        if fs != 0 && dt.is_some_and(|d| d != DType::Bool) {
+            f.kind = b'f';
+            f.dt = dt.expect("a marker that maps to an element type");
+            f.width = fs;
+        } else if m == b'T' {
+            f.kind = b'T';
+            f.width = 1;
+        } else if m == b'Z' {
+            f.kind = b'Z';
+            f.width = 0;
+        } else if m == b'S' || m == b'H' {
+            f.kind = m;
+            f.width = self.count()? as usize;
+        } else if m == b'{' {
+            self.at -= 1;
+            f.kind = b'{';
+            f.sub = self.schema()?;
+
+            for s in &f.sub {
+                f.width += s.width;
+            }
+        } else if m == b'[' {
+            if self.peek()? == b'$' {
+                self.at += 1;
+                let t = self.next()?;
+
+                if t == b'S' || t == b'H' {
+                    if self.next()? != b'#' {
+                        return Err(self.bad("a dictionary without a count"));
+                    }
+
+                    let k = self.count()?;
+
+                    if k > (self.p.len() - self.at) as u64 {
+                        return Err(self.bad("a dictionary larger than the data"));
+                    }
+
+                    f.kind = b'd';
+
+                    for _ in 0..k {
+                        let s = self.text()?;
+                        f.dict.push(if t == b'S' {
+                            Value::string(s)
+                        } else {
+                            Value::bignum(s)
+                        });
+                    }
+
+                    f.width = dict_width(f.dict.len());
+                } else if int_width(t).is_some() && self.next()? == b']' {
+                    f.kind = b'O';
+                    // the slot is assigned once the schema is complete
+                    f.width = fixed_size(t);
+                } else {
+                    return Err(self.bad("a malformed offset-table field"));
+                }
+            } else {
+                f.kind = b'[';
+
+                while self.peek()? != b']' {
+                    let mut e = Field::new("");
+                    self.type_spec(&mut e)?;
+                    f.width += e.width;
+                    f.sub.push(e);
+                }
+
+                self.at += 1;
+
+                if f.sub.is_empty() {
+                    return Err(self.bad("an empty array field"));
+                }
+            }
+        } else {
+            self.at -= 1;
+            return Err(self.bad(&format!("'{}' is not allowed in a schema", m as char)));
+        }
+
+        Ok(())
+    }
+
+    fn schema(&mut self) -> Result<Vec<Field>> {
+        if self.next()? != b'{' {
+            return Err(self.bad("a structure-of-arrays without a schema"));
+        }
+
+        let mut fs = Vec::new();
+
+        while self.peek()? != b'}' {
+            let mut f = Field::new(self.text()?);
+            self.type_spec(&mut f)?;
+            fs.push(f);
+        }
+
+        self.at += 1;
+
+        if fs.is_empty() {
+            return Err(self.bad("an empty schema"));
+        }
+
+        Ok(fs)
+    }
+
+    /// The paths of the 'O' fields of a schema, depth first in field order; each
+    /// path is a chain of indices from the schema root.
+    fn collect_offsets(fs: &[Field], out: &mut Vec<Vec<usize>>, prefix: &[usize]) {
+        for (k, f) in fs.iter().enumerate() {
+            let mut here = prefix.to_vec();
+            here.push(k);
+
+            if f.kind == b'O' {
+                out.push(here);
+            } else if f.kind == b'{' || f.kind == b'[' {
+                Reader::collect_offsets(&f.sub, out, &here);
+            }
+        }
+    }
+
+    /// The value of field `f` for the record whose field bytes start at `q`.
+    fn field_value(&self, f: &Field, q: usize, tables: &[TextTable], count: u64) -> Result<Value> {
+        match f.kind {
+            b'f' => Ok(self.number_at(f.dt.marker() as u8, q)),
+            b'T' => Ok(Value::Bool(self.p[q] == b'T')),
+            b'Z' => Ok(Value::Null),
+            b'S' | b'H' => {
+                // the text runs to its first NUL, or to the end of the field
+                let end = self.p[q..q + f.width]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(f.width);
+                let s = string_at(self.p, q, end);
+                Ok(if f.kind == b'S' {
+                    Value::string(s)
+                } else {
+                    Value::bignum(s)
+                })
+            }
+            b'd' => {
+                let k = self.word(q, f.width);
+
+                if k as usize >= f.dict.len() {
+                    return Err(Error::bad("bjdata: a dictionary index out of range"));
+                }
+
+                // shares the text
+                Ok(f.dict[k as usize].clone())
+            }
+            b'O' => {
+                let k = self.word(q, f.width);
+                let tt = &tables[f.oslot];
+
+                if k >= count {
+                    return Err(Error::bad("bjdata: a string index out of range"));
+                }
+
+                let a = tt.off[k as usize] as usize;
+                let b = tt.off[k as usize + 1] as usize;
+                Ok(Value::string(string_at(self.p, tt.text + a, b - a)))
+            }
+            _ => Ok(Value::Null),
+        }
+    }
+
+    /// An array field of one element type throughout, in a rectangular shape:
+    /// its leaf elements — as paths from `f` to the leaf, row-major — and its
+    /// dims; `None` for a ragged or mixed-type one.
+    fn uniform(f: &Field) -> Option<Uniform> {
+        let mut shape = vec![f.sub.len() as u64];
+        let mut leaves: Vec<Vec<usize>> = Vec::new();
+        let mut dt = DType::Double;
+        let mut bools = false;
+        let mut inner: Vec<u64> = Vec::new();
+
+        for (k, s) in f.sub.iter().enumerate() {
+            let sh: Vec<u64>;
+
+            if s.kind == b'[' {
+                let (sd, sb, sdims, slv) = Reader::uniform(s)?;
+
+                if k == 0 {
+                    dt = sd;
+                    bools = sb;
+                } else if sb != bools || (!sb && sd != dt) {
+                    return None;
+                }
+
+                sh = sdims.clone();
+                leaves.extend(slv.into_iter().map(|v| {
+                    let mut p = vec![k];
+                    p.extend(v);
+                    p
+                }));
+            } else if (s.kind == b'f' && s.dt != DType::Char) || s.kind == b'T' {
+                if k == 0 {
+                    dt = s.dt;
+                    bools = s.kind == b'T';
+                } else if (s.kind == b'T') != bools || (!bools && s.dt != dt) {
+                    return None;
+                }
+
+                // a scalar element adds no extent of its own
+                sh = Vec::new();
+                leaves.push(vec![k]);
+            } else {
+                return None;
+            }
+
+            if k == 0 {
+                inner = sh.clone();
+            } else if sh != inner {
+                return None;
+            }
+        }
+
+        if bools {
+            dt = DType::Bool;
+        }
+
+        shape.extend(inner);
+        Some((dt, bools, shape, leaves))
+    }
+
+    /// Field `f` of record `e`, at schema path `path`: a leaf from its column; a
+    /// nested object or array from the columns of its members or elements (the
+    /// spec: every leaf is a column of its own).
+    fn record_value(
+        &self,
+        fs: &[Field],
+        path: &[usize],
+        e: u64,
+        tables: &[TextTable],
+        count: u64,
+    ) -> Result<Value> {
+        let f = field_at(fs, path);
+
+        if f.kind == b'{' {
+            let mut m = Vec::with_capacity(f.sub.len());
+
+            for (k, s) in f.sub.iter().enumerate() {
+                let mut sub = path.to_vec();
+                sub.push(k);
+                let v = self.record_value(fs, &sub, e, tables, count)?;
+                m.push((s.name.clone(), v));
+            }
+
+            return Ok(Value::map(m));
+        }
+
+        if f.kind != b'[' {
+            return self.field_value(f, f.col + e as usize * f.stride, tables, count);
+        }
+
+        // one numeric type in a rectangular shape: a typed (N-D) array; otherwise
+        // a list
+        if let Some((dt, bools, shape, leaves)) = Reader::uniform(f) {
+            let es = dt.size();
+            let mut a = NdArray::make(dt, &shape, Order::RowMajor, false)?;
+
+            for (j, lp) in leaves.iter().enumerate() {
+                let mut leaf = path.to_vec();
+                leaf.extend(lp.iter().copied());
+                let lf = field_at(fs, &leaf);
+                let q = lf.col + e as usize * lf.stride;
+
+                if bools {
+                    a.bytes_mut()[j] = u8::from(self.p[q] == b'T');
+                } else {
+                    let d = &mut a.bytes_mut()[j * es..j * es + es];
+                    d.copy_from_slice(&self.p[q..q + es]);
+                }
+            }
+
+            if self.swap && !bools && es > 1 {
+                for k in 0..leaves.len() {
+                    let e = &mut a.bytes_mut()[k * es..k * es + es];
+                    e.reverse();
+                }
+            }
+
+            return Ok(Value::nd(a));
+        }
+
+        let mut items = Vec::with_capacity(f.sub.len());
+
+        for k in 0..f.sub.len() {
+            let mut sub = path.to_vec();
+            sub.push(k);
+            items.push(self.record_value(fs, &sub, e, tables, count)?);
+        }
+
+        Ok(Value::list(items))
+    }
+
+    /// Where each field's bytes lie: interleaved records (`rec` bytes apart) or
+    /// columns, one per leaf — a member of a nested object, an element of an array
+    /// field — in schema order. `inrec` and `colstart` run across the calls, as
+    /// C++ passes them by reference.
+    fn place(
+        fs: &mut [Field],
+        base: usize,
+        rec: usize,
+        columnar: bool,
+        count: u64,
+        inrec: &mut usize,
+        colstart: &mut usize,
+    ) {
+        for f in fs.iter_mut() {
+            if f.kind == b'{' || f.kind == b'[' {
+                Reader::place(&mut f.sub, base, rec, columnar, count, inrec, colstart);
+            } else if columnar {
+                f.col = base + *colstart;
+                f.stride = f.width;
+                *colstart += count as usize * f.width;
+            } else {
+                f.col = base + *inrec;
+                f.stride = rec;
+                *inrec += f.width;
+            }
+        }
+    }
+
+    /// A column (`soa_columns`): the field's values for all records.
+    fn field_column(
+        &self,
+        fs: &[Field],
+        path: &[usize],
+        count: u64,
+        dims: &[u64],
+        order: Order,
+        tables: &[TextTable],
+    ) -> Result<Value> {
+        let f = field_at(fs, path);
+
+        if f.kind == b'{' {
+            let mut m = Vec::with_capacity(f.sub.len());
+
+            for (k, s) in f.sub.iter().enumerate() {
+                let mut sub = path.to_vec();
+                sub.push(k);
+                let v = self.field_column(fs, &sub, count, dims, order, tables)?;
+                m.push((s.name.clone(), v));
+            }
+
+            return Ok(Value::map(m));
+        }
+
+        // a number or bool leaf: one value per record; a uniform array field:
+        // dims + its shape, one leaf column per element
+        let scalar = (f.kind == b'f' && f.dt != DType::Char) || f.kind == b'T';
+        let uniform = if scalar {
+            let dt = if f.kind == b'T' { DType::Bool } else { f.dt };
+            Some((dt, f.kind == b'T', Vec::new(), vec![Vec::new()]))
+        } else if f.kind == b'[' {
+            // only an array field can be uniform; a text, dictionary or offset
+            // field falls through to one value per record
+            Reader::uniform(f)
+        } else {
+            None
+        };
+
+        if let Some((dt, bools, shape, leaves)) = uniform {
+            let mut cd = dims.to_vec();
+            cd.extend(shape.iter().copied());
+            let mut a = NdArray::make(dt, &cd, order, false)?;
+            let es = dt.size();
+            let l = leaves.len();
+
+            for (j, leaf) in leaves.iter().enumerate() {
+                // where element j (row-major within the field) of record e goes
+                let mut first = j as u64;
+                let mut step = l as u64;
+
+                if order == Order::ColMajor {
+                    // column-major dims + shape: record e varies fastest
+                    let mut c = 0u64;
+                    let mut s = 1u64;
+                    let mut rest = j as u64;
+                    let mut idx = vec![0u64; shape.len()];
+
+                    for k in (0..shape.len()).rev() {
+                        idx[k] = rest % shape[k];
+                        rest /= shape[k];
+                    }
+
+                    for k in 0..shape.len() {
+                        c += idx[k] * s;
+                        s *= shape[k];
+                    }
+
+                    first = c * count;
+                    step = 1;
+                }
+
+                let mut lp = path.to_vec();
+                lp.extend(leaf.iter().copied());
+                let lf = field_at(fs, &lp);
+
+                if lf.stride == es && step == 1 && !bools {
+                    let d = first as usize * es;
+                    let n = count as usize * es;
+                    a.bytes_mut()[d..d + n].copy_from_slice(&self.p[lf.col..lf.col + n]);
+                    continue;
+                }
+
+                for e in 0..count {
+                    let q = lf.col + e as usize * lf.stride;
+                    let d = (first + e * step) as usize * es;
+
+                    if bools {
+                        a.bytes_mut()[d] = u8::from(self.p[q] == b'T');
+                    } else {
+                        let t = &mut a.bytes_mut()[d..d + es];
+                        t.copy_from_slice(&self.p[q..q + es]);
+                    }
+                }
+            }
+
+            if self.swap && !bools && es > 1 {
+                for k in 0..a.numel() {
+                    let e = &mut a.bytes_mut()[k * es..k * es + es];
+                    e.reverse();
+                }
+            }
+
+            return Ok(Value::nd(a));
+        }
+
+        let mut items = Vec::with_capacity(count as usize);
+
+        for e in 0..count {
+            items.push(self.record_value(fs, path, e, tables, count)?);
+        }
+
+        Ok(Value::list(items))
+    }
+
+    /// Records as nested arrays for N-D counts: row-major nesting of the flat
+    /// list (a column-major count reorders it first).
+    fn nest(flat: Vec<Value>, dims: &[u64], order: Order) -> Value {
+        if dims.len() <= 1 {
+            return Value::list(flat);
+        }
+
+        let mut rm = flat;
+
+        if order == Order::ColMajor {
+            // the element with multi-index (i0..ik) is at the column-major
+            // offset; build the row-major list
+            let n = rm.len();
+            let nd = dims.len();
+            let mut idx = vec![0u64; nd];
+            let mut out = vec![Value::Null; n];
+
+            for slot in out.iter_mut() {
+                let mut c = 0u64;
+                let mut s = 1u64;
+
+                for k in 0..nd {
+                    c += idx[k] * s;
+                    s *= dims[k];
+                }
+
+                *slot = rm[c as usize].clone();
+
+                for k in (0..nd).rev() {
+                    idx[k] += 1;
+
+                    if idx[k] < dims[k] {
+                        break;
+                    }
+
+                    idx[k] = 0;
+                }
+            }
+
+            rm = out;
+        }
+
+        // group the innermost dimension first
+        let mut level = rm;
+
+        for k in (1..dims.len()).rev() {
+            let g = dims[k] as usize;
+            let mut up = Vec::new();
+
+            if g != 0 {
+                let mut s = 0;
+
+                while s + g <= level.len() {
+                    up.push(Value::list(level[s..s + g].to_vec()));
+                    s += g;
+                }
+            } else {
+                // a zero extent: the outer dimensions hold empty lists
+                let mut outer = 1u64;
+
+                for &d in dims.iter().take(k) {
+                    outer *= d;
+                }
+
+                up = vec![Value::list(Vec::new()); outer as usize];
+            }
+
+            level = up;
+        }
+
+        Value::list(level)
+    }
+
+    /// Structure-of-arrays records: `columnar` is `{$` (columns) rather than `[$`
+    /// (interleaved).
+    fn soa(&mut self, columnar: bool) -> Result<Value> {
+        let mut fs = self.schema()?;
+
+        if self.next()? != b'#' {
+            return Err(self.bad("a structure-of-arrays without a count"));
+        }
+
+        let (dims, order) = self.dims_after_hash()?;
+        let count = self.product(&dims)?;
+        let rec: usize = fs.iter().map(|f| f.width).sum();
+
+        // a record of no bytes leaves the count unbounded by the data (the spec's
+        // schema rule 8)
+        if rec == 0 {
+            return Err(self.bad("a structure-of-arrays schema whose records take no bytes"));
+        }
+
+        if count > (self.p.len() - self.at) as u64 / rec as u64 {
+            return Err(self.truncated());
+        }
+
+        let base = self.at;
+        self.at += count as usize * rec;
+
+        // offset tables and text buffers follow the payload, in field order
+        let mut slots = Vec::new();
+        Reader::collect_offsets(&fs, &mut slots, &[]);
+        let mut tables = Vec::with_capacity(slots.len());
+
+        for (s, slot) in slots.iter().enumerate() {
+            let f = field_at_mut(&mut fs, slot);
+            let w = f.width;
+            f.oslot = s;
+
+            if count + 1 > (self.p.len() - self.at) as u64 / w as u64 {
+                return Err(self.truncated());
+            }
+
+            let mut off = vec![0u64; count as usize + 1];
+
+            for (k, slot) in off.iter_mut().enumerate() {
+                *slot = self.word(self.at + k * w, w);
+            }
+
+            self.at += (count as usize + 1) * w;
+            let total = off[count as usize];
+
+            for k in 0..count as usize {
+                if off[k] > off[k + 1] {
+                    return Err(self.bad("a decreasing string offset"));
+                }
+            }
+
+            self.need(total)?;
+            let text = self.at;
+            self.at += total as usize;
+            tables.push(TextTable { off, text });
+        }
+
+        let mut inrec = 0;
+        let mut colstart = 0;
+        Reader::place(
+            &mut fs,
+            base,
+            rec,
+            columnar,
+            count,
+            &mut inrec,
+            &mut colstart,
+        );
+
+        if self.o.soa_columns {
+            let mut m = Vec::new();
+
+            if self.o.soa_marker {
+                let mut d =
+                    NdArray::make(DType::UInt64, &[dims.len() as u64], Order::RowMajor, false)?;
+
+                for (k, &dim) in dims.iter().enumerate() {
+                    d.bytes_mut()[k * 8..k * 8 + 8].copy_from_slice(&dim.to_ne_bytes());
+                }
+
+                let mut tag = Value::object();
+                tag.set("dims", Value::nd(d));
+                tag.set("order", Value::Bool(order == Order::ColMajor));
+                tag.set("soa_row", Value::Bool(!columnar));
+                m.push(("\x01SoA".to_string(), tag));
+            }
+
+            for (k, f) in fs.iter().enumerate() {
+                let v = self.field_column(&fs, &[k], count, &dims, order, &tables)?;
+                m.push((f.name.clone(), v));
+            }
+
+            return Ok(Value::map(m));
+        }
+
+        let mut records = Vec::with_capacity(count as usize);
+
+        for e in 0..count {
+            let mut m = Vec::with_capacity(fs.len());
+
+            for (k, f) in fs.iter().enumerate() {
+                let v = self.record_value(&fs, &[k], e, &tables, count)?;
+                m.push((f.name.clone(), v));
+            }
+
+            records.push(Value::map(m));
+        }
+
+        Ok(Reader::nest(records, &dims, order))
+    }
+}
+
+/// The field at a path of schema indices.
+fn field_at<'a>(fs: &'a [Field], path: &[usize]) -> &'a Field {
+    let mut f = &fs[path[0]];
+
+    for &k in &path[1..] {
+        f = &f.sub[k];
+    }
+
+    f
+}
+
+/// The field at a path of schema indices, mutably.
+fn field_at_mut<'a>(fs: &'a mut [Field], path: &[usize]) -> &'a mut Field {
+    let mut f = &mut fs[path[0]];
+
+    for &k in &path[1..] {
+        f = &mut f.sub[k];
+    }
+
+    f
+}
+
+/// `len` bytes at `q` as a string; the bytes a `String` cannot hold become
+/// U+FFFD, as they do in jdai's JSON text.
+fn string_at(p: &[u8], q: usize, len: usize) -> String {
+    let s = &p[q..q + len];
+
+    match std::str::from_utf8(s) {
+        Ok(t) => t.to_string(),
+        Err(_) => String::from_utf8_lossy(s).into_owned(),
+    }
+}
+
+/// Read one value at the start of `p`, returning it and the position after it.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] with the byte offset when the bytes are not a document.
+pub fn parse_at(p: &[u8], o: &ReadOptions) -> Result<(Value, usize)> {
+    let mut r = Reader::new(p, 0, o);
+    let v = r.value()?;
+    Ok((v, r.at))
+}
+
+/// Read a whole buffer: one value, or a list of them when it holds several
+/// documents (concatenated, as jsonlab writes multiple roots); trailing no-op
+/// bytes are ignored.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] with the byte offset when the bytes are not documents.
+pub fn parse(p: &[u8], o: &ReadOptions) -> Result<Value> {
+    let mut r = Reader::new(p, 0, o);
+    let mut docs = Vec::new();
+
+    loop {
+        r.skip_noop();
+
+        if r.at >= r.p.len() {
+            break;
+        }
+
+        docs.push(r.value()?);
+    }
+
+    if docs.is_empty() {
+        return Err(Error::bad("bjdata: no data"));
+    }
+
+    Ok(if docs.len() == 1 {
+        docs.pop().expect("one document")
+    } else {
+        Value::list(docs)
+    })
+}
+
+/// Skip one value at the start of `p`, returning the position after it.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] with the byte offset when the bytes are not a document.
+pub fn skip(p: &[u8], o: &ReadOptions) -> Result<usize> {
+    let (_, at) = parse_at(p, o)?;
+    Ok(at)
+}

@@ -1,0 +1,1871 @@
+// Copyright (c) 2026 Qianqian Fang. All rights reserved.
+// Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
+
+//! The value tree: JSON-like values, typed N-D arrays and the extensions that
+//! carry a BJData marker's payload.
+
+use std::sync::Arc;
+
+use crate::dtype::{f32_to_half, half_to_f32, DType};
+use crate::error::{Error, Result};
+
+/// Memory order of an N-D array, as C++ `jdai::Order`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Order {
+    /// The last index varies fastest (C, numpy, the BJData default)
+    RowMajor,
+    /// The first index varies fastest (Fortran, MATLAB)
+    ColMajor,
+}
+
+/// A block of bytes an [`NdArray`] owns.
+///
+/// jdai keeps its array memory 64-byte aligned so the SIMD paths can load from
+/// it without a peephole; here the buffer is an ordinary `Vec<u8>`, and the
+/// aligned allocation arrives with the zero-copy file views.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Buffer {
+    bytes: Vec<u8>,
+}
+
+impl Buffer {
+    /// `n` zeroed bytes.
+    pub fn zeroed(n: usize) -> Buffer {
+        Buffer {
+            bytes: vec![0u8; n],
+        }
+    }
+
+    /// Takes ownership of these bytes.
+    pub fn from_bytes(bytes: Vec<u8>) -> Buffer {
+        Buffer { bytes }
+    }
+
+    /// The bytes.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The bytes, mutably.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+
+    /// The number of bytes.
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Whether the buffer holds no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Drops the bytes.
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+    }
+}
+
+impl std::ops::Deref for Buffer {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl std::ops::DerefMut for Buffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
+
+impl From<Vec<u8>> for Buffer {
+    fn from(bytes: Vec<u8>) -> Buffer {
+        Buffer::from_bytes(bytes)
+    }
+}
+
+/// A typed N-D array, as C++ `jdai::NDArray`.
+///
+/// A complex array holds interleaved `(real, imaginary)` pairs of the element
+/// type, so its bytes are twice [`DType::size`] per element.
+#[derive(Clone, Debug, Eq)]
+pub struct NdArray {
+    /// The element type.
+    pub dtype: DType,
+    /// The logical dimensions, first index first; at least one.
+    pub dims: Vec<u64>,
+    /// The memory order.
+    pub order: Order,
+    /// Whether the elements are complex pairs.
+    pub complex: bool,
+    /// The elements, in memory order.
+    pub buf: Buffer,
+}
+
+impl NdArray {
+    /// An array of `dtype` and these logical dimensions, zeroed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfRange`] when the element count overflows `usize`, or when
+    /// the dimensions are empty.
+    pub fn make(dtype: DType, dims: &[u64], order: Order, complex: bool) -> Result<NdArray> {
+        if dims.is_empty() {
+            return Err(Error::OutOfRange(
+                "an N-D array needs at least one dimension".into(),
+            ));
+        }
+
+        let numel = NdArray::count(dims)?;
+        let elem = dtype.size() * if complex { 2 } else { 1 };
+        let n = numel
+            .checked_mul(elem)
+            .ok_or_else(|| Error::OutOfRange("the array is too large".into()))?;
+
+        Ok(NdArray {
+            dtype,
+            dims: dims.to_vec(),
+            order,
+            complex,
+            buf: Buffer::zeroed(n),
+        })
+    }
+
+    /// An array around these bytes, which it does not copy.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfRange`] when the bytes are not a whole number of elements
+    /// for the dimensions.
+    pub fn from_bytes(
+        dtype: DType,
+        dims: Vec<u64>,
+        order: Order,
+        complex: bool,
+        bytes: Vec<u8>,
+    ) -> Result<NdArray> {
+        let numel = NdArray::count(&dims)?;
+        let elem = dtype.size() * if complex { 2 } else { 1 };
+
+        if bytes.len() != numel * elem {
+            return Err(Error::OutOfRange(format!(
+                "the array holds {} bytes, but {} dimensions of {} need {}",
+                bytes.len(),
+                dims.len(),
+                dtype.name(),
+                numel * elem
+            )));
+        }
+
+        Ok(NdArray {
+            dtype,
+            dims,
+            order,
+            complex,
+            buf: Buffer::from_bytes(bytes),
+        })
+    }
+
+    /// The product of the dimensions, or an error when it overflows `usize`.
+    fn count(dims: &[u64]) -> Result<usize> {
+        let mut n: usize = 1;
+        for &d in dims {
+            n = n
+                .checked_mul(d as usize)
+                .filter(|_| d <= usize::MAX as u64)
+                .ok_or_else(|| Error::OutOfRange("the array is too large".into()))?;
+        }
+        Ok(n)
+    }
+
+    /// The number of elements.
+    pub fn numel(&self) -> usize {
+        self.dims.iter().map(|&d| d as usize).product()
+    }
+
+    /// Bytes per element, twice [`DType::size`] for a complex array.
+    pub fn elem_size(&self) -> usize {
+        self.dtype.size() * if self.complex { 2 } else { 1 }
+    }
+
+    /// The number of bytes.
+    pub fn nbytes(&self) -> usize {
+        self.numel() * self.elem_size()
+    }
+
+    /// The elements.
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
+    /// The elements, mutably.
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+
+    /// Whether the memory is the same in both orders: at most one extent above
+    /// 1.
+    pub fn order_free(&self) -> bool {
+        self.dims.iter().filter(|&&d| d > 1).count() <= 1
+    }
+
+    /// Element `k` in memory order as a double; the real part when complex.
+    pub fn get(&self, k: usize) -> f64 {
+        let es = self.elem_size();
+        let q = &self.buf[k * es..k * es + self.dtype.size()];
+        element_as_f64(self.dtype, q)
+    }
+
+    /// This array in `order`: the same memory when it already is so (or is
+    /// order-free), else a copy with the axes laid out the other way. The
+    /// logical dimensions do not change.
+    pub fn to_order(&self, order: Order) -> NdArray {
+        if self.order == order || self.order_free() {
+            let mut r = self.clone();
+            r.order = order;
+            return r;
+        }
+
+        let n = self.dims.len();
+        let dst = strides(&self.dims, order);
+
+        let mut out = NdArray {
+            dtype: self.dtype,
+            dims: self.dims.clone(),
+            order,
+            complex: self.complex,
+            buf: Buffer::zeroed(self.nbytes()),
+        };
+
+        // walk the source in its own memory order, so the reads run straight
+        // through it and only the writes jump
+        let es = self.elem_size();
+        let first = match self.order {
+            Order::RowMajor => n - 1,
+            Order::ColMajor => 0,
+        };
+        let mut idx = vec![0usize; n];
+
+        for p in 0..self.numel() {
+            let mut d = 0usize;
+            for k in 0..n {
+                d += idx[k] * dst[k];
+            }
+            out.buf.as_mut_slice()[d * es..d * es + es]
+                .copy_from_slice(&self.buf[p * es..p * es + es]);
+
+            // carry into the next axis of the memory order, starting from the
+            // fastest one, and stop once it wraps around past the slowest
+            let mut m = first;
+            loop {
+                idx[m] += 1;
+                if idx[m] < self.dims[m] as usize {
+                    break;
+                }
+                idx[m] = 0;
+                let next = match self.order {
+                    Order::RowMajor => m.checked_sub(1),
+                    Order::ColMajor => (m + 1 < n).then_some(m + 1),
+                };
+                match next {
+                    Some(nx) => m = nx,
+                    None => break,
+                }
+            }
+        }
+
+        out
+    }
+}
+
+impl PartialEq for NdArray {
+    /// Deep equality as C++ `NDArray::operator==`: the same element type,
+    /// complexity and dimensions, and the same elements — converting one to the
+    /// other's memory order first when they differ and the layout is not
+    /// order-free, so a row-major and a column-major view of one array are equal.
+    fn eq(&self, o: &Self) -> bool {
+        if self.dtype != o.dtype || self.complex != o.complex || self.dims != o.dims {
+            return false;
+        }
+
+        if self.order == o.order || self.order_free() {
+            return self.nbytes() == 0 || self.bytes() == o.bytes();
+        }
+
+        let c = o.to_order(self.order);
+        self.nbytes() == 0 || self.bytes() == c.bytes()
+    }
+}
+
+/// The stride of each axis: the product of the extents before it in the memory
+/// order, so the last axis is fastest when row major and the first when column
+/// major.
+fn strides(dims: &[u64], order: Order) -> Vec<usize> {
+    let n = dims.len();
+    let mut st = vec![0usize; n];
+
+    match order {
+        Order::RowMajor => {
+            let mut acc = 1usize;
+            for k in (0..n).rev() {
+                st[k] = acc;
+                acc *= dims[k] as usize;
+            }
+        }
+        Order::ColMajor => {
+            let mut acc = 1usize;
+            for k in 0..n {
+                st[k] = acc;
+                acc *= dims[k] as usize;
+            }
+        }
+    }
+
+    st
+}
+
+/// One element of `dtype` read as a double, the way C++ `NDArray::get` does.
+fn element_as_f64(dtype: DType, q: &[u8]) -> f64 {
+    let mut b = [0u8; 8];
+    b[..q.len()].copy_from_slice(q);
+
+    match dtype {
+        DType::Int8 => i64::from(b[0] as i8) as f64,
+        DType::UInt8 | DType::Bool | DType::Char | DType::Byte => f64::from(b[0]),
+        DType::Int16 => i64::from(i16::from_le_bytes([b[0], b[1]])) as f64,
+        DType::UInt16 => f64::from(u16::from_le_bytes([b[0], b[1]])),
+        DType::Int32 => i64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])) as f64,
+        DType::UInt32 => f64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+        DType::Int64 => i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f64,
+        DType::UInt64 => u64::from_le_bytes(b) as f64,
+        DType::Half => f64::from(half_to_f32(u16::from_le_bytes([b[0], b[1]]))),
+        DType::Single => f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+        DType::Double => f64::from_le_bytes(b),
+    }
+}
+
+/// A BJData extension value (`E`): a type id and its payload.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Extension {
+    /// The type id.
+    pub type_id: u64,
+    /// The payload bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// A number, with the element type it was read or written as.
+///
+/// The element type decides how the number prints and what it converts to, so
+/// it travels with the value: an `int32` 1 is not a `double` 1.0.
+#[derive(Clone, Copy)]
+pub struct Number {
+    kind: NumKind,
+    dtype: DType,
+}
+
+#[derive(Clone, Copy)]
+enum NumKind {
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+}
+
+impl Number {
+    /// A signed integer of `dtype`.
+    pub fn int(v: i64, dtype: DType) -> Number {
+        Number {
+            kind: NumKind::Int(v),
+            dtype,
+        }
+    }
+
+    /// An unsigned integer of `dtype`.
+    pub fn uint(v: u64, dtype: DType) -> Number {
+        Number {
+            kind: NumKind::Uint(v),
+            dtype,
+        }
+    }
+
+    /// A floating-point number of `dtype` (half, single or double).
+    pub fn float(v: f64, dtype: DType) -> Number {
+        Number {
+            kind: NumKind::Float(v),
+            dtype,
+        }
+    }
+
+    /// The element type.
+    pub fn dtype(self) -> DType {
+        self.dtype
+    }
+
+    /// Whether this is an integer of an integer element type.
+    pub fn is_integer(self) -> bool {
+        !matches!(self.kind, NumKind::Float(_))
+    }
+
+    /// Whether this is an unsigned integer.
+    pub fn is_unsigned(self) -> bool {
+        matches!(self.kind, NumKind::Uint(_))
+    }
+
+    /// The value as a double.
+    pub fn as_f64(self) -> f64 {
+        match self.kind {
+            NumKind::Int(i) => i as f64,
+            NumKind::Uint(u) => u as f64,
+            NumKind::Float(d) => d,
+        }
+    }
+
+    /// The value as an `i64`, truncating a floating-point number as
+    /// nlohmann/json does.
+    pub fn as_i64(self) -> i64 {
+        match self.kind {
+            NumKind::Int(i) => i,
+            NumKind::Uint(u) => u as i64,
+            NumKind::Float(d) => d as i64,
+        }
+    }
+
+    /// The value as a `u64`, truncating as [`Number::as_i64`] does.
+    pub fn as_u64(self) -> u64 {
+        match self.kind {
+            NumKind::Int(i) => i as u64,
+            NumKind::Uint(u) => u,
+            NumKind::Float(d) => d as u64,
+        }
+    }
+
+    /// The value as an `f32`, through half precision for [`DType::Half`].
+    pub fn as_f32(self) -> f32 {
+        match self.dtype {
+            DType::Half => half_to_f32(f32_to_half(self.as_f64() as f32)),
+            DType::Single => self.as_f64() as f32,
+            _ => self.as_f64() as f32,
+        }
+    }
+
+    /// The shortest text that reads back as this number.
+    pub fn text(self) -> String {
+        match self.kind {
+            NumKind::Int(i) => i.to_string(),
+            NumKind::Uint(u) => u.to_string(),
+            NumKind::Float(d) => crate::ryu::real_f64(d),
+        }
+    }
+}
+
+impl PartialEq for Number {
+    fn eq(&self, o: &Self) -> bool {
+        // the element type is part of the value: an int32 1 is not a double 1.0
+        self.dtype == o.dtype
+            && match (self.kind, o.kind) {
+                (NumKind::Int(a), NumKind::Int(b)) => a == b,
+                (NumKind::Uint(a), NumKind::Uint(b)) => a == b,
+                (NumKind::Float(a), NumKind::Float(b)) => a == b || (a.is_nan() && b.is_nan()),
+                _ => false,
+            }
+    }
+}
+
+impl std::fmt::Debug for Number {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Number({}, {})", self.text(), self.dtype.name())
+    }
+}
+
+impl std::fmt::Display for Number {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text())
+    }
+}
+
+/// A value of any of jdai's formats: null, boolean, number, string, list,
+/// object, N-D array, extension or big number.
+///
+/// The lists, objects, N-D arrays, extensions and strings live behind an [`Arc`],
+/// so cloning a value is cheap and changing one through `&mut` copies the
+/// payload only when someone else holds it — the copy-on-write of C++ jdai.
+#[derive(Clone, Default)]
+pub enum Value {
+    /// `null`
+    #[default]
+    Null,
+    /// `true` / `false`
+    Bool(bool),
+    /// A number of an element type
+    Number(Number),
+    /// A string
+    String(Arc<str>),
+    /// A list
+    Array(Arc<Vec<Value>>),
+    /// An object: members in insertion order
+    Object(Arc<Vec<(String, Value)>>),
+    /// A typed N-D array
+    Nd(Arc<NdArray>),
+    /// A BJData extension (`E`)
+    Ext(Arc<Extension>),
+    /// A number too large for a double, or a JData byte stream (`H`): kept as
+    /// its raw bytes, which need not be UTF-8 (C++ keeps them in a `std::string`)
+    BigNum(Arc<[u8]>),
+}
+
+impl Value {
+    /// The null value.
+    pub fn null() -> Value {
+        Value::Null
+    }
+
+    /// An empty list.
+    pub fn array() -> Value {
+        Value::Array(Arc::new(Vec::new()))
+    }
+
+    /// A list of these items.
+    pub fn list(items: Vec<Value>) -> Value {
+        Value::Array(Arc::new(items))
+    }
+
+    /// An empty object.
+    pub fn object() -> Value {
+        Value::Object(Arc::new(Vec::new()))
+    }
+
+    /// An object of these members, in this order.
+    pub fn map(members: Vec<(String, Value)>) -> Value {
+        Value::Object(Arc::new(members))
+    }
+
+    /// A string.
+    pub fn string(s: impl AsRef<str>) -> Value {
+        Value::String(Arc::from(s.as_ref()))
+    }
+
+    /// A number of `dtype` with this double value.
+    pub fn number(dtype: DType, d: f64) -> Value {
+        if dtype.is_signed() {
+            Value::Number(Number::int(d as i64, dtype))
+        } else if dtype.is_integer() {
+            Value::Number(Number::uint(d as u64, dtype))
+        } else {
+            Value::Number(Number::float(d, dtype))
+        }
+    }
+
+    /// A signed integer of `dtype` (int64 by default).
+    pub fn integer(i: i64, dtype: DType) -> Value {
+        if dtype.is_signed() {
+            Value::Number(Number::int(i, dtype))
+        } else if dtype.is_integer() {
+            Value::Number(Number::uint(i as u64, dtype))
+        } else {
+            Value::Number(Number::float(i as f64, dtype))
+        }
+    }
+
+    /// An unsigned integer of `dtype` (uint64 by default).
+    pub fn uinteger(u: u64, dtype: DType) -> Value {
+        if dtype.is_signed() {
+            Value::Number(Number::int(u as i64, dtype))
+        } else if dtype.is_integer() {
+            Value::Number(Number::uint(u, dtype))
+        } else {
+            Value::Number(Number::float(u as f64, dtype))
+        }
+    }
+
+    /// An N-D array value.
+    pub fn nd(a: NdArray) -> Value {
+        Value::Nd(Arc::new(a))
+    }
+
+    /// A BJData extension value.
+    pub fn extension(type_id: u64, bytes: Vec<u8>) -> Value {
+        Value::Ext(Arc::new(Extension { type_id, bytes }))
+    }
+
+    /// A number too large for a double, or a JData byte stream, as its bytes.
+    pub fn bignum(text: impl AsRef<[u8]>) -> Value {
+        Value::BigNum(Arc::from(text.as_ref()))
+    }
+
+    /// What the value is, as C++ `kind()`.
+    pub fn kind(&self) -> Kind {
+        match self {
+            Value::Null => Kind::Null,
+            Value::Bool(_) => Kind::Bool,
+            Value::Number(_) => Kind::Number,
+            Value::String(_) => Kind::String,
+            Value::Array(_) => Kind::Array,
+            Value::Object(_) => Kind::Object,
+            Value::Nd(_) => Kind::Nd,
+            Value::Ext(_) => Kind::Ext,
+            Value::BigNum(_) => Kind::BigNum,
+        }
+    }
+
+    /// The name of what the value is: `null`, `boolean`, `number`, `string`,
+    /// `array`, `object`, `ndarray`, `extension`, `bignum`.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+            Value::Nd(_) => "ndarray",
+            Value::Ext(_) => "extension",
+            Value::BigNum(_) => "bignum",
+        }
+    }
+
+    /// The element type of a number, or the type of a boolean, string or N-D
+    /// array; double for the other kinds.
+    pub fn dtype(&self) -> DType {
+        match self {
+            Value::Number(n) => n.dtype(),
+            Value::Bool(_) => DType::Bool,
+            Value::String(_) => DType::Char,
+            Value::Nd(a) => a.dtype,
+            _ => DType::Double,
+        }
+    }
+
+    /// Whether the value is null.
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+
+    /// Whether the value is a boolean.
+    pub fn is_bool(&self) -> bool {
+        matches!(self, Value::Bool(_))
+    }
+
+    /// Whether the value is a number.
+    pub fn is_number(&self) -> bool {
+        matches!(self, Value::Number(_))
+    }
+
+    /// Whether the value is a string.
+    pub fn is_string(&self) -> bool {
+        matches!(self, Value::String(_))
+    }
+
+    /// Whether the value is a list.
+    pub fn is_array(&self) -> bool {
+        matches!(self, Value::Array(_))
+    }
+
+    /// Whether the value is an object.
+    pub fn is_object(&self) -> bool {
+        matches!(self, Value::Object(_))
+    }
+
+    /// Whether the value is an N-D array.
+    pub fn is_ndarray(&self) -> bool {
+        matches!(self, Value::Nd(_))
+    }
+
+    /// Whether the value is a BJData extension.
+    pub fn is_extension(&self) -> bool {
+        matches!(self, Value::Ext(_))
+    }
+
+    /// Whether the value is a big number.
+    pub fn is_bignum(&self) -> bool {
+        matches!(self, Value::BigNum(_))
+    }
+
+    /// Whether the value is a number of an integer element type.
+    pub fn is_integer(&self) -> bool {
+        matches!(self, Value::Number(n) if n.is_integer())
+    }
+
+    /// Whether the value is an unsigned integer.
+    pub fn is_unsigned(&self) -> bool {
+        matches!(self, Value::Number(n) if n.is_unsigned())
+    }
+
+    /// Whether the value is a number of a floating-point element type.
+    pub fn is_float(&self) -> bool {
+        matches!(self, Value::Number(n) if !n.is_integer())
+    }
+
+    /// Whether the value is null, a boolean, a number, a string or a big number.
+    pub fn is_primitive(&self) -> bool {
+        matches!(
+            self,
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::BigNum(_)
+        )
+    }
+
+    /// Whether the value is a list, an object or an N-D array.
+    pub fn is_structured(&self) -> bool {
+        matches!(self, Value::Array(_) | Value::Object(_) | Value::Nd(_))
+    }
+
+    /// The number of items, members or elements: 1 for a scalar, 0 for null.
+    pub fn size(&self) -> usize {
+        match self {
+            Value::Null => 0,
+            Value::Array(a) => a.len(),
+            Value::Object(o) => o.len(),
+            Value::Nd(a) => a.numel(),
+            _ => 1,
+        }
+    }
+
+    /// Whether the value holds no items, members or elements.
+    pub fn is_empty(&self) -> bool {
+        self.size() == 0
+    }
+
+    /// The value as a boolean; a number is true when it is not zero.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Type`] for any other kind.
+    pub fn as_bool(&self) -> Result<bool> {
+        match self {
+            Value::Bool(b) => Ok(*b),
+            Value::Number(n) => Ok(n.as_f64() != 0.0),
+            _ => Err(self.wrong("a boolean")),
+        }
+    }
+
+    /// The value as a double: a number or a boolean.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Type`] for any other kind.
+    pub fn as_double(&self) -> Result<f64> {
+        match self {
+            Value::Number(n) => Ok(n.as_f64()),
+            Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
+            _ => Err(self.wrong("a number")),
+        }
+    }
+
+    /// The value as an `i64`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Type`] for a kind that is not a number, [`Error::OutOfRange`]
+    /// when a floating-point number does not fit.
+    pub fn as_i64(&self) -> Result<i64> {
+        match self {
+            Value::Number(n) => Ok(n.as_i64()),
+            _ => Err(self.wrong("a number")),
+        }
+    }
+
+    /// The value as a `u64`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Type`] for a kind that is not a number, [`Error::OutOfRange`]
+    /// for a negative or too large one.
+    pub fn as_u64(&self) -> Result<u64> {
+        match self {
+            Value::Number(n) if n.is_unsigned() => Ok(n.as_u64()),
+            Value::Number(n) => {
+                let i = n.as_i64();
+                if i < 0 {
+                    Err(Error::OutOfRange(format!("the number {} does not fit", i)))
+                } else {
+                    Ok(i as u64)
+                }
+            }
+            _ => Err(self.wrong("a number")),
+        }
+    }
+
+    /// The text of a string or a big number.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Type`] for any other kind.
+    pub fn as_str(&self) -> Result<&str> {
+        match self {
+            Value::String(s) => Ok(s),
+            _ => Err(self.wrong("a string")),
+        }
+    }
+
+    /// The bytes of a string or a big number (a JData byte stream need not be
+    /// UTF-8); C++ `str()`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Type`] for any other kind.
+    pub fn as_bytes(&self) -> Result<&[u8]> {
+        match self {
+            Value::String(s) => Ok(s.as_bytes()),
+            Value::BigNum(s) => Ok(s),
+            _ => Err(self.wrong("a string")),
+        }
+    }
+
+    /// The items of a list.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Type`] for any other kind.
+    pub fn as_array(&self) -> Result<&[Value]> {
+        match self {
+            Value::Array(a) => Ok(a),
+            _ => Err(self.wrong("an array")),
+        }
+    }
+
+    /// The members of an object, in insertion order.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Type`] for any other kind.
+    pub fn as_object(&self) -> Result<&[(String, Value)]> {
+        match self {
+            Value::Object(o) => Ok(o),
+            _ => Err(self.wrong("an object")),
+        }
+    }
+
+    /// The N-D array.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Type`] for any other kind.
+    pub fn as_ndarray(&self) -> Result<&NdArray> {
+        match self {
+            Value::Nd(a) => Ok(a),
+            _ => Err(self.wrong("an N-D array")),
+        }
+    }
+
+    /// The BJData extension.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Type`] for any other kind.
+    pub fn as_extension(&self) -> Result<&Extension> {
+        match self {
+            Value::Ext(e) => Ok(e),
+            _ => Err(self.wrong("an extension")),
+        }
+    }
+
+    /// The error for a value that is not what was asked for.
+    fn wrong(&self, want: &str) -> Error {
+        Error::Type(format!(
+            "the value is not {} (it is {})",
+            want,
+            self.type_name()
+        ))
+    }
+
+    /// A member's value, or `None` when there is no such member (or the value
+    /// is not an object).
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        match self {
+            Value::Object(o) => o.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    /// Whether an object has this member.
+    pub fn contains(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// An item of a list.
+    pub fn index(&self, i: usize) -> Option<&Value> {
+        match self {
+            Value::Array(a) => a.get(i),
+            _ => None,
+        }
+    }
+
+    /// A member or an item, or an error when it is not there.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfRange`] when the key or index is not there,
+    /// [`Error::Type`] for a kind that has neither.
+    pub fn at(&self, key: &str) -> Result<&Value> {
+        self.get(key)
+            .ok_or_else(|| Error::OutOfRange(format!("no member '{}'", key)))
+    }
+
+    /// A member or an item, or an error when it is not there.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfRange`] when the index is past the end, [`Error::Type`]
+    /// for a kind that has no items.
+    pub fn at_index(&self, i: usize) -> Result<&Value> {
+        self.index(i)
+            .ok_or_else(|| Error::OutOfRange(format!("no item {i}")))
+    }
+
+    /// Adds an item to a list, which a null value becomes.
+    pub fn push(&mut self, v: Value) {
+        if self.is_null() {
+            *self = Value::array();
+        }
+        if let Value::Array(a) = self {
+            let a = Arc::make_mut(a);
+            a.push(v);
+        }
+    }
+
+    /// Sets a member, adding it when the key is not there; a null value becomes
+    /// an object.
+    pub fn set(&mut self, key: &str, v: Value) {
+        if self.is_null() {
+            *self = Value::object();
+        }
+        if let Value::Object(o) = self {
+            let o = Arc::make_mut(o);
+            match o.iter().position(|(k, _)| k == key) {
+                Some(i) => o[i].1 = v,
+                None => o.push((key.to_string(), v)),
+            }
+        }
+    }
+
+    /// Removes a member, returning its value; `None` when there was none.
+    pub fn remove(&mut self, key: &str) -> Option<Value> {
+        if let Value::Object(o) = self {
+            let o = Arc::make_mut(o);
+            if let Some(i) = o.iter().position(|(k, _)| k == key) {
+                return Some(o.remove(i).1);
+            }
+        }
+        None
+    }
+
+    /// Sets an item, growing the list with nulls when the index is past the end.
+    pub fn set_index(&mut self, i: usize, v: Value) {
+        if self.is_null() {
+            *self = Value::array();
+        }
+        if let Value::Array(a) = self {
+            let a = Arc::make_mut(a);
+            if a.len() <= i {
+                a.resize(i + 1, Value::Null);
+            }
+            a[i] = v;
+        }
+    }
+
+    /// Removes an item.
+    pub fn remove_index(&mut self, i: usize) -> Option<Value> {
+        if let Value::Array(a) = self {
+            let a = Arc::make_mut(a);
+            if i < a.len() {
+                return Some(a.remove(i));
+            }
+        }
+        None
+    }
+
+    /// An empty value of the same kind: 0, false, "", [], {} — null stays null.
+    pub fn clear(&mut self) {
+        match self {
+            Value::Bool(b) => *b = false,
+            Value::Number(n) => *n = Number::int(0, n.dtype()),
+            Value::String(s) => *s = Arc::from(""),
+            Value::BigNum(s) => *s = Arc::from(&b""[..]),
+            Value::Array(a) => Arc::make_mut(a).clear(),
+            Value::Object(o) => Arc::make_mut(o).clear(),
+            Value::Nd(a) => {
+                let a = Arc::make_mut(a);
+                a.buf.clear();
+            }
+            Value::Ext(e) => {
+                let e = Arc::make_mut(e);
+                e.bytes.clear();
+            }
+            Value::Null => {}
+        }
+    }
+}
+
+/// What a value is, as C++ `Value::Kind`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Kind {
+    /// null
+    Null,
+    /// a boolean
+    Bool,
+    /// a number
+    Number,
+    /// a string
+    String,
+    /// a list
+    Array,
+    /// an object
+    Object,
+    /// a typed N-D array
+    Nd,
+    /// a BJData extension
+    Ext,
+    /// a number too large for a double
+    BigNum,
+}
+
+impl PartialEq for Value {
+    /// Deep equality: kinds, element types, shapes, orders and contents.
+    fn eq(&self, o: &Value) -> bool {
+        match (self, o) {
+            (Value::Null, Value::Null) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Number(a), Value::Number(b)) => a == b,
+            (Value::String(a), Value::String(b)) => a == b,
+            (Value::BigNum(a), Value::BigNum(b)) => a == b,
+            (Value::Array(a), Value::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
+            }
+            (Value::Object(a), Value::Object(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|((ka, va), (kb, vb))| ka == kb && va == vb)
+            }
+            (Value::Nd(a), Value::Nd(b)) => a == b,
+            (Value::Ext(a), Value::Ext(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Debug for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Value::Null => f.write_str("null"),
+            Value::Bool(b) => write!(f, "{b}"),
+            Value::Number(n) => write!(f, "{n}"),
+            Value::String(s) => write!(f, "{:?}", &**s),
+            Value::BigNum(s) => write!(f, "BigNum({:?})", String::from_utf8_lossy(s)),
+            Value::Array(a) => f.debug_list().entries(a.iter()).finish(),
+            Value::Object(o) => {
+                let mut m = f.debug_map();
+                for (k, v) in o.iter() {
+                    m.entry(k, v);
+                }
+                m.finish()
+            }
+            Value::Nd(a) => write!(f, "Nd({}, {:?})", a.dtype.name(), a.dims),
+            Value::Ext(e) => write!(f, "Ext({}, {} bytes)", e.type_id, e.bytes.len()),
+        }
+    }
+}
+
+impl std::fmt::Display for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Value::String(s) => f.write_str(s),
+            Value::BigNum(s) => f.write_str(&String::from_utf8_lossy(s)),
+            Value::Number(n) => f.write_str(&n.text()),
+            _ => write!(f, "{:?}", self),
+        }
+    }
+}
+
+/// Builds a [`Value`] from a Rust type.
+pub trait ToValue {
+    /// The value this becomes.
+    fn to_value(&self) -> Value;
+}
+
+impl ToValue for Value {
+    fn to_value(&self) -> Value {
+        self.clone()
+    }
+}
+
+impl ToValue for bool {
+    fn to_value(&self) -> Value {
+        Value::Bool(*self)
+    }
+}
+
+macro_rules! to_value_int {
+    ($($t:ty => $d:expr,)*) => {
+        $(impl ToValue for $t {
+            fn to_value(&self) -> Value {
+                Value::integer(*self as i64, $d)
+            }
+        })*
+    };
+}
+
+to_value_int! {
+    i8 => DType::Int8,
+    i16 => DType::Int16,
+    i32 => DType::Int32,
+    i64 => DType::Int64,
+    u8 => DType::UInt8,
+    u16 => DType::UInt16,
+    u32 => DType::UInt32,
+    u64 => DType::UInt64,
+}
+
+impl ToValue for f32 {
+    fn to_value(&self) -> Value {
+        Value::Number(Number::float(f64::from(*self), DType::Single))
+    }
+}
+
+impl ToValue for f64 {
+    fn to_value(&self) -> Value {
+        Value::Number(Number::float(*self, DType::Double))
+    }
+}
+
+impl ToValue for str {
+    fn to_value(&self) -> Value {
+        Value::string(self)
+    }
+}
+
+impl ToValue for String {
+    fn to_value(&self) -> Value {
+        Value::string(self)
+    }
+}
+
+impl<T: ToValue> ToValue for [T] {
+    fn to_value(&self) -> Value {
+        Value::list(self.iter().map(ToValue::to_value).collect())
+    }
+}
+
+impl<T: ToValue> ToValue for Vec<T> {
+    fn to_value(&self) -> Value {
+        Value::list(self.iter().map(ToValue::to_value).collect())
+    }
+}
+
+impl<T: ToValue> ToValue for Option<T> {
+    fn to_value(&self) -> Value {
+        match self {
+            Some(v) => v.to_value(),
+            None => Value::Null,
+        }
+    }
+}
+
+/// Reads a [`Value`] as a Rust type: jdai's `get<T>()`.
+///
+/// # Errors
+///
+/// [`Error::Type`] when the value is not of that kind, [`Error::OutOfRange`]
+/// when a number does not fit.
+pub trait FromValue: Sized {
+    /// The value as this type.
+    fn from_value(v: &Value) -> Result<Self>;
+}
+
+impl FromValue for Value {
+    fn from_value(v: &Value) -> Result<Value> {
+        Ok(v.clone())
+    }
+}
+
+impl FromValue for bool {
+    fn from_value(v: &Value) -> Result<bool> {
+        v.as_bool()
+    }
+}
+
+impl FromValue for f64 {
+    fn from_value(v: &Value) -> Result<f64> {
+        v.as_double()
+    }
+}
+
+impl FromValue for f32 {
+    fn from_value(v: &Value) -> Result<f32> {
+        Ok(v.as_double()? as f32)
+    }
+}
+
+macro_rules! from_value_int {
+    ($($t:ty => $get:ident,)*) => {
+        $(impl FromValue for $t {
+            fn from_value(v: &Value) -> Result<$t> {
+                let n = v.as_i64()?;
+                let x = <$t>::try_from(n)
+                    .map_err(|_| Error::OutOfRange(format!("the number {n} does not fit")))?;
+                Ok(x)
+            }
+        })*
+    };
+}
+
+from_value_int! {
+    i8 => as_i64,
+    i16 => as_i64,
+    i32 => as_i64,
+    i64 => as_i64,
+    u8 => as_i64,
+    u16 => as_i64,
+    u32 => as_i64,
+    u64 => as_i64,
+}
+
+impl FromValue for String {
+    fn from_value(v: &Value) -> Result<String> {
+        Ok(v.as_str()?.to_string())
+    }
+}
+
+impl FromValue for Arc<str> {
+    fn from_value(v: &Value) -> Result<Arc<str>> {
+        match v {
+            Value::String(s) => Ok(s.clone()),
+            _ => Err(v.wrong("a string")),
+        }
+    }
+}
+
+impl<T: FromValue> FromValue for Vec<T> {
+    fn from_value(v: &Value) -> Result<Vec<T>> {
+        v.as_array()?.iter().map(T::from_value).collect()
+    }
+}
+
+impl<T: FromValue> FromValue for Option<T> {
+    fn from_value(v: &Value) -> Result<Option<T>> {
+        if v.is_null() {
+            Ok(None)
+        } else {
+            T::from_value(v).map(Some)
+        }
+    }
+}
+
+impl FromValue for NdArray {
+    fn from_value(v: &Value) -> Result<NdArray> {
+        Ok(v.as_ndarray()?.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_kinds_and_their_names() {
+        assert!(Value::Null.is_null());
+        assert_eq!(Value::Null.type_name(), "null");
+        assert_eq!(Value::Bool(true).type_name(), "boolean");
+        assert_eq!(Value::integer(1, DType::Int32).type_name(), "number");
+        assert_eq!(Value::string("s").type_name(), "string");
+        assert_eq!(Value::array().type_name(), "array");
+        assert_eq!(Value::object().type_name(), "object");
+        assert_eq!(Value::Null.kind(), Kind::Null);
+        assert_eq!(Value::Bool(false).kind(), Kind::Bool);
+    }
+
+    #[test]
+    fn the_element_types_follow_the_kind() {
+        assert_eq!(Value::integer(1, DType::Int32).dtype(), DType::Int32);
+        assert_eq!(Value::Bool(true).dtype(), DType::Bool);
+        assert_eq!(Value::string("s").dtype(), DType::Char);
+        assert_eq!(Value::Null.dtype(), DType::Double);
+
+        let a = NdArray::make(DType::Single, &[2, 3], Order::RowMajor, false).unwrap();
+        assert_eq!(Value::nd(a).dtype(), DType::Single);
+    }
+
+    #[test]
+    fn numbers_keep_their_element_type() {
+        let i = Value::integer(-5, DType::Int16);
+        assert!(i.is_integer() && !i.is_unsigned() && !i.is_float());
+        assert_eq!(i.as_i64().unwrap(), -5);
+        assert_eq!(i.as_double().unwrap(), -5.0);
+
+        let u = Value::uinteger(7, DType::UInt8);
+        assert!(u.is_integer() && u.is_unsigned());
+        assert_eq!(u.as_u64().unwrap(), 7);
+
+        let f = Value::Number(Number::float(1.5, DType::Double));
+        assert!(f.is_float() && !f.is_integer());
+        assert_eq!(f.as_double().unwrap(), 1.5);
+        assert_eq!(f.to_string(), "1.5");
+
+        // an int32 1 is not a double 1.0
+        assert_ne!(
+            Value::integer(1, DType::Int32),
+            Value::Number(Number::float(1.0, DType::Double))
+        );
+        assert_eq!(
+            Value::integer(1, DType::Int32),
+            Value::integer(1, DType::Int32)
+        );
+    }
+
+    #[test]
+    fn a_number_out_of_range_is_an_error() {
+        let v = Value::integer(-1, DType::Int64);
+        assert!(v.as_u64().is_err());
+        assert!(Value::integer(1, DType::Int64).as_u64().is_ok());
+
+        let big = Value::integer(i64::MAX, DType::Int64);
+        assert!(i8::from_value(&big).is_err());
+        assert!(i64::from_value(&big).is_ok());
+        assert!(u8::from_value(&Value::integer(-1, DType::Int64)).is_err());
+    }
+
+    #[test]
+    fn the_wrong_kind_is_a_type_error() {
+        let v = Value::string("no");
+        assert!(v.as_bool().is_err());
+        assert!(v.as_double().is_err());
+        assert!(v.as_i64().is_err());
+        assert!(v.as_array().is_err());
+        assert!(v.as_object().is_err());
+        assert!(v.as_ndarray().is_err());
+        assert!(v.as_extension().is_err());
+
+        let e = v.as_double().unwrap_err();
+        assert!(e.is_type());
+        assert_eq!(e.to_string(), "the value is not a number (it is string)");
+        assert_eq!(
+            Value::Null.as_str().unwrap_err().to_string(),
+            "the value is not a string (it is null)"
+        );
+    }
+
+    #[test]
+    fn lists_grow_and_objects_keep_their_order() {
+        let mut v = Value::Null;
+        v.push(Value::integer(1, DType::Int64));
+        v.push(Value::integer(2, DType::Int64));
+        assert!(v.is_array());
+        assert_eq!(v.size(), 2);
+        assert_eq!(v.index(1).unwrap().as_i64().unwrap(), 2);
+        assert!(v.index(9).is_none());
+        assert!(v.at_index(9).is_err());
+
+        let mut o = Value::Null;
+        o.set("b", Value::integer(1, DType::Int64));
+        o.set("a", Value::integer(2, DType::Int64));
+        o.set("b", Value::integer(3, DType::Int64)); // replaces, keeps the place
+        assert_eq!(o.as_object().unwrap()[0].0, "b");
+        assert_eq!(o.at("b").unwrap().as_i64().unwrap(), 3);
+        assert!(o.contains("a") && !o.contains("c"));
+        assert_eq!(o.remove("a").unwrap().as_i64().unwrap(), 2);
+        assert!(o.remove("a").is_none());
+        assert_eq!(o.size(), 1);
+    }
+
+    #[test]
+    fn an_item_past_the_end_grows_the_list() {
+        let mut v = Value::Null;
+        v.set_index(2, Value::integer(9, DType::Int64));
+        assert_eq!(v.size(), 3);
+        assert!(v.index(0).unwrap().is_null());
+        assert_eq!(v.remove_index(0).unwrap().size(), 0);
+        assert!(v.remove_index(99).is_none());
+    }
+
+    #[test]
+    fn clearing_empties_a_value_of_its_kind() {
+        let mut v = Value::integer(5, DType::Int32);
+        v.clear();
+        assert_eq!(v.as_i64().unwrap(), 0);
+        assert_eq!(v.dtype(), DType::Int32);
+
+        let mut v = Value::list(vec![Value::integer(1, DType::Int64)]);
+        v.clear();
+        assert!(v.is_empty() && v.is_array());
+
+        let mut v = Value::string("text");
+        v.clear();
+        assert_eq!(v.as_str().unwrap(), "");
+
+        let mut v = Value::Null;
+        v.clear();
+        assert!(v.is_null());
+    }
+
+    #[test]
+    fn a_clone_shares_and_a_change_copies() {
+        let a = Value::list(vec![Value::integer(1, DType::Int64); 4]);
+        let mut b = a.clone();
+        assert!(matches!(b, Value::Array(ref x) if Arc::strong_count(x) == 2));
+
+        b.push(Value::integer(2, DType::Int64)); // copies: a still holds its own
+        assert_eq!(a.size(), 4);
+        assert_eq!(b.size(), 5);
+    }
+
+    #[test]
+    fn equality_is_deep() {
+        assert_eq!(Value::list(vec![]), Value::array());
+        assert_ne!(
+            Value::list(vec![Value::integer(1, DType::Int64)]),
+            Value::array()
+        );
+        assert_ne!(Value::string("a"), Value::bignum("a"));
+
+        let mut o = Value::object();
+        o.set("k", Value::integer(1, DType::Int64));
+        let mut p = Value::object();
+        p.set("k", Value::integer(1, DType::Int64));
+        assert_eq!(o, p);
+        p.set("j", Value::Null);
+        assert_ne!(o, p);
+    }
+
+    #[test]
+    fn rust_types_build_values() {
+        assert_eq!(true.to_value(), Value::Bool(true));
+        assert_eq!(7i32.to_value(), Value::integer(7, DType::Int32));
+        assert_eq!(7u8.to_value(), Value::uinteger(7, DType::UInt8));
+        assert_eq!(
+            1.5f64.to_value(),
+            Value::Number(Number::float(1.5, DType::Double))
+        );
+        assert_eq!("s".to_value(), Value::string("s"));
+        assert_eq!(
+            vec![1i32, 2].to_value(),
+            Value::list(vec![1i32.to_value(), 2i32.to_value()])
+        );
+        assert_eq!(None::<i32>.to_value(), Value::Null);
+        assert_eq!(Some(1i32).to_value(), Value::integer(1, DType::Int32));
+    }
+
+    #[test]
+    fn values_read_back_as_rust_types() {
+        assert!(bool::from_value(&Value::Bool(true)).unwrap());
+        assert_eq!(
+            i32::from_value(&Value::integer(7, DType::Int64)).unwrap(),
+            7
+        );
+        assert_eq!(
+            f64::from_value(&Value::integer(7, DType::Int64)).unwrap(),
+            7.0
+        );
+        assert_eq!(String::from_value(&Value::string("s")).unwrap(), "s");
+        assert_eq!(
+            Vec::<i32>::from_value(&vec![1i32, 2].to_value()).unwrap(),
+            vec![1, 2]
+        );
+        assert_eq!(Option::<i32>::from_value(&Value::Null).unwrap(), None);
+    }
+
+    #[test]
+    fn an_nd_array_holds_its_elements() {
+        let mut a = NdArray::make(DType::Int32, &[2, 3], Order::RowMajor, false).unwrap();
+        assert_eq!(a.numel(), 6);
+        assert_eq!(a.elem_size(), 4);
+        assert_eq!(a.nbytes(), 24);
+        assert!(!a.order_free()); // two extents above 1
+
+        // write 0..6 as int32 and read them back
+        for i in 0..6 {
+            a.bytes_mut()[i * 4..i * 4 + 4].copy_from_slice(&(i as i32).to_le_bytes());
+        }
+        for i in 0..6 {
+            assert_eq!(a.get(i), i as f64);
+        }
+
+        assert_eq!(
+            NdArray::from_bytes(
+                DType::Int32,
+                vec![2, 3],
+                Order::RowMajor,
+                false,
+                a.bytes().to_vec()
+            )
+            .unwrap(),
+            a
+        );
+        assert!(
+            NdArray::from_bytes(DType::Int32, vec![2, 3], Order::RowMajor, false, vec![0; 4])
+                .is_err()
+        );
+        assert!(NdArray::make(DType::Int32, &[], Order::RowMajor, false).is_err());
+
+        // a complex array is twice the element size
+        let c = NdArray::make(DType::Single, &[2], Order::RowMajor, true).unwrap();
+        assert_eq!(c.elem_size(), 8);
+        assert_eq!(c.nbytes(), 16);
+    }
+
+    #[test]
+    fn every_element_type_reads_as_a_double() {
+        let cases: &[(DType, Vec<u8>, f64)] = &[
+            (DType::Int8, vec![0xFE], -2.0),
+            (DType::UInt8, vec![0xFF], 255.0),
+            (DType::Int16, vec![0x00, 0x80], -32768.0),
+            (DType::UInt16, vec![0xFF, 0xFF], 65535.0),
+            (DType::Int32, vec![0xFF, 0xFF, 0xFF, 0xFF], -1.0),
+            (DType::UInt32, vec![0xFF, 0xFF, 0xFF, 0xFF], 4294967295.0),
+            (DType::Int64, vec![0xFF; 8], -1.0),
+            (DType::UInt64, vec![0xFF; 8], 18446744073709551615.0),
+            (DType::Bool, vec![1], 1.0),
+            (DType::Char, vec![b'A'], 65.0),
+            (DType::Byte, vec![7], 7.0),
+            (DType::Single, 1.5f32.to_le_bytes().to_vec(), 1.5),
+            (DType::Double, 1.5f64.to_le_bytes().to_vec(), 1.5),
+        ];
+
+        for &(t, ref bytes, want) in cases {
+            assert_eq!(element_as_f64(t, bytes), want, "{}", t.name());
+        }
+
+        // a half reads through the half conversion
+        assert_eq!(
+            element_as_f64(DType::Half, &f32_to_half(1.0).to_le_bytes()),
+            1.0
+        );
+        assert_eq!(
+            element_as_f64(DType::Half, &f32_to_half(-2.5).to_le_bytes()),
+            -2.5
+        );
+    }
+
+    #[test]
+    fn an_array_can_change_its_order() {
+        // a 2x3 row-major array of 0..6, read as column major
+        let mut a = NdArray::make(DType::Int32, &[2, 3], Order::RowMajor, false).unwrap();
+        for i in 0..6 {
+            a.bytes_mut()[i * 4..i * 4 + 4].copy_from_slice(&(i as i32).to_le_bytes());
+        }
+
+        // the logical shape does not change: only the memory layout does
+        let c = a.to_order(Order::ColMajor);
+        assert_eq!(c.dims, vec![2, 3]);
+        assert_eq!(c.order, Order::ColMajor);
+
+        // element (i, j) sits at i*3 + j when row major and at i + j*2 when
+        // column major, so the memory reads 0,3,1,4,2,5
+        let want = [0, 3, 1, 4, 2, 5];
+        for (k, &w) in want.iter().enumerate() {
+            assert_eq!(c.get(k), w as f64, "element {k}");
+        }
+
+        // and back again
+        let r = c.to_order(Order::RowMajor);
+        assert_eq!(r.dims, vec![2, 3]);
+        assert_eq!(r.order, Order::RowMajor);
+        for k in 0..6 {
+            assert_eq!(r.get(k), k as f64);
+        }
+
+        // an order-free array is shared, not copied
+        let one = NdArray::make(DType::Int32, &[1, 4], Order::RowMajor, false).unwrap();
+        assert!(one.order_free());
+        assert_eq!(one.to_order(Order::ColMajor).bytes(), one.bytes());
+    }
+
+    #[test]
+    fn a_debug_print_does_not_panic() {
+        let v = Value::list(vec![
+            Value::Null,
+            Value::Bool(true),
+            Value::integer(1, DType::Int64),
+            Value::string("s"),
+            Value::bignum("12345678901234567890123"),
+            Value::object(),
+            Value::extension(1, vec![0]),
+            Value::nd(NdArray::make(DType::Double, &[2], Order::RowMajor, false).unwrap()),
+        ]);
+        let s = format!("{:?}", v);
+        assert!(s.contains("null") && s.contains("true") && s.contains("BigNum"));
+    }
+
+    #[test]
+    fn a_buffer_holds_its_bytes() {
+        let mut b = Buffer::zeroed(4);
+        assert_eq!(b.len(), 4);
+        assert!(!b.is_empty());
+        assert_eq!(b.as_slice(), &[0, 0, 0, 0]);
+
+        b.as_mut_slice()[1..3].copy_from_slice(&[1, 2]);
+        assert_eq!(b.as_slice(), &[0, 1, 2, 0]);
+
+        b.clear();
+        assert!(b.is_empty());
+        assert_eq!(b.len(), 0);
+
+        let b = Buffer::from_bytes(vec![7, 8]);
+        assert_eq!(b.as_slice(), &[7, 8]);
+        assert_eq!(Buffer::default().len(), 0);
+    }
+
+    #[test]
+    fn a_number_reads_as_every_rust_type() {
+        let i = Number::int(-5, DType::Int32);
+        assert_eq!(i.as_f64(), -5.0);
+        assert_eq!(i.as_i64(), -5);
+        assert_eq!(i.as_u64(), u64::MAX - 4);
+        assert_eq!(i.as_f32(), -5.0);
+        assert_eq!(i.text(), "-5");
+
+        let u = Number::uint(7, DType::UInt8);
+        assert_eq!(u.as_f64(), 7.0);
+        assert_eq!(u.as_i64(), 7);
+        assert_eq!(u.as_u64(), 7);
+        assert_eq!(u.as_f32(), 7.0);
+        assert_eq!(u.text(), "7");
+
+        let f = Number::float(1.5, DType::Double);
+        assert_eq!(f.as_f64(), 1.5);
+        assert_eq!(f.as_i64(), 1);
+        assert_eq!(f.as_u64(), 1);
+        assert_eq!(f.as_f32(), 1.5);
+        assert_eq!(f.text(), "1.5");
+
+        // a single keeps its own precision, and a half is read back through it,
+        // so a value it cannot hold comes back as the nearest one it can
+        assert_eq!(Number::float(1.1, DType::Single).as_f32(), 1.1f32);
+        assert_eq!(Number::float(2.0, DType::Half).as_f32(), 2.0);
+        assert_eq!(Number::float(2.0 + 1e-4, DType::Half).as_f32(), 2.0);
+        assert_eq!(Number::float(2.0, DType::Half).text(), "2");
+    }
+
+    #[test]
+    fn numbers_of_different_kinds_are_not_equal() {
+        assert_ne!(Number::int(1, DType::Int64), Number::uint(1, DType::UInt64));
+        assert_ne!(
+            Number::int(1, DType::Int64),
+            Number::float(1.0, DType::Double)
+        );
+        assert_eq!(Number::int(1, DType::Int64), Number::int(1, DType::Int64));
+        assert_eq!(
+            Number::uint(1, DType::UInt64),
+            Number::uint(1, DType::UInt64)
+        );
+        // and a NaN equals itself, as a value does
+        assert_eq!(
+            Number::float(f64::NAN, DType::Double),
+            Number::float(f64::NAN, DType::Double)
+        );
+
+        let n = Number::float(1.5, DType::Double);
+        assert!(format!("{n}").contains("1.5"));
+    }
+
+    #[test]
+    fn every_kind_says_what_it_is() {
+        let a = NdArray::make(DType::Double, &[2], Order::RowMajor, false).unwrap();
+        let all = [
+            (Value::null(), Kind::Null, "null"),
+            (Value::Bool(true), Kind::Bool, "boolean"),
+            (Value::integer(1, DType::Int64), Kind::Number, "number"),
+            (Value::string("s"), Kind::String, "string"),
+            (Value::array(), Kind::Array, "array"),
+            (Value::object(), Kind::Object, "object"),
+            (Value::nd(a), Kind::Nd, "ndarray"),
+            (Value::extension(1, vec![0]), Kind::Ext, "extension"),
+            (Value::bignum("1"), Kind::BigNum, "bignum"),
+        ];
+
+        for (v, kind, name) in all {
+            assert_eq!(v.kind(), kind);
+            assert_eq!(v.type_name(), name);
+        }
+    }
+
+    #[test]
+    fn the_kind_predicates_agree() {
+        let a = NdArray::make(DType::Double, &[2], Order::RowMajor, false).unwrap();
+        assert!(Value::Bool(true).is_bool());
+        assert!(Value::integer(1, DType::Int64).is_number());
+        assert!(Value::string("s").is_string());
+        assert!(Value::object().is_object());
+        assert!(Value::extension(1, vec![0]).is_extension());
+        assert!(Value::nd(a).is_ndarray());
+        assert!(Value::bignum("1").is_bignum());
+
+        // a primitive is a scalar, a structured one holds others
+        assert!(Value::integer(1, DType::Int64).is_primitive());
+        assert!(Value::string("s").is_primitive());
+        assert!(!Value::array().is_primitive());
+        assert!(Value::array().is_structured());
+        assert!(Value::object().is_structured());
+        assert!(!Value::integer(1, DType::Int64).is_structured());
+    }
+
+    #[test]
+    fn the_constructors_make_what_they_say() {
+        assert!(Value::null().is_null());
+        assert_eq!(Value::array().size(), 0);
+        assert_eq!(Value::list(vec![Value::integer(1, DType::Int64)]).size(), 1);
+        assert_eq!(Value::object().size(), 0);
+        assert_eq!(Value::map(vec![("a".into(), Value::Null)]).size(), 1);
+        assert_eq!(Value::string("s").as_str().unwrap(), "s");
+
+        // a number of an integer element type stays an integer, and of a floating
+        // one becomes a double
+        assert!(Value::number(DType::Int32, 1.0).is_integer());
+        assert!(Value::number(DType::Double, 1.0).is_float());
+        assert!(Value::integer(i64::MAX, DType::Int64).is_integer());
+        // an unsigned element type stays unsigned, and a signed one does not
+        assert!(Value::uinteger(u64::MAX, DType::UInt64).is_unsigned());
+        assert!(!Value::integer(1, DType::Int64).is_unsigned());
+        // a float element type takes the double as it is
+        assert!(Value::number(DType::Double, 1.5).is_float());
+    }
+
+    #[test]
+    fn a_size_counts_what_it_holds() {
+        let a = NdArray::make(DType::Double, &[2, 3], Order::RowMajor, false).unwrap();
+        assert_eq!(Value::nd(a).size(), 6);
+        assert_eq!(Value::integer(1, DType::Int64).size(), 1);
+        assert_eq!(Value::string("s").size(), 1);
+        assert_eq!(Value::Null.size(), 0);
+    }
+
+    #[test]
+    fn a_boolean_reads_from_any_scalar() {
+        assert!(Value::integer(1, DType::Int64).as_bool().unwrap());
+        assert!(!Value::integer(0, DType::Int64).as_bool().unwrap());
+        assert!(Value::number(DType::Double, 2.5).as_bool().unwrap());
+        assert_eq!(Value::Bool(false).as_double().unwrap(), 0.0);
+        assert_eq!(Value::Bool(true).as_double().unwrap(), 1.0);
+    }
+
+    #[test]
+    fn a_member_can_be_replaced_and_removed() {
+        let mut v = Value::map(vec![("a".into(), Value::integer(1, DType::Int64))]);
+        v.set("a", Value::integer(2, DType::Int64));
+        v.set("b", Value::Null);
+        assert_eq!(v.at("a").unwrap().as_i64().unwrap(), 2);
+        assert_eq!(v.size(), 2);
+
+        assert_eq!(v.remove("a").unwrap().as_i64().unwrap(), 2);
+        assert!(v.remove("a").is_none());
+        assert!(v.remove("nope").is_none());
+        assert_eq!(v.size(), 1);
+
+        // an item can be replaced and removed too
+        let mut l = Value::list(vec![Value::integer(1, DType::Int64)]);
+        l.set_index(0, Value::integer(9, DType::Int64));
+        l.set_index(2, Value::Null);
+        assert_eq!(l.index(2).unwrap(), &Value::Null);
+        assert_eq!(l.remove_index(0).unwrap().as_i64().unwrap(), 9);
+        assert!(l.remove_index(9).is_none());
+    }
+
+    #[test]
+    fn clearing_empties_every_kind() {
+        let a = NdArray::make(DType::Double, &[2], Order::RowMajor, false).unwrap();
+        let mut v = Value::Bool(true);
+        v.clear();
+        assert!(!v.as_bool().unwrap());
+
+        let mut v = Value::integer(5, DType::Int64);
+        v.clear();
+        assert_eq!(v.as_i64().unwrap(), 0);
+
+        let mut v = Value::string("s");
+        v.clear();
+        assert_eq!(v.as_str().unwrap(), "");
+
+        let mut v = Value::bignum("12345");
+        v.clear();
+        assert_eq!(v.as_bytes().unwrap(), b"");
+
+        let mut v = Value::list(vec![Value::integer(1, DType::Int64)]);
+        v.clear();
+        assert_eq!(v.size(), 0);
+
+        let mut v = Value::map(vec![("a".into(), Value::Null)]);
+        v.clear();
+        assert_eq!(v.size(), 0);
+
+        let mut v = Value::nd(a);
+        v.clear();
+        assert_eq!(v.as_ndarray().unwrap().numel(), 2);
+        assert!(v.as_ndarray().unwrap().bytes().iter().all(|b| *b == 0));
+
+        let mut v = Value::extension(1, vec![0, 1]);
+        v.clear();
+        assert!(v.as_extension().unwrap().bytes.is_empty());
+
+        // null stays null
+        let mut v = Value::Null;
+        v.clear();
+        assert!(v.is_null());
+    }
+
+    #[test]
+    fn two_arrays_compare_their_contents() {
+        let a = NdArray::make(DType::Double, &[2], Order::RowMajor, false).unwrap();
+        let b = NdArray::make(DType::Double, &[2], Order::RowMajor, false).unwrap();
+        assert_eq!(Value::nd(a.clone()), Value::nd(b.clone()));
+
+        let c = NdArray::make(DType::Single, &[2], Order::RowMajor, false).unwrap();
+        assert_ne!(Value::nd(c), Value::nd(b));
+    }
+
+    #[test]
+    fn a_value_displays_as_its_text() {
+        assert_eq!(Value::string("s").to_string(), "s");
+        assert_eq!(
+            Value::bignum("12345678901234567890").to_string(),
+            "12345678901234567890"
+        );
+        assert_eq!(Value::integer(3, DType::Int64).to_string(), "3");
+    }
+
+    #[test]
+    fn rust_types_build_values_and_read_back() {
+        assert_eq!(true.to_value(), Value::Bool(true));
+        assert_eq!(1i8.to_value(), Value::integer(1, DType::Int8));
+        assert_eq!(1u16.to_value(), Value::uinteger(1, DType::UInt16));
+        assert_eq!(f32::from_value(&1.5f32.to_value()).unwrap(), 1.5);
+        assert_eq!(1.5f64.to_value().as_double().unwrap(), 1.5);
+        assert_eq!("s".to_value(), Value::string("s"));
+        assert_eq!(String::from("s").to_value(), Value::string("s"));
+        assert_eq!(vec![1i8, 2].to_value().size(), 2);
+        assert_eq!(None::<i8>.to_value(), Value::Null);
+        assert_eq!(
+            Value::integer(1, DType::Int64).to_value(),
+            Value::integer(1, DType::Int64)
+        );
+
+        assert_eq!(i8::from_value(&Value::integer(1, DType::Int64)).unwrap(), 1);
+        assert_eq!(
+            f32::from_value(&Value::number(DType::Double, 1.5)).unwrap(),
+            1.5
+        );
+        assert_eq!(String::from_value(&Value::string("s")).unwrap(), "s");
+        assert_eq!(&*<Arc<str>>::from_value(&Value::string("s")).unwrap(), "s");
+        assert_eq!(
+            Vec::<i8>::from_value(&Value::list(vec![Value::integer(1, DType::Int8)])).unwrap(),
+            vec![1]
+        );
+        assert_eq!(Option::<i8>::from_value(&Value::Null).unwrap(), None);
+        assert_eq!(
+            Value::from_value(&Value::integer(1, DType::Int64))
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            1
+        );
+        // a number reads as a boolean, as a value does
+        assert!(bool::from_value(&Value::integer(1, DType::Int64)).unwrap());
+    }
+
+    #[test]
+    fn an_array_reads_back_as_an_array() {
+        let a = NdArray::make(DType::Double, &[2], Order::RowMajor, false).unwrap();
+        let v = Value::nd(a);
+        let back = NdArray::from_value(&v).unwrap();
+        assert_eq!(back.dims, vec![2]);
+        assert!(NdArray::from_value(&Value::Null).is_err());
+    }
+}

@@ -1,0 +1,1589 @@
+// Copyright (c) 2026 Qianqian Fang. All rights reserved.
+// Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
+
+//! JSON text: reading it into values and writing values back out.
+//!
+//! The reader follows the JSON grammar and jdai's own rules for numbers — a
+//! whole number can stay an integer, and one beyond 2^53 can stay an exact
+//! `u64` — and its strings decode `\u` escapes and surrogate pairs. The writer
+//! prints doubles in the shortest form that reads back exactly.
+//!
+//! The JSON-Mmap locators of C++ jdai's reader and writer belong to the file
+//! layer and come with it.
+
+use crate::dtype::DType;
+use crate::error::{Error, Result};
+use crate::ryu;
+use crate::value::{NdArray, Order, Value};
+
+/// How JSON text is read.
+#[derive(Clone, Debug)]
+pub struct JsonReadOptions {
+    /// The deepest nesting allowed.
+    pub max_depth: usize,
+    /// Rectangular nested lists holding only numbers become one row-major
+    /// N-D array of doubles, as jsonlab's fast array parser does.
+    pub numeric_arrays: bool,
+    /// Accept the `NaN`, `Infinity` and `-Infinity` literals, which are not
+    /// JSON but many tools write them.
+    pub allow_nan: bool,
+    /// Whole numbers beyond 2^53 as int64/uint64 rather than doubles that lose
+    /// precision.
+    pub big_integers: bool,
+    /// Whole-number literals as integers, and as a big number beyond 64 bits,
+    /// as Python's json module reads them.
+    pub integers: bool,
+}
+
+impl Default for JsonReadOptions {
+    fn default() -> Self {
+        JsonReadOptions {
+            max_depth: 1024,
+            numeric_arrays: false,
+            allow_nan: true,
+            big_integers: true,
+            integers: false,
+        }
+    }
+}
+
+/// What to write for a number that is not finite.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NonFinite {
+    /// `null`, which is what JSON has
+    Null,
+    /// the JData strings `"_NaN_"`, `"_Inf_"`, `"-_Inf_"`
+    JData,
+    /// the bare literals `NaN`, `Infinity`, `-Infinity`, which are not JSON
+    Literal,
+    /// the JData strings, as `save()` of a JData value writes them
+    Auto,
+}
+
+/// How JSON text is written.
+#[derive(Clone, Debug)]
+pub struct JsonWriteOptions {
+    /// The indentation per level; empty writes everything on one line.
+    pub indent: String,
+    /// Digits of doubles: 0 writes the shortest text that reads back exactly,
+    /// N writes `%.Ng` with N at most 17.
+    pub float_digits: i32,
+    /// What a number that is not finite becomes.
+    pub nonfinite: NonFinite,
+    /// Escape `/` as `\/`.
+    pub escape_slash: bool,
+    /// A newline at the end of the text.
+    pub final_newline: bool,
+    /// Floating-point numbers always read as such: whole ones get `.0`.
+    pub float_point: bool,
+}
+
+impl Default for JsonWriteOptions {
+    fn default() -> Self {
+        JsonWriteOptions {
+            indent: String::new(),
+            float_digits: 0,
+            nonfinite: NonFinite::Auto,
+            escape_slash: false,
+            final_newline: false,
+            float_point: false,
+        }
+    }
+}
+
+impl JsonWriteOptions {
+    /// Indented text, `spaces` spaces per level.
+    pub fn pretty(spaces: usize) -> JsonWriteOptions {
+        JsonWriteOptions {
+            indent: " ".repeat(spaces),
+            ..Default::default()
+        }
+    }
+}
+
+fn is_ws(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+fn is_digit(c: u8) -> bool {
+    c.is_ascii_digit()
+}
+
+/// Powers of ten up to 10^22, which a double holds exactly.
+const POW10: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+/// The reader: a byte slice, its position, and the options.
+struct Reader<'a> {
+    s: &'a [u8],
+    o: &'a JsonReadOptions,
+    depth: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn bad(&self, p: usize, what: &str) -> Error {
+        Error::malformed(format!("json: {what}"), p)
+    }
+
+    /// The position after the white space at `p`.
+    fn skip(&self, mut p: usize) -> usize {
+        while p < self.s.len() && is_ws(self.s[p]) {
+            p += 1;
+        }
+        p
+    }
+
+    /// Four hexadecimal digits at `q`.
+    fn hex4(&self, q: usize) -> Option<u32> {
+        if q + 4 > self.s.len() {
+            return None;
+        }
+
+        let mut v: u32 = 0;
+        for &h in &self.s[q..q + 4] {
+            let d = match h {
+                b'0'..=b'9' => u32::from(h - b'0'),
+                b'a'..=b'f' => u32::from(h - b'a') + 10,
+                b'A'..=b'F' => u32::from(h - b'A') + 10,
+                _ => return None,
+            };
+            v = v * 16 + d;
+        }
+
+        Some(v)
+    }
+
+    /// The text of the string whose opening quote is at `p`; `p` ends past the
+    /// closing quote.
+    fn text(&self, pos: &mut usize) -> Result<String> {
+        let mut p = *pos + 1;
+        let mut out = String::with_capacity(self.s.len() / 2);
+
+        loop {
+            // the run up to the next quote or escape, copied at once
+            let mut q = p;
+            while q < self.s.len() && self.s[q] != b'"' && self.s[q] != b'\\' {
+                if self.s[q] < 0x20 {
+                    return Err(self.bad(q, "a control character inside a string"));
+                }
+                q += 1;
+            }
+
+            out.push_str(&String::from_utf8_lossy(&self.s[p..q]));
+            p = q;
+
+            if p >= self.s.len() {
+                return Err(self.bad(p, "the text ends inside a string"));
+            }
+
+            if self.s[p] == b'"' {
+                *pos = p + 1;
+                return Ok(out);
+            }
+
+            // an escape
+            if p + 1 >= self.s.len() {
+                return Err(self.bad(p, "the text ends right after an escape character"));
+            }
+
+            let e = self.s[p + 1];
+            p += 2;
+
+            match e {
+                b'"' | b'\\' | b'/' => out.push(e as char),
+                b'b' => out.push('\u{8}'),
+                b'f' => out.push('\u{c}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    let cp = self
+                        .hex4(p)
+                        .ok_or_else(|| self.bad(p, "a \\u escape needs four hexadecimal digits"))?;
+                    p += 4;
+
+                    // a high surrogate joins the low one after it
+                    let cp = if (0xD800..0xDC00).contains(&cp)
+                        && p + 6 <= self.s.len()
+                        && self.s[p] == b'\\'
+                        && self.s[p + 1] == b'u'
+                    {
+                        match self.hex4(p + 2) {
+                            Some(lo) if (0xDC00..0xE000).contains(&lo) => {
+                                p += 6;
+                                0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                            }
+                            _ => cp,
+                        }
+                    } else {
+                        cp
+                    };
+
+                    push_utf8(&mut out, cp);
+                }
+                other => {
+                    return Err(self.bad(p - 2, &format!("an unknown escape \\{}", other as char)));
+                }
+            }
+        }
+    }
+
+    /// The number at `p`: a double, or an exact integer when the options ask.
+    fn number(&self, pos: &mut usize) -> Result<Value> {
+        let mut p = *pos;
+        let start = p;
+        let mut neg = false;
+
+        if self.s[p] == b'-' {
+            neg = true;
+            p += 1;
+        }
+
+        if p >= self.s.len() || !is_digit(self.s[p]) {
+            // -Infinity, which is not JSON but tools write it
+            if self.o.allow_nan && neg && self.s.len() - p >= 8 && &self.s[p..p + 8] == b"Infinity"
+            {
+                *pos = p + 8;
+                return Ok(Value::Number(crate::value::Number::float(
+                    f64::NEG_INFINITY,
+                    DType::Double,
+                )));
+            }
+
+            return Err(self.bad(start, "a number was expected"));
+        }
+
+        let mut mant: u64 = 0;
+        let mut digits = 0usize; // significant digits kept, up to 19
+        let mut dropped = 0usize; // integer digits beyond the 19
+        let mut mant20: u64 = 0;
+        let mut fits20 = false;
+        let leading_zero = self.s[p] == b'0';
+
+        while p < self.s.len() && is_digit(self.s[p]) {
+            let d = u64::from(self.s[p] - b'0');
+            if digits < 19 {
+                if mant != 0 || d != 0 {
+                    mant = mant * 10 + d;
+                    digits += 1;
+                }
+            } else {
+                // a 20-digit number that still fits 64 bits: kept apart, for
+                // the integer results only
+                fits20 = dropped == 0 && mant <= (u64::MAX - d) / 10;
+                if fits20 {
+                    mant20 = mant * 10 + d;
+                }
+                dropped += 1;
+            }
+            p += 1;
+        }
+
+        let whole20 = fits20 && dropped == 1;
+
+        if leading_zero && p - start - usize::from(neg) > 1 {
+            return Err(self.bad(start, "a number with a leading zero"));
+        }
+
+        let mut exp10 = dropped as i32;
+        let mut integral = true;
+
+        if p < self.s.len() && self.s[p] == b'.' {
+            integral = false;
+            p += 1;
+
+            if p >= self.s.len() || !is_digit(self.s[p]) {
+                return Err(self.bad(p, "a digit was expected after '.'"));
+            }
+
+            while p < self.s.len() && is_digit(self.s[p]) {
+                if digits < 19 {
+                    let d = u64::from(self.s[p] - b'0');
+                    if mant != 0 || d != 0 {
+                        mant = mant * 10 + d;
+                        digits += 1;
+                    }
+                    exp10 -= 1;
+                } else {
+                    // beyond 19 digits the exact fast path no longer applies
+                    dropped = 1000;
+                }
+                p += 1;
+            }
+        }
+
+        if p < self.s.len() && (self.s[p] == b'e' || self.s[p] == b'E') {
+            integral = false;
+            p += 1;
+            let mut eneg = false;
+
+            if p < self.s.len() && (self.s[p] == b'+' || self.s[p] == b'-') {
+                eneg = self.s[p] == b'-';
+                p += 1;
+            }
+
+            if p >= self.s.len() || !is_digit(self.s[p]) {
+                return Err(self.bad(p, "a digit was expected in the exponent"));
+            }
+
+            let mut e: i32 = 0;
+            while p < self.s.len() && is_digit(self.s[p]) {
+                if e < 100_000 {
+                    e = e * 10 + i32::from(self.s[p] - b'0');
+                }
+                p += 1;
+            }
+
+            exp10 += if eneg { -e } else { e };
+        }
+
+        *pos = p;
+
+        if integral && self.o.integers {
+            if whole20 && !neg {
+                // above 10^19: beyond int64 too
+                return Ok(Value::uinteger(mant20, DType::UInt64));
+            }
+
+            if dropped == 0 {
+                if !neg {
+                    return Ok(if mant <= i64::MAX as u64 {
+                        Value::integer(mant as i64, DType::Int64)
+                    } else {
+                        Value::uinteger(mant, DType::UInt64)
+                    });
+                }
+
+                if mant <= 1u64 << 63 {
+                    return Ok(Value::integer(0u64.wrapping_sub(mant) as i64, DType::Int64));
+                }
+            }
+
+            return Ok(Value::bignum(
+                std::str::from_utf8(&self.s[start..p]).unwrap_or_default(),
+            ));
+        }
+
+        // whole numbers that a double cannot hold exactly
+        if integral && self.o.big_integers && whole20 && !neg {
+            return Ok(Value::uinteger(mant20, DType::UInt64));
+        }
+
+        if integral && self.o.big_integers && dropped == 0 && mant > 1u64 << 53 {
+            if !neg {
+                return Ok(Value::uinteger(mant, DType::UInt64));
+            }
+
+            if mant <= 1u64 << 63 {
+                return Ok(Value::integer(0u64.wrapping_sub(mant) as i64, DType::Int64));
+            }
+        }
+
+        // exact: a mantissa below 2^53 and a power of ten a double holds
+        if dropped < 1000 && mant <= 1u64 << 53 && (-22..=22).contains(&exp10) {
+            let mut d = mant as f64;
+            d = if exp10 < 0 {
+                d / POW10[(-exp10) as usize]
+            } else {
+                d * POW10[exp10 as usize]
+            };
+            return Ok(Value::Number(crate::value::Number::float(
+                if neg { -d } else { d },
+                DType::Double,
+            )));
+        }
+
+        if mant == 0 && dropped < 1000 {
+            return Ok(Value::Number(crate::value::Number::float(
+                if neg { -0.0 } else { 0.0 },
+                DType::Double,
+            )));
+        }
+
+        // the general path: Rust's parser is correctly rounded, so it needs no
+        // library of its own
+        let token = std::str::from_utf8(&self.s[start..p]).unwrap_or_default();
+        match token.parse::<f64>() {
+            Ok(d) => Ok(Value::Number(crate::value::Number::float(d, DType::Double))),
+            Err(_) => Err(self.bad(start, "a number was expected")),
+        }
+    }
+
+    /// The value at `p`.
+    fn value(&mut self, pos: &mut usize) -> Result<Value> {
+        let mut p = self.skip(*pos);
+
+        if p >= self.s.len() {
+            return Err(self.bad(p, "a value was expected"));
+        }
+
+        self.depth += 1;
+        if self.depth > self.o.max_depth {
+            return Err(self.bad(p, "the data are nested too deeply"));
+        }
+
+        let v = match self.s[p] {
+            b'"' => Value::string(self.text(&mut p)?),
+            b'{' => self.object(&mut p)?,
+            b'[' => self.array(&mut p)?,
+            b'-' | b'0'..=b'9' => self.number(&mut p)?,
+            _ => {
+                let rest = &self.s[p..];
+                if rest.starts_with(b"true") {
+                    p += 4;
+                    Value::Bool(true)
+                } else if rest.starts_with(b"false") {
+                    p += 5;
+                    Value::Bool(false)
+                } else if rest.starts_with(b"null") {
+                    p += 4;
+                    Value::Null
+                } else if self.o.allow_nan && rest.starts_with(b"NaN") {
+                    p += 3;
+                    Value::Number(crate::value::Number::float(f64::NAN, DType::Double))
+                } else if self.o.allow_nan && rest.starts_with(b"Infinity") {
+                    p += 8;
+                    Value::Number(crate::value::Number::float(f64::INFINITY, DType::Double))
+                } else {
+                    return Err(self.bad(p, "a value was expected"));
+                }
+            }
+        };
+
+        self.depth -= 1;
+        *pos = self.skip(p);
+        Ok(v)
+    }
+
+    /// The object at `p`, on its `{`.
+    fn object(&mut self, pos: &mut usize) -> Result<Value> {
+        let mut p = self.skip(*pos + 1);
+
+        if p < self.s.len() && self.s[p] == b'}' {
+            *pos = self.skip(p + 1);
+            return Ok(Value::object());
+        }
+
+        let mut members: Vec<(String, Value)> = Vec::new();
+
+        loop {
+            p = self.skip(p);
+
+            if p >= self.s.len() || self.s[p] != b'"' {
+                return Err(self.bad(p, "a member name was expected"));
+            }
+
+            let key = self.text(&mut p)?;
+            p = self.skip(p);
+
+            if p >= self.s.len() || self.s[p] != b':' {
+                return Err(self.bad(p, "':' was expected"));
+            }
+
+            p += 1;
+            let v = self.value(&mut p)?;
+            members.push((key, v));
+            p = self.skip(p);
+
+            if p < self.s.len() && self.s[p] == b',' {
+                p += 1;
+                continue;
+            }
+
+            if p < self.s.len() && self.s[p] == b'}' {
+                *pos = self.skip(p + 1);
+                return Ok(Value::map(members));
+            }
+
+            return Err(self.bad(p, "',' or '}' was expected"));
+        }
+    }
+
+    /// The list at `p`, on its `[`.
+    fn array(&mut self, pos: &mut usize) -> Result<Value> {
+        let mut p = self.skip(*pos + 1);
+
+        if p < self.s.len() && self.s[p] == b']' {
+            *pos = self.skip(p + 1);
+            return Ok(Value::array());
+        }
+
+        let mut items: Vec<Value> = Vec::new();
+
+        loop {
+            let v = self.value(&mut p)?;
+            items.push(v);
+            p = self.skip(p);
+
+            if p < self.s.len() && self.s[p] == b',' {
+                p += 1;
+                continue;
+            }
+
+            if p < self.s.len() && self.s[p] == b']' {
+                *pos = self.skip(p + 1);
+                break;
+            }
+
+            return Err(self.bad(p, "',' or ']' was expected"));
+        }
+
+        if self.o.numeric_arrays {
+            let mut dims = Vec::new();
+            if rectangular(&items, &mut dims) {
+                return numeric_array(&items, &dims);
+            }
+        }
+
+        Ok(Value::list(items))
+    }
+}
+
+/// Appends `cp` as UTF-8.
+fn push_utf8(out: &mut String, cp: u32) {
+    match char::from_u32(cp) {
+        Some(c) => out.push(c),
+        // a surrogate that was never joined: the C++ writes it out as it is,
+        // which UTF-8 cannot hold, so it becomes the replacement character
+        None => out.push('\u{fffd}'),
+    }
+}
+
+/// Whether a list of items is a rectangular nesting of numbers; its dimensions
+/// if so.
+fn rectangular(items: &[Value], dims: &mut Vec<u64>) -> bool {
+    dims.clear();
+    dims.push(items.len() as u64);
+
+    if items.is_empty() {
+        return false;
+    }
+
+    // inner lists already collapsed: all the same shape, doubles
+    if let Value::Nd(a) = &items[0] {
+        if a.dtype != DType::Double || a.order != Order::RowMajor {
+            return false;
+        }
+
+        for it in &items[1..] {
+            match it {
+                Value::Nd(b) if b.dims == a.dims && b.dtype == DType::Double => {}
+                _ => return false,
+            }
+        }
+
+        dims.extend_from_slice(&a.dims);
+        return true;
+    }
+
+    items
+        .iter()
+        .all(|it| matches!(it, Value::Number(n) if n.dtype() == DType::Double))
+}
+
+/// A rectangular list of numbers as one row-major N-D array of doubles.
+fn numeric_array(items: &[Value], dims: &[u64]) -> Result<Value> {
+    let mut a = NdArray::make(DType::Double, dims, Order::RowMajor, false)?;
+
+    if let Value::Nd(inner) = &items[0] {
+        let inner_bytes = inner.nbytes();
+        let dst = a.bytes_mut();
+        let mut at = 0usize;
+        for it in items {
+            if let Value::Nd(b) = it {
+                dst[at..at + inner_bytes].copy_from_slice(b.bytes());
+                at += inner_bytes;
+            }
+        }
+    } else {
+        for (k, it) in items.iter().enumerate() {
+            let d = it.as_double()?;
+            a.bytes_mut()[k * 8..k * 8 + 8].copy_from_slice(&d.to_le_bytes());
+        }
+    }
+
+    Ok(Value::nd(a))
+}
+
+/// JSON text as a value: one value, or a list of them when the text holds
+/// several.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] with the byte offset when the text is not JSON.
+pub fn parse(text: &str) -> Result<Value> {
+    parse_bytes(text.as_bytes(), &JsonReadOptions::default())
+}
+
+/// JSON text as a value, with these options.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] with the byte offset when the text is not JSON.
+pub fn parse_bytes(s: &[u8], o: &JsonReadOptions) -> Result<Value> {
+    let mut r = Reader { s, o, depth: 0 };
+
+    // a UTF-8 byte order mark is skipped
+    let mut at = if s.len() >= 3 && &s[..3] == b"\xEF\xBB\xBF" {
+        3
+    } else {
+        0
+    };
+    at = r.skip(at);
+
+    let mut docs: Vec<Value> = Vec::new();
+
+    while at < s.len() {
+        docs.push(r.value(&mut at)?);
+        at = r.skip(at);
+    }
+
+    if docs.is_empty() {
+        return Err(Error::bad("json: no data"));
+    }
+
+    Ok(if docs.len() == 1 {
+        docs.pop().unwrap()
+    } else {
+        Value::list(docs)
+    })
+}
+
+/// The writer.
+struct Writer<'a> {
+    o: &'a JsonWriteOptions,
+    out: String,
+}
+
+impl<'a> Writer<'a> {
+    fn newline(&mut self, level: usize) {
+        if self.o.indent.is_empty() {
+            return;
+        }
+
+        self.out.push('\n');
+        for _ in 0..level {
+            self.out.push_str(&self.o.indent);
+        }
+    }
+
+    fn nonfinite(&mut self, d: f64) {
+        match self.o.nonfinite {
+            NonFinite::Null | NonFinite::Auto => self.out.push_str("null"),
+            NonFinite::JData => {
+                self.out.push_str(if d.is_nan() {
+                    "\"_NaN_\""
+                } else if d > 0.0 {
+                    "\"_Inf_\""
+                } else {
+                    "\"-_Inf_\""
+                });
+            }
+            NonFinite::Literal => {
+                self.out.push_str(if d.is_nan() {
+                    "NaN"
+                } else if d > 0.0 {
+                    "Infinity"
+                } else {
+                    "-Infinity"
+                });
+            }
+        }
+    }
+
+    /// `.0` after a number that reads as an integer, when asked for.
+    fn point(&mut self, start: usize) {
+        if !self.o.float_point {
+            return;
+        }
+
+        if !self.out[start..].contains(['.', 'e', 'E']) {
+            self.out.push_str(".0");
+        }
+    }
+
+    /// A double: the digits of a whole number while it is whole and exact, else
+    /// the shortest text that reads back as it.
+    fn real(&mut self, d: f64, single: bool) {
+        if !d.is_finite() {
+            self.nonfinite(d);
+            return;
+        }
+
+        let start = self.out.len();
+
+        // a whole number a double holds exactly: its integer digits, whatever
+        // the number of digits asks for
+        if d == d.floor() && d.abs() < 9007199254740992.0 && !(d == 0.0 && d.is_sign_negative()) {
+            self.out.push_str(&(d as i64).to_string());
+            self.point(start);
+            return;
+        }
+
+        if self.o.float_digits <= 0 {
+            let t = if single {
+                ryu::real_f32(d as f32)
+            } else {
+                ryu::real_f64(d)
+            };
+            self.out.push_str(&t);
+        } else {
+            // a double has at most 17 significant digits: more would only print
+            // noise
+            let n = std::cmp::min(self.o.float_digits, 17) as usize;
+            self.out.push_str(&ryu::printf_g(d, n));
+        }
+
+        self.point(start);
+    }
+
+    /// A number value.
+    fn number(&mut self, v: &Value) {
+        let t = v.dtype();
+
+        if t.is_signed() {
+            self.out
+                .push_str(&v.as_i64().unwrap_or_default().to_string());
+        } else if t.is_integer() || t == DType::Byte {
+            self.out
+                .push_str(&v.as_u64().unwrap_or_default().to_string());
+        } else {
+            let d = v.as_double().unwrap_or_default();
+            self.real(d, t != DType::Double);
+        }
+    }
+
+    /// A JSON string literal, with its quotes.
+    fn string(&mut self, s: &str) {
+        self.out.push('"');
+        let mut run = 0usize;
+
+        for (k, c) in s.char_indices() {
+            let esc: Option<&str> = match c {
+                '"' => Some("\\\""),
+                '\\' => Some("\\\\"),
+                '\u{8}' => Some("\\b"),
+                '\u{c}' => Some("\\f"),
+                '\n' => Some("\\n"),
+                '\r' => Some("\\r"),
+                '\t' => Some("\\t"),
+                '/' if self.o.escape_slash => Some("\\/"),
+                // only the ASCII controls are escaped: jdai's writer works on
+                // bytes, so a two-byte C1 control goes out as it is
+                _ if c < '\u{20}' => Some(""),
+                _ => None,
+            };
+
+            let esc = match esc {
+                Some(e) => e,
+                None => continue,
+            };
+
+            self.out.push_str(&s[run..k]);
+            run = k + c.len_utf8();
+
+            if esc.is_empty() {
+                self.out.push_str(&format!("\\u{:04x}", c as u32));
+            } else {
+                self.out.push_str(esc);
+            }
+        }
+
+        self.out.push_str(&s[run..]);
+        self.out.push('"');
+    }
+
+    /// One element of an N-D array, in memory order.
+    fn element(&mut self, a: &NdArray, k: usize) {
+        let es = a.elem_size();
+        let q = &a.bytes()[k * es..k * es + a.dtype.size()];
+
+        match a.dtype {
+            DType::Bool => self.out.push_str(if q[0] != 0 { "true" } else { "false" }),
+            DType::Int8 => self.out.push_str(&i64::from(q[0] as i8).to_string()),
+            DType::Int16 => self
+                .out
+                .push_str(&i64::from(i16::from_le_bytes([q[0], q[1]])).to_string()),
+            DType::Int32 => {
+                self.out
+                    .push_str(&i64::from(i32::from_le_bytes([q[0], q[1], q[2], q[3]])).to_string());
+            }
+            DType::Int64 => {
+                self.out.push_str(
+                    &i64::from_le_bytes([q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]])
+                        .to_string(),
+                );
+            }
+            DType::UInt8 | DType::Byte => self.out.push_str(&u64::from(q[0]).to_string()),
+            DType::UInt16 => self
+                .out
+                .push_str(&u64::from(u16::from_le_bytes([q[0], q[1]])).to_string()),
+            DType::UInt32 => {
+                self.out
+                    .push_str(&u64::from(u32::from_le_bytes([q[0], q[1], q[2], q[3]])).to_string());
+            }
+            DType::UInt64 => {
+                self.out.push_str(
+                    &u64::from_le_bytes([q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]])
+                        .to_string(),
+                );
+            }
+            DType::Char => self.string(&String::from_utf8_lossy(q)),
+            _ => {
+                let d = a.get(k);
+                self.real(d, a.dtype != DType::Double);
+            }
+        }
+    }
+
+    /// A list nested `level` deep, indented from `indent`, walked in memory
+    /// order.
+    fn nested(&mut self, a: &NdArray, level: usize, indent: usize, k: &mut usize) {
+        self.out.push('[');
+        let len = a.dims[level] as usize;
+        let inner = level + 1 == a.dims.len();
+
+        for i in 0..len {
+            if i != 0 {
+                self.out.push(',');
+            }
+
+            if inner {
+                self.element(a, *k);
+                *k += 1;
+            } else {
+                self.newline(indent + 1);
+                self.nested(a, level + 1, indent + 1, k);
+            }
+        }
+
+        if !inner && len != 0 {
+            self.newline(indent);
+        }
+
+        self.out.push(']');
+    }
+
+    /// An N-D array as nested lists in row-major order.
+    fn ndarray(&mut self, a0: &NdArray, level: usize) -> Result<()> {
+        if a0.complex {
+            return Err(Error::bad(
+                "json: complex arrays have no JSON form; encode them as JData first",
+            ));
+        }
+
+        // a 1-D char array is text
+        if a0.dtype == DType::Char && a0.dims.len() == 1 {
+            let text = String::from_utf8_lossy(a0.bytes()).into_owned();
+            self.string(&text);
+            return Ok(());
+        }
+
+        let a;
+        let src = if a0.order == Order::RowMajor || a0.order_free() {
+            a0
+        } else {
+            a = a0.to_order(Order::RowMajor);
+            &a
+        };
+
+        let mut k = 0usize;
+        self.nested(src, 0, level, &mut k);
+        Ok(())
+    }
+
+    /// Any value.
+    fn any(&mut self, v: &Value, level: usize) -> Result<()> {
+        match v {
+            Value::Null => self.out.push_str("null"),
+            Value::Bool(b) => self.out.push_str(if *b { "true" } else { "false" }),
+            Value::Number(_) => self.number(v),
+            Value::String(s) => self.string(s),
+            Value::BigNum(s) => self.out.push_str(&String::from_utf8_lossy(s)),
+            Value::Array(items) => {
+                self.out.push('[');
+
+                for (k, it) in items.iter().enumerate() {
+                    if k != 0 {
+                        self.out.push(',');
+                    }
+
+                    self.newline(level + 1);
+                    self.any(it, level + 1)?;
+                }
+
+                if !items.is_empty() {
+                    self.newline(level);
+                }
+
+                self.out.push(']');
+            }
+            Value::Object(members) => {
+                self.out.push('{');
+
+                for (k, (key, val)) in members.iter().enumerate() {
+                    if k != 0 {
+                        self.out.push(',');
+                    }
+
+                    self.newline(level + 1);
+                    self.string(key);
+                    self.out.push(':');
+
+                    if !self.o.indent.is_empty() {
+                        self.out.push(' ');
+                    }
+
+                    self.any(val, level + 1)?;
+                }
+
+                if !members.is_empty() {
+                    self.newline(level);
+                }
+
+                self.out.push('}');
+            }
+            Value::Nd(a) => self.ndarray(a, level)?,
+            Value::Ext(_) => {
+                return Err(Error::bad(
+                    "json: extension values have no JSON form; encode them as JData first",
+                ));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// JSON text for a value, with these options.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] for an N-D array or an extension, which have no JSON
+/// form of their own.
+pub fn dump(v: &Value, o: &JsonWriteOptions) -> Result<String> {
+    let mut w = Writer {
+        o,
+        out: String::new(),
+    };
+    w.any(v, 0)?;
+
+    if o.final_newline {
+        w.out.push('\n');
+    }
+
+    Ok(w.out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_scalar_values_round_trip() {
+        assert_eq!(parse("null").unwrap(), Value::Null);
+        assert_eq!(parse("true").unwrap(), Value::Bool(true));
+        assert_eq!(parse("false").unwrap(), Value::Bool(false));
+        // without the integers option a whole number is a double
+        assert_eq!(parse("123").unwrap().as_double().unwrap(), 123.0);
+        assert!(!parse("123").unwrap().is_integer());
+        assert_eq!(parse("\"text\"").unwrap(), Value::string("text"));
+        assert_eq!(parse("\"a\\nb\"").unwrap(), Value::string("a\nb"));
+        assert_eq!(parse("\"\\u0041\"").unwrap(), Value::string("A"));
+        assert_eq!(
+            parse("\"\\ud83d\\ude00\"").unwrap(),
+            Value::string("\u{1F600}")
+        );
+    }
+
+    #[test]
+    fn containers_round_trip() {
+        let v = parse("[1, 2, [3, 4], {\"a\": null}]").unwrap();
+        assert!(v.is_array());
+        assert_eq!(v.size(), 4);
+        assert_eq!(v.index(3).unwrap().at("a").unwrap(), &Value::Null);
+
+        assert_eq!(parse("[]").unwrap(), Value::array());
+        assert_eq!(parse("{}").unwrap(), Value::object());
+        assert_eq!(parse("[[]]").unwrap(), Value::list(vec![Value::array()]));
+
+        // several documents become a list
+        let v = parse("1 2 3").unwrap();
+        assert_eq!(v.size(), 3);
+        assert!(parse("").is_err());
+        assert!(parse("  ").is_err());
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_skipped() {
+        let v = parse_bytes(b"\xEF\xBB\xBF42", &JsonReadOptions::default()).unwrap();
+        assert_eq!(v.as_i64().unwrap(), 42);
+    }
+
+    #[test]
+    fn whole_numbers_stay_integers() {
+        let o = JsonReadOptions {
+            integers: true,
+            ..Default::default()
+        };
+        let v = parse_bytes(b"42", &o).unwrap();
+        assert!(v.is_integer());
+        assert_eq!(v.dtype(), DType::Int64);
+        assert_eq!(v.as_i64().unwrap(), 42);
+
+        // beyond int64: a big number, as its raw bytes
+        let v = parse_bytes(b"123456789012345678901234567890", &o).unwrap();
+        assert!(v.is_bignum());
+        assert_eq!(v.as_bytes().unwrap(), b"123456789012345678901234567890");
+
+        // a fraction is still a double
+        let v = parse_bytes(b"1.5", &o).unwrap();
+        assert!(v.is_float());
+        assert_eq!(v.as_double().unwrap(), 1.5);
+    }
+
+    #[test]
+    fn a_whole_number_beyond_two_to_the_fifty_three_keeps_its_precision() {
+        // with big_integers, a 20-digit number that fits u64 stays exact
+        let v = parse("18446744073709551615").unwrap();
+        assert!(v.is_unsigned());
+        assert_eq!(v.as_u64().unwrap(), u64::MAX);
+
+        // and one above it becomes a double
+        let v = parse("99999999999999999999").unwrap();
+        assert!(v.is_float());
+
+        // a negative one stays an int64 while it fits
+        let v = parse("-9223372036854775808").unwrap();
+        assert_eq!(v.as_i64().unwrap(), i64::MIN);
+    }
+
+    #[test]
+    fn the_number_grammar_is_enforced() {
+        assert!(parse("01").is_err()); // a leading zero
+        assert!(parse("1.").is_err()); // no digit after the point
+        assert!(parse(".5").is_err()); // no digit before the point
+        assert!(parse("1e").is_err()); // no digit in the exponent
+        assert!(parse("1e+").is_err());
+        assert!(parse("+1").is_err()); // no leading plus
+        assert!(parse("0x10").is_err());
+        assert!(parse("-").is_err());
+        assert!(parse("tru").is_err());
+        assert!(parse("[1,").is_err());
+        assert!(parse("{\"a\" 1}").is_err());
+        assert!(parse("{\"a\": 1,}").is_err());
+        assert!(parse("\"unterminated").is_err());
+        assert!(parse("\"\\q\"").is_err()); // an unknown escape
+        assert!(parse("\"\\u12\"").is_err()); // too few digits
+        assert!(parse("\"a\u{1}b\"").is_err()); // a control character
+    }
+
+    #[test]
+    fn the_nestings_are_limited() {
+        let o = JsonReadOptions {
+            max_depth: 4,
+            ..Default::default()
+        };
+        assert!(parse_bytes(b"[[[[[]]]]]", &o).is_err()); // five nestings
+        assert!(parse_bytes(b"[[[[]]]]", &o).is_ok()); // four are allowed
+        assert!(parse_bytes("[[[[]]]]".as_bytes(), &JsonReadOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn the_literals_outside_json_are_optional() {
+        let v = parse("[NaN, Infinity, -Infinity]").unwrap();
+        assert!(v.index(0).unwrap().as_double().unwrap().is_nan());
+        assert_eq!(v.index(1).unwrap().as_double().unwrap(), f64::INFINITY);
+        assert_eq!(v.index(2).unwrap().as_double().unwrap(), f64::NEG_INFINITY);
+
+        let o = JsonReadOptions {
+            allow_nan: false,
+            ..Default::default()
+        };
+        assert!(parse_bytes(b"[NaN]", &o).is_err());
+    }
+
+    #[test]
+    fn rectangular_lists_can_become_one_array() {
+        let o = JsonReadOptions {
+            numeric_arrays: true,
+            ..Default::default()
+        };
+        let v = parse_bytes("[[1, 2, 3], [4, 5, 6]]".as_bytes(), &o).unwrap();
+        let a = v.as_ndarray().unwrap();
+        assert_eq!(a.dims, vec![2, 3]);
+        assert_eq!(a.dtype, DType::Double);
+        assert_eq!(a.get(0), 1.0);
+        assert_eq!(a.get(5), 6.0);
+
+        // a ragged list stays a list
+        let v = parse_bytes("[[1, 2], [3]]".as_bytes(), &o).unwrap();
+        assert!(v.is_array());
+
+        // so does one holding anything but numbers
+        let v = parse_bytes("[[1, \"a\"]]".as_bytes(), &o).unwrap();
+        assert!(v.is_array());
+
+        // and an empty list is not rectangular
+        let v = parse_bytes("[]".as_bytes(), &o).unwrap();
+        assert!(v.is_array() && v.is_empty());
+
+        // nested arrays collapse twice
+        let v = parse_bytes("[[1, 2], [3, 4]]".as_bytes(), &JsonReadOptions::default()).unwrap();
+        let o2 = JsonReadOptions {
+            numeric_arrays: true,
+            ..Default::default()
+        };
+        let v2 = parse_bytes(
+            dump(&v, &JsonWriteOptions::default()).unwrap().as_bytes(),
+            &o2,
+        )
+        .unwrap();
+        assert!(v2.as_ndarray().is_ok());
+    }
+
+    #[test]
+    fn the_writer_writes_compact_json() {
+        let v = parse("[1, 2, {\"a\": \"b\"}]").unwrap();
+        assert_eq!(
+            dump(&v, &JsonWriteOptions::default()).unwrap(),
+            "[1,2,{\"a\":\"b\"}]"
+        );
+    }
+
+    #[test]
+    fn the_writer_indents() {
+        let v = parse("{\"a\": [1, 2], \"b\": {}}").unwrap();
+        let o = JsonWriteOptions::pretty(2);
+        assert_eq!(
+            dump(&v, &o).unwrap(),
+            "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {}\n}"
+        );
+    }
+
+    #[test]
+    fn the_writer_keeps_a_double_a_double() {
+        let o = JsonWriteOptions {
+            float_point: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            dump(
+                &Value::Number(crate::value::Number::float(1.0, DType::Double)),
+                &o
+            )
+            .unwrap(),
+            "1.0"
+        );
+        assert_eq!(
+            dump(
+                &Value::Number(crate::value::Number::float(-0.0, DType::Double)),
+                &o
+            )
+            .unwrap(),
+            "-0.0"
+        );
+        assert_eq!(
+            dump(
+                &Value::Number(crate::value::Number::float(1.5, DType::Double)),
+                &o
+            )
+            .unwrap(),
+            "1.5"
+        );
+
+        // without it, a whole double is written as an integer
+        let o = JsonWriteOptions::default();
+        assert_eq!(
+            dump(
+                &Value::Number(crate::value::Number::float(1.0, DType::Double)),
+                &o
+            )
+            .unwrap(),
+            "1"
+        );
+    }
+
+    #[test]
+    fn the_writer_escapes_what_must_be_escaped() {
+        let v = Value::string("a\"b\\c\nd\te\rf\u{8}\u{c}/g\u{1}h");
+        let t = dump(&v, &JsonWriteOptions::default()).unwrap();
+        assert_eq!(t, "\"a\\\"b\\\\c\\nd\\te\\rf\\b\\f/g\\u0001h\"");
+        assert_eq!(parse(&t).unwrap(), v);
+
+        // and the slash only when asked
+        let o = JsonWriteOptions {
+            escape_slash: true,
+            ..Default::default()
+        };
+        assert_eq!(dump(&Value::string("a/b"), &o).unwrap(), "\"a\\/b\"");
+    }
+
+    #[test]
+    fn the_writer_handles_the_numbers_of_every_type() {
+        let v = Value::list(vec![
+            Value::integer(-5, DType::Int8),
+            Value::uinteger(200, DType::UInt16),
+            Value::integer(i64::MIN, DType::Int64),
+            Value::uinteger(u64::MAX, DType::UInt64),
+            Value::Number(crate::value::Number::float(1.5, DType::Half)),
+        ]);
+        let t = dump(&v, &JsonWriteOptions::default()).unwrap();
+        assert_eq!(t, "[-5,200,-9223372036854775808,18446744073709551615,1.5]");
+    }
+
+    #[test]
+    fn the_writer_writes_a_non_finite_as_the_options_say() {
+        let d = f64::NAN;
+        let v = Value::Number(crate::value::Number::float(d, DType::Double));
+
+        for (o, want) in [
+            (NonFinite::Null, "null"),
+            (NonFinite::Auto, "null"),
+            (NonFinite::JData, "\"_NaN_\""),
+            (NonFinite::Literal, "NaN"),
+        ] {
+            let opts = JsonWriteOptions {
+                nonfinite: o,
+                ..Default::default()
+            };
+            assert_eq!(dump(&v, &opts).unwrap(), want);
+        }
+
+        let opts = JsonWriteOptions {
+            nonfinite: NonFinite::JData,
+            ..Default::default()
+        };
+        let inf = Value::Number(crate::value::Number::float(f64::INFINITY, DType::Double));
+        let ninf = Value::Number(crate::value::Number::float(
+            f64::NEG_INFINITY,
+            DType::Double,
+        ));
+        assert_eq!(dump(&inf, &opts).unwrap(), "\"_Inf_\"");
+        assert_eq!(dump(&ninf, &opts).unwrap(), "\"-_Inf_\"");
+    }
+
+    #[test]
+    fn the_writer_writes_an_nd_array_as_nested_lists() {
+        let mut a = NdArray::make(DType::Int32, &[2, 3], Order::RowMajor, false).unwrap();
+        for i in 0..6 {
+            a.bytes_mut()[i * 4..i * 4 + 4].copy_from_slice(&(i as i32).to_le_bytes());
+        }
+
+        assert_eq!(
+            dump(&Value::nd(a.clone()), &JsonWriteOptions::default()).unwrap(),
+            "[[0,1,2],[3,4,5]]"
+        );
+        // only the outer level is broken over lines: the inner lists stay short
+        assert_eq!(
+            dump(&Value::nd(a.clone()), &JsonWriteOptions::pretty(1)).unwrap(),
+            "[\n [0,1,2],\n [3,4,5]\n]"
+        );
+
+        // a column-major array is written in row-major order, so its logical
+        // content is the same however it is stored
+        let c = a.to_order(Order::ColMajor);
+        assert_eq!(
+            dump(&Value::nd(c), &JsonWriteOptions::default()).unwrap(),
+            "[[0,1,2],[3,4,5]]"
+        );
+
+        // a 1-D char array is text
+        let mut t = NdArray::make(DType::Char, &[3], Order::RowMajor, false).unwrap();
+        t.bytes_mut().copy_from_slice(b"abc");
+        assert_eq!(
+            dump(&Value::nd(t), &JsonWriteOptions::default()).unwrap(),
+            "\"abc\""
+        );
+
+        // a complex array has no JSON form
+        let cx = NdArray::make(DType::Double, &[2], Order::RowMajor, true).unwrap();
+        assert!(dump(&Value::nd(cx), &JsonWriteOptions::default()).is_err());
+    }
+
+    #[test]
+    fn an_extension_has_no_json_form() {
+        assert!(dump(&Value::extension(1, vec![0]), &JsonWriteOptions::default()).is_err());
+    }
+
+    #[test]
+    fn a_final_newline_can_be_asked_for() {
+        let o = JsonWriteOptions {
+            final_newline: true,
+            ..Default::default()
+        };
+        assert_eq!(dump(&Value::integer(1, DType::Int64), &o).unwrap(), "1\n");
+    }
+
+    #[test]
+    fn the_fixed_digits_option_works() {
+        let v = Value::Number(crate::value::Number::float(1234.56789, DType::Double));
+        let o = JsonWriteOptions {
+            float_digits: 4,
+            ..Default::default()
+        };
+        // %.4g of 1234.56789 rounds to four digits, and its exponent is below
+        // the precision, so they stay in fixed notation
+        let t = dump(&v, &o).unwrap();
+        assert_eq!(t, "1235");
+        assert_eq!(t.parse::<f64>().unwrap(), 1235.0);
+    }
+
+    #[test]
+    fn the_fixed_digits_option_keeps_whole_numbers_whole() {
+        let o = JsonWriteOptions {
+            float_digits: 5,
+            ..Default::default()
+        };
+        let v = parse_bytes(
+            b"[6,8,1000000,9007199254740991,1.5,2.0,-0.0]",
+            &JsonReadOptions::default(),
+        )
+        .unwrap();
+        // a whole double keeps its integer digits, and an integer value its own
+        assert_eq!(
+            dump(&v, &o).unwrap(),
+            "[6,8,1000000,9007199254740991,1.5,2,-0]"
+        );
+    }
+
+    #[test]
+    fn the_fixed_digits_option_strips_the_trailing_zeros() {
+        let o = JsonWriteOptions {
+            float_digits: 6,
+            ..Default::default()
+        };
+        let v = parse_bytes(
+            b"[1e-300,2.718281828459045,-0.47350891075246482]",
+            &JsonReadOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(dump(&v, &o).unwrap(), "[1e-300,2.71828,-0.473509]");
+    }
+
+    #[test]
+    fn a_broken_text_says_what_and_where() {
+        let o = JsonReadOptions::default();
+        let bad = [
+            (
+                "\"abc\\",
+                "json: the text ends right after an escape character at byte 5",
+            ),
+            (
+                "\"\\uZZ00\"",
+                "json: a \\u escape needs four hexadecimal digits at byte 4",
+            ),
+            (
+                "{\"a\":1 \"b\":2}",
+                "json: ',' or '}' was expected at byte 8",
+            ),
+            ("{\"a\" 1}", "json: ':' was expected at byte 6"),
+            ("{1:2}", "json: a member name was expected at byte 2"),
+            ("[1 2]", "json: ',' or ']' was expected at byte 4"),
+            ("[1,2,]", "json: a value was expected at byte 6"),
+            (
+                "[1e]",
+                "json: a digit was expected in the exponent at byte 4",
+            ),
+            ("[01]", "json: a number with a leading zero at byte 2"),
+            ("[1.]", "json: a digit was expected after '.' at byte 4"),
+            ("[nul]", "json: a value was expected at byte 2"),
+            ("", "json: no data"),
+            ("   ", "json: no data"),
+        ];
+
+        for (text, want) in bad {
+            let e = parse_bytes(text.as_bytes(), &o).unwrap_err();
+            assert_eq!(e.to_string(), want, "for {text:?}");
+        }
+    }
+
+    #[test]
+    fn the_integer_options_keep_whole_numbers() {
+        let o = JsonReadOptions {
+            integers: true,
+            ..Default::default()
+        };
+
+        // a whole number is an integer, and one past 2^63 a big number
+        assert_eq!(
+            parse_bytes(b"[1,-2,9223372036854775807]", &o)
+                .unwrap()
+                .index(0)
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            parse_bytes(b"18446744073709551615", &o)
+                .unwrap()
+                .as_u64()
+                .unwrap(),
+            u64::MAX
+        );
+        assert_eq!(
+            parse_bytes(b"123456789012345678901234567890", &o).unwrap(),
+            Value::bignum("123456789012345678901234567890")
+        );
+        // and a fraction is still a double
+        assert!(!parse_bytes(b"1.5", &o).unwrap().is_integer());
+    }
+
+    #[test]
+    fn big_integers_keep_what_a_double_cannot_hold() {
+        let o = JsonReadOptions::default();
+        // past 2^53 a whole number stays exact
+        let v = parse_bytes(b"9007199254740993", &o).unwrap();
+        assert!(v.is_integer());
+        assert_eq!(v.as_i64().unwrap(), 9007199254740993);
+        // as does a negative one down to -2^63
+        assert_eq!(
+            parse_bytes(b"-9223372036854775808", &o)
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            i64::MIN
+        );
+        // and one past 10^19 that still fits 64 bits
+        assert_eq!(
+            parse_bytes(b"18446744073709551615", &o)
+                .unwrap()
+                .as_u64()
+                .unwrap(),
+            u64::MAX
+        );
+
+        // off: every whole number is a double
+        let o = JsonReadOptions {
+            big_integers: false,
+            ..Default::default()
+        };
+        let v = parse_bytes(b"9007199254740993", &o).unwrap();
+        assert!(!v.is_integer());
+        assert_eq!(v.as_double().unwrap(), 9007199254740993.0);
+    }
+
+    #[test]
+    fn a_number_beyond_a_double_is_not_a_number() {
+        let o = JsonReadOptions::default();
+        // an exponent too large for a double is an infinity, which writes as null
+        assert_eq!(
+            parse_bytes(b"1e99999", &o).unwrap().as_double().unwrap(),
+            f64::INFINITY
+        );
+        assert_eq!(
+            dump(
+                &parse_bytes(b"1e99999", &o).unwrap(),
+                &JsonWriteOptions::default()
+            )
+            .unwrap(),
+            "null"
+        );
+        // a zero of any exponent is still a zero
+        assert_eq!(parse_bytes(b"0e999", &o).unwrap().as_double().unwrap(), 0.0);
+        // and a fraction past 19 digits takes the general path
+        assert_eq!(
+            parse_bytes(b"0.0000000000000000000000001", &o)
+                .unwrap()
+                .as_double()
+                .unwrap(),
+            1e-25
+        );
+    }
+
+    #[test]
+    fn a_lone_surrogate_becomes_a_replacement_character() {
+        // C++ jdai keeps the surrogate as UTF-8 that is not quite UTF-8; a Rust
+        // string cannot hold it, so it becomes U+FFFD
+        assert_eq!(parse("\"\\uD800\"").unwrap(), Value::string("\u{FFFD}"));
+        assert_eq!(parse("\"\\uDC00\"").unwrap(), Value::string("\u{FFFD}"));
+        // a pair is one character
+        assert_eq!(
+            parse("\"\\ud83d\\ude00\"").unwrap(),
+            Value::string("\u{1F600}")
+        );
+    }
+
+    #[test]
+    fn rectangular_numbers_can_become_one_array() {
+        let o = JsonReadOptions {
+            numeric_arrays: true,
+            ..Default::default()
+        };
+
+        let v = parse_bytes(b"[[1,2],[3,4]]", &o).unwrap();
+        let a = v.as_ndarray().unwrap();
+        assert_eq!(a.dims, vec![2, 2]);
+        assert_eq!(a.get(0), 1.0);
+        assert_eq!(a.get(3), 4.0);
+
+        // a flat list of doubles is a one-dimensional array
+        assert!(parse_bytes(b"[1,2,3]", &o).unwrap().is_ndarray());
+        // a ragged list and an empty one stay lists
+        assert!(parse_bytes(b"[[1,2],[3]]", &o).unwrap().is_array());
+        assert!(parse_bytes(b"[]", &o).unwrap().is_array());
+        // and without the option even a rectangle stays a list
+        assert!(parse("[[1,2],[3,4]]").unwrap().is_array());
+    }
+
+    #[test]
+    fn an_array_writes_every_element_type() {
+        let a = NdArray::from_bytes(
+            DType::Int8,
+            vec![4],
+            Order::RowMajor,
+            false,
+            vec![1u8, 255, 0, 128],
+        )
+        .unwrap();
+        assert_eq!(
+            dump(&Value::nd(a), &JsonWriteOptions::default()).unwrap(),
+            "[1,-1,0,-128]"
+        );
+
+        let a = NdArray::from_bytes(
+            DType::UInt16,
+            vec![2],
+            Order::RowMajor,
+            false,
+            vec![1, 0, 2, 128],
+        )
+        .unwrap();
+        assert_eq!(
+            dump(&Value::nd(a), &JsonWriteOptions::default()).unwrap(),
+            "[1,32770]"
+        );
+
+        let a =
+            NdArray::from_bytes(DType::Bool, vec![2], Order::RowMajor, false, vec![0, 1]).unwrap();
+        assert_eq!(
+            dump(&Value::nd(a), &JsonWriteOptions::default()).unwrap(),
+            "[false,true]"
+        );
+
+        let a = NdArray::from_bytes(
+            DType::Char,
+            vec![3],
+            Order::RowMajor,
+            false,
+            b"abc".to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            dump(&Value::nd(a), &JsonWriteOptions::default()).unwrap(),
+            "\"abc\""
+        );
+    }
+
+    #[test]
+    fn a_big_number_writes_its_own_text() {
+        let v = Value::bignum("123456789012345678901234567890");
+        assert_eq!(
+            dump(&v, &JsonWriteOptions::default()).unwrap(),
+            "123456789012345678901234567890"
+        );
+    }
+}

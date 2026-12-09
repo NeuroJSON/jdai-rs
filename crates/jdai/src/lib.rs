@@ -1,0 +1,32 @@
+// Copyright (c) 2026 Qianqian Fang. All rights reserved.
+// Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
+
+//! # jdai-rs
+//!
+//! A fast, safe Rust port of [jdai](https://github.com/NeuroJSON/jdai): JSON,
+//! BJData, UBJSON and MessagePack with JData annotations, typed N-D arrays, and
+//! JSON-Mmap files with partial reads and in-place updates.
+//!
+//! The compression is in [`jdai_codecs`]; this crate is the value model and the
+//! formats built on it.
+
+#![deny(missing_docs)]
+#![forbid(unsafe_code)]
+
+pub mod api;
+pub mod bjdata;
+pub mod bjwrite;
+pub mod builder;
+pub mod chunks;
+pub mod dtype;
+pub mod error;
+pub mod jdata;
+pub mod json;
+pub mod mmap;
+pub mod msgpack;
+pub mod ndops;
+pub mod ryu;
+pub mod value;
+
+pub use dtype::DType;
+pub use error::{Error, Result};

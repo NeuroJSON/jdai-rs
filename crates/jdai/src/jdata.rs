@@ -1,0 +1,4193 @@
+// Copyright (c) 2026 Qianqian Fang. All rights reserved.
+// Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
+
+//! JData annotations: decoding ([`decode`]) and encoding ([`encode`]), the port
+//! of `jdata.cpp`.
+//!
+//! Compressed payloads are inflated straight into the result's memory
+//! (unshuffled on the way); arrays keep the memory order they were stored in
+//! (row-major unless `_ArrayOrder_` says otherwise), so a row-major payload
+//! needs no transpose unless the caller asks for one.
+
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use jdai_codecs::parallel::{on_threads, threads};
+use jdai_codecs::zmat;
+use jdai_codecs::{base64, shuffle};
+
+use crate::chunks::Grid;
+use crate::dtype::DType;
+use crate::error::{Error, Result};
+use crate::ndops;
+use crate::value::{NdArray, Order, Value};
+
+/// One node's slot in a parallel decode: the decoded array, or `None` for a
+/// byte stream, once its worker is done (an `Err` carries the failure).
+type DecSlot = Arc<Mutex<Option<Result<Option<Value>>>>>;
+/// One array's slot in a parallel encode: its annotation once its worker is
+/// done (an `Err` carries the failure).
+type EncSlot = Arc<Mutex<Option<Result<Value>>>>;
+
+/// The memory order decoded arrays take: as stored ([`OrderMode::Keep`]), or
+/// converted to row- or column-major.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum OrderMode {
+    /// As stored (the default).
+    #[default]
+    Keep,
+    /// Row-major (C order).
+    RowMajor,
+    /// Column-major (Fortran order).
+    ColMajor,
+}
+
+impl OrderMode {
+    fn order(self) -> Option<Order> {
+        match self {
+            OrderMode::Keep => None,
+            OrderMode::RowMajor => Some(Order::RowMajor),
+            OrderMode::ColMajor => Some(Order::ColMajor),
+        }
+    }
+}
+
+/// How annotations are decoded (C++ `jdai::DecodeOptions`).
+#[derive(Clone, Copy, Debug)]
+pub struct DecodeOptions {
+    /// The memory order of decoded arrays: as stored, or converted.
+    pub order: OrderMode,
+    /// `"_NaN_"`, `"_Inf_"` and `"-_Inf_"` strings become numbers.
+    pub special_strings: bool,
+    /// Enumerations (`_EnumKey_`/`_EnumValue_`) become the lists they encode.
+    pub enums: bool,
+}
+
+impl Default for DecodeOptions {
+    fn default() -> DecodeOptions {
+        DecodeOptions {
+            order: OrderMode::Keep,
+            special_strings: true,
+            enums: true,
+        }
+    }
+}
+
+/// How NDArrays are annotated (C++ `jdai::EncodeOptions`).
+#[derive(Clone, Debug)]
+pub struct EncodeOptions {
+    /// Compression method for array payloads: `""` (none) or a zmat method
+    /// name; several, separated by commas (`"base64,zlib"`), are applied from
+    /// the last to the first and stored as an `_ArrayZipType_` list.
+    pub compression: String,
+    /// Compression level (0: the method's default).
+    pub level: i32,
+    /// Compress arrays of more elements than this.
+    pub compress_min: u64,
+    /// Annotate every numeric array (jsonlab's ArrayToStruct).
+    pub annotate: bool,
+    /// Annotate arrays of more than 2 dimensions (as jsonlab does).
+    pub annotate_nd: bool,
+    /// Annotate boolean arrays (BJData has no typed boolean arrays).
+    pub annotate_bool: bool,
+    /// Compressed payloads as base64 text (for JSON).
+    pub base64: bool,
+    /// Byte-shuffle payloads before compressing: 0 never, -1 by the element
+    /// size, N > 0 N bytes (`_ArrayShuffle_`).
+    pub shuffle: i64,
+    /// Column-major arrays keep their memory and record `_ArrayOrder_` "c"
+    /// instead of being transposed to the default row-major order.
+    pub keep_order: bool,
+    /// Chunk shape of compressed payloads (`_ArrayChunks_`; empty: one
+    /// payload).
+    pub chunks: Vec<u64>,
+    /// A tile shape for each compressed array chosen by [`auto_chunks`]
+    /// (chunks is then not used).
+    pub chunk_auto: bool,
+    /// Chunks whose elements are all one value are stored as that number (a
+    /// JData special chunk).
+    pub chunk_constants: bool,
+    /// An `_ArrayChunkIndex_` in chunked arrays (written by the BJData
+    /// writer; BJData only).
+    pub chunk_index: bool,
+    /// Compression threads (0: all cores, at most 8).
+    pub threads: i32,
+    /// Lists of strings (nulls allowed) with few distinct values become
+    /// enumerations (JData `_EnumKey_`/`_EnumValue_`).
+    pub enums: bool,
+    /// At most this many times as many distinct strings as items, for an
+    /// enumeration.
+    pub enum_ratio: f64,
+    /// Lists of at least this many items may be enumerations.
+    pub enum_min: u64,
+}
+
+impl Default for EncodeOptions {
+    fn default() -> EncodeOptions {
+        EncodeOptions {
+            compression: String::new(),
+            level: 0,
+            compress_min: 300,
+            annotate: false,
+            annotate_nd: true,
+            annotate_bool: true,
+            base64: false,
+            shuffle: 0,
+            keep_order: false,
+            chunks: Vec::new(),
+            chunk_auto: false,
+            chunk_constants: false,
+            chunk_index: false,
+            threads: 0,
+            enums: true,
+            enum_ratio: 0.5,
+            enum_min: 16,
+        }
+    }
+}
+
+/// The keyword's value in an object, with or without jsonlab's name prefixes
+/// (`x0x5F` for MATLAB, `x` for Octave).
+pub fn jdata_field<'a>(v: &'a Value, keyword: &str) -> Option<&'a Value> {
+    if !v.is_object() {
+        return None;
+    }
+
+    if let Some(x) = v.get(keyword) {
+        return Some(x);
+    }
+
+    // jsonlab's encodevarname forms of a leading '_'
+    if let Some(x) = v.get(&format!("x0x5F{keyword}")) {
+        return Some(x);
+    }
+
+    v.get(&format!("x{keyword}"))
+}
+
+/// The error of a JData failure, prefixed as the C++ throws it.
+fn bad(what: impl AsRef<str>) -> Error {
+    Error::bad(format!("jdata: {}", what.as_ref()))
+}
+
+/// Whether a value acts as true: a bool or number by its truth, an array of
+/// one element by that element (jsonlab's SingletArray writes a flag), an
+/// N-D array by its first element.
+fn truthy(v: Option<&Value>) -> bool {
+    let Some(v) = v else {
+        return false;
+    };
+
+    if v.is_bool() || v.is_number() {
+        return v.as_bool().unwrap_or(false);
+    }
+
+    if let Ok(a) = v.as_ndarray() {
+        return a.numel() > 0 && a.get(0) != 0.0;
+    }
+
+    if let Ok(items) = v.as_array() {
+        if items.len() == 1 {
+            return truthy(Some(&items[0]));
+        }
+    }
+
+    false
+}
+
+/// The text of a string value, or `""`.
+fn text_of(v: Option<&Value>) -> String {
+    v.and_then(|x| x.as_str().ok()).unwrap_or("").to_string()
+}
+
+/// `_ArrayZipType_` as one name, or several codecs (a list) joined by commas,
+/// first to last; `""` when missing or not text.
+fn method_of(v: Option<&Value>) -> String {
+    let Some(v) = v else {
+        return String::new();
+    };
+
+    if let Ok(items) = v.as_array() {
+        let mut m = String::new();
+
+        for (k, x) in items.iter().enumerate() {
+            let s = x.as_str().unwrap_or("");
+
+            if s.is_empty() {
+                return String::new();
+            }
+
+            if k > 0 {
+                m.push(',');
+            }
+
+            m.push_str(s);
+        }
+
+        return m;
+    }
+
+    text_of(Some(v))
+}
+
+/// The codecs of a `method_of` name, first (the last applied) to last.
+fn methods_of(m: &str) -> Vec<String> {
+    m.split(',').map(|s| s.to_string()).collect()
+}
+
+/// The numbers of a list, an NDArray or a scalar, in memory (row-major)
+/// order.
+fn numbers(v: &Value, out: &mut Vec<f64>) -> Result<()> {
+    if v.is_number() || v.is_bool() {
+        out.push(v.as_double()?);
+    } else if let Ok(a) = v.as_ndarray() {
+        let row = if a.order == Order::RowMajor || a.order_free() {
+            Cow::Borrowed(a)
+        } else {
+            Cow::Owned(a.to_order(Order::RowMajor))
+        };
+
+        let n = row.numel() * if row.complex { 2 } else { 1 };
+
+        for k in 0..n {
+            out.push(row.get(k));
+        }
+    } else if let Ok(items) = v.as_array() {
+        for x in items {
+            numbers(x, out)?;
+        }
+    } else if let Ok(s) = v.as_str() {
+        out.push(match s {
+            "_NaN_" => f64::NAN,
+            "_Inf_" | "+_Inf_" => f64::INFINITY,
+            "-_Inf_" => f64::NEG_INFINITY,
+            _ => return Err(bad("a non-numeric string in array data")),
+        });
+    } else if !v.is_null() {
+        return Err(bad("array data must be numbers"));
+    }
+
+    Ok(())
+}
+
+/// The bits of 64-bit integers in a list (exact for integer-typed numbers;
+/// saturating casts of others).
+fn exact_ints(v: &Value, sign: bool, out: &mut Vec<u64>) -> Result<()> {
+    if v.is_number() && v.dtype().is_integer() {
+        let src_signed = v.dtype().is_signed();
+
+        if sign {
+            let i: i64 = if src_signed {
+                v.as_i64()?
+            } else {
+                v.as_u64()?.min(i64::MAX as u64) as i64
+            };
+            out.push(i as u64);
+        } else if src_signed && v.as_i64()? < 0 {
+            out.push(0);
+        } else {
+            out.push(v.as_u64()?);
+        }
+
+        return Ok(());
+    }
+
+    if let Ok(items) = v.as_array() {
+        for x in items {
+            exact_ints(x, sign, out)?;
+        }
+
+        return Ok(());
+    }
+
+    if let Ok(a) = v.as_ndarray() {
+        let row = if a.order == Order::RowMajor || a.order_free() {
+            Cow::Borrowed(a)
+        } else {
+            Cow::Owned(a.to_order(Order::RowMajor))
+        };
+
+        let c = ndops::cast(&row, if sign { DType::Int64 } else { DType::UInt64 })?;
+        let n = c.numel() * if c.complex { 2 } else { 1 };
+
+        for k in 0..n {
+            out.push(u64::from_le_bytes(
+                c.bytes()[k * 8..k * 8 + 8].try_into().unwrap_or([0; 8]),
+            ));
+        }
+
+        return Ok(());
+    }
+
+    let mut d = Vec::new();
+    numbers(v, &mut d)?;
+
+    for x in &d {
+        let mut tmp = [0u8; 8];
+        ndops::convert(
+            &x.to_le_bytes(),
+            DType::Double,
+            &mut tmp,
+            if sign { DType::Int64 } else { DType::UInt64 },
+            1,
+        );
+        out.push(u64::from_le_bytes(tmp));
+    }
+
+    Ok(())
+}
+
+/// The nonnegative integers of a value (a list of numbers, an array or a
+/// scalar).
+fn uint_list(v: Option<&Value>, what: &str) -> Result<Vec<u64>> {
+    let mut d = Vec::new();
+
+    if let Some(v) = v {
+        numbers(v, &mut d)?;
+    }
+
+    let mut r = Vec::with_capacity(d.len());
+
+    for x in &d {
+        if *x < 0.0 || *x != x.floor() || *x > 9_007_199_254_740_992.0 {
+            return Err(bad(format!("{what} must hold nonnegative integers")));
+        }
+
+        r.push(*x as u64);
+    }
+
+    Ok(r)
+}
+
+/// The product of dimensions, or an error when it is too large (C++
+/// `bits::dims_product`: at most 2^56 elements, room left to multiply by an
+/// element size).
+fn product(dims: &[u64]) -> Result<u64> {
+    const MAX: u64 = 1 << 56;
+    let mut n = 1u64;
+
+    for &d in dims {
+        if d != 0 && n > MAX / d {
+            return Err(bad("array dimensions are too large"));
+        }
+
+        n *= d;
+    }
+
+    Ok(n)
+}
+
+/// A payload's bytes: a byte array in place, base64 text decoded, or a list of
+/// numbers (C++ `Payload`).
+struct Payload {
+    own: Vec<u8>,
+    p: Vec<u8>,
+    /// Whether `p` is JSON's Base64 text, decoded here.
+    text: bool,
+}
+
+impl Payload {
+    fn n(&self) -> usize {
+        self.p.len()
+    }
+}
+
+fn payload_of(z: &Value) -> Result<Payload> {
+    if let Ok(a) = z.as_ndarray() {
+        if a.dtype.size() == 1 && !a.complex {
+            return Ok(Payload {
+                own: Vec::new(),
+                p: a.bytes().to_vec(),
+                text: false,
+            });
+        }
+    }
+
+    let mut out = Payload {
+        own: Vec::new(),
+        p: Vec::new(),
+        text: false,
+    };
+
+    if z.is_bignum() {
+        // a byte stream written as H by earlier JData drafts (now [$B): its
+        // bytes as they are, not Base64 (C++ checks kind() == BigNum before
+        // is_string())
+        out.own = z.as_bytes().unwrap_or(&[]).to_vec();
+    } else if z.is_string() {
+        out.text = true;
+        out.own = base64::decode(z.as_str().unwrap().as_bytes())?;
+    } else if !z.is_null() {
+        let mut d = Vec::new();
+        numbers(z, &mut d)?;
+        out.own = d.iter().map(|&x| (x as i64 & 0xFF) as u8).collect();
+    }
+
+    out.p = out.own.clone();
+    Ok(out)
+}
+
+/// Decompress one payload into `dst` (exactly `size` bytes), unshuffling
+/// elements of `shuffle` bytes.
+fn inflate_into(
+    method: &str,
+    z: &Payload,
+    dst: &mut [u8],
+    size: usize,
+    shuffle_bytes: usize,
+    expected_total: usize,
+) -> Result<()> {
+    let sh = shuffle_bytes > 1 && size.is_multiple_of(shuffle_bytes);
+
+    if method.contains(',') {
+        // several codecs: decoded from the first (left-most, the last applied)
+        // to the last. In JSON, a list starting with base64 stores that codec's
+        // text as the string, so the one Base64 decode of the string was that
+        // codec's own
+        let mut ms = methods_of(method);
+
+        if z.text && ms.len() > 1 && ms[0] == "base64" {
+            ms.remove(0);
+        }
+
+        let mut u = z.p.clone();
+
+        for (k, m) in ms.iter().enumerate() {
+            let o = zmat::Options {
+                expected: if k + 1 == ms.len() { expected_total } else { 0 },
+                ..Default::default()
+            };
+
+            u = zmat::decompress(m, &u, &o)?;
+        }
+
+        if u.len() != size {
+            return Err(bad("a compressed array has the wrong size"));
+        }
+
+        if size != 0 {
+            if sh {
+                shuffle::unshuffle_bytes(&u, dst, size / shuffle_bytes, shuffle_bytes);
+            } else {
+                dst.copy_from_slice(&u);
+            }
+        }
+
+        return Ok(());
+    }
+
+    if method == "zlib" && size != 0 {
+        let ok = jdai_codecs::streams::zlib_decompress_into(
+            &z.p,
+            dst,
+            if sh { shuffle_bytes } else { 0 },
+        )?;
+
+        return if ok {
+            Ok(())
+        } else {
+            Err(bad("a compressed array has the wrong size"))
+        };
+    }
+
+    if method == "zstd" && size != 0 {
+        let ok =
+            jdai_codecs::zstd::zstd_decompress_into(&z.p, dst, if sh { shuffle_bytes } else { 0 });
+
+        return if ok {
+            Ok(())
+        } else {
+            Err(bad("a compressed array has the wrong size"))
+        };
+    }
+
+    if matches!(method, "lz4" | "lz4hc") && size != 0 {
+        // straight into dst (or into scratch to unshuffle from): no
+        // zero-filled copy of the whole payload first
+        if !sh {
+            return if jdai_codecs::lz4::lz4_decompress_into(&z.p, dst, size) {
+                Ok(())
+            } else {
+                Err(bad("a compressed array has the wrong size or is damaged"))
+            };
+        }
+
+        let mut tmp = vec![0u8; size];
+
+        if !jdai_codecs::lz4::lz4_decompress_into(&z.p, &mut tmp, size) {
+            return Err(bad("a compressed array has the wrong size or is damaged"));
+        }
+
+        shuffle::unshuffle_bytes(&tmp, dst, size / shuffle_bytes, shuffle_bytes);
+        return Ok(());
+    }
+
+    let o = zmat::Options {
+        expected: expected_total,
+        ..Default::default()
+    };
+
+    let mut u;
+
+    if method == "base64" {
+        // the codec's Base64 text: in JSON, the string itself (whose Base64
+        // decode has given the array's bytes already); BJData, or a JSON
+        // payload encoded twice (by earlier jdai), gives the text, decoded here
+        u = zmat::decompress(method, &z.p, &o).unwrap_or_default();
+
+        if u.len() != size && z.n() == size {
+            u = z.p.clone();
+        }
+    } else {
+        u = zmat::decompress(method, &z.p, &o)?;
+    }
+
+    if u.len() != size {
+        return Err(bad("a compressed array has the wrong size"));
+    }
+
+    if size == 0 {
+        return Ok(());
+    }
+
+    if sh {
+        shuffle::unshuffle_bytes(&u, dst, size / shuffle_bytes, shuffle_bytes);
+    } else {
+        dst.copy_from_slice(&u);
+    }
+
+    Ok(())
+}
+
+/// `n` bytes of elements of type `dt`, each equal to `v`.
+fn constant_fill(dst: &mut [u8], n: usize, es: usize, dt: DType, v: f64) {
+    let mut one = [0u8; 16];
+    ndops::convert(&v.to_le_bytes(), DType::Double, &mut one, dt, 1);
+
+    if one[..es].iter().all(|&b| b == 0) {
+        dst[..n].iter_mut().for_each(|b| *b = 0);
+        return;
+    }
+
+    let mut k = 0;
+
+    while k + es <= n {
+        dst[k..k + es].copy_from_slice(&one[..es]);
+        k += es;
+    }
+}
+
+/// One chunk element of a chunked array into its tile buffer: a compressed byte
+/// stream (or base64 text), or a special chunk: a number (every element that
+/// value; imaginary parts 0), null (every element `_ArrayFillValue_`, else 0),
+/// or a typed array of another type than uint8 (the tile's elements,
+/// uncompressed).
+#[allow(clippy::too_many_arguments)]
+fn tile_into(
+    el: &Value,
+    method: &str,
+    shuffle_bytes: usize,
+    dst: &mut [u8],
+    es: usize,
+    dt: DType,
+    planes: usize,
+    fill: Option<&Value>,
+) -> Result<()> {
+    let bytes = dst.len();
+    let pb = bytes / planes;
+
+    if el.is_null() || el.is_number() || el.is_bool() {
+        let mut v = 0.0;
+
+        if el.is_null() {
+            if let Some(f) = fill {
+                if f.is_number() || f.is_bool() {
+                    v = if f.is_bool() {
+                        f.as_bool().unwrap_or(false) as u8 as f64
+                    } else {
+                        f.as_double()?
+                    };
+                }
+            }
+        } else {
+            v = if el.is_bool() {
+                el.as_bool().unwrap_or(false) as u8 as f64
+            } else {
+                el.as_double()?
+            };
+        }
+
+        constant_fill(dst, pb, es, dt, v);
+
+        if planes > 1 {
+            dst[pb..].iter_mut().for_each(|b| *b = 0);
+        }
+
+        return Ok(());
+    }
+
+    // a byte string (uint8, or BJData's byte type B as pybj writes bytes) is a
+    // compressed chunk; a typed array of any other type is the tile's elements,
+    // uncompressed (special chunk)
+    if let Ok(r) = el.as_ndarray() {
+        if r.dtype != DType::UInt8 && r.dtype != DType::Byte && !r.complex {
+            if r.numel() * es != bytes {
+                return Err(bad(
+                    "an uncompressed chunk has the wrong number of elements",
+                ));
+            }
+
+            let rr = if r.order == Order::RowMajor || r.order_free() {
+                Cow::Borrowed(r)
+            } else {
+                Cow::Owned(r.to_order(Order::RowMajor))
+            };
+
+            ndops::convert(rr.bytes(), rr.dtype, dst, dt, rr.numel());
+            return Ok(());
+        }
+    }
+
+    let z = payload_of(el)?;
+    inflate_into(method, &z, dst, bytes, shuffle_bytes, bytes)
+}
+
+/// The tile grid of a chunked payload of `total` bytes (C++ `chunk_grid`).
+fn chunk_grid(
+    cs: &[u64],
+    total: usize,
+    es: usize,
+    zipsize: &[u64],
+    dense: Option<&[u64]>,
+    colmajor: bool,
+    planes: usize,
+) -> Result<Grid> {
+    if cs.len() == 1 {
+        return Grid::new(&[total as u64 / es as u64], cs, es, 1);
+    }
+
+    if let Some(d) = dense {
+        let mut full = d.to_vec();
+
+        if cs.len() > full.len() {
+            return Err(Error::bad(
+                "_ArrayChunks_ has more dimensions than _ArraySize_",
+            ));
+        }
+
+        let mut cs = cs.to_vec();
+
+        for &f in &full[cs.len()..] {
+            cs.push(f);
+        }
+
+        if colmajor {
+            full.reverse();
+            cs.reverse();
+        }
+
+        return Grid::new(&full, &cs, es, planes);
+    }
+
+    let full: Vec<u64> = if zipsize.is_empty() {
+        vec![total as u64 / es as u64]
+    } else {
+        zipsize.to_vec()
+    };
+
+    let n = product(&full)?;
+
+    if cs.len() != full.len() || n as usize * es != total {
+        return Err(Error::bad("_ArrayChunks_ does not match _ArrayZipSize_"));
+    }
+
+    Grid::new(&full, cs, es, 1)
+}
+
+/// Reverse each of `count` elements of `es` bytes in place.
+fn swap_elements(p: &mut [u8], count: usize, es: usize) {
+    if es <= 1 {
+        return;
+    }
+
+    for k in 0..count {
+        p[k * es..k * es + es].reverse();
+    }
+}
+
+/// UTF-8 text of UTF-16 code units (unpaired surrogates kept as their own code
+/// points).
+fn utf8_of_units(u: &[f64], from: usize, n: usize, step: usize) -> String {
+    let mut out = String::new();
+    let mut k = 0;
+
+    while k < n {
+        let mut cp = u[from + k * step] as u32;
+
+        if (0xD800..0xDC00).contains(&cp) && k + 1 < n {
+            let lo = u[from + (k + 1) * step] as u32;
+
+            if (0xDC00..0xE000).contains(&lo) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                k += 1;
+            }
+        }
+
+        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+        k += 1;
+    }
+
+    out
+}
+
+/// The decoder: turns annotated nodes back into native values.
+struct Decoder<'a, 'b> {
+    o: &'a DecodeOptions,
+    /// Arrays decoded ahead, in parallel, in the order `any` meets them (C++
+    /// `Decoder::pre`, mutable there as here): the next result for each job
+    /// node, taken as the walk reaches it. `None`: decode inline.
+    pre: Cell<Option<&'b [DecSlot]>>,
+    /// The job nodes `any` has met so far (C++ `Decoder::next_pre`).
+    next_pre: Cell<usize>,
+}
+
+impl<'a, 'b> Decoder<'a, 'b> {
+    /// Whether some member could be a JData keyword (at least `"_ArrayData_"`
+    /// long, starting with `'_'` or jsonlab's `'x'` prefixes): a cheap test
+    /// that rules out most objects.
+    fn keyword_member(v: &Value) -> bool {
+        v.as_object().is_ok_and(|m| {
+            m.iter()
+                .any(|(n, _)| n.len() >= 11 && (n.starts_with('_') || n.starts_with('x')))
+        })
+    }
+
+    /// Whether `v` is a node `array()` or `bytestream()` would decode.
+    fn job_node(v: &Value) -> bool {
+        if !v.is_object() || !Decoder::keyword_member(v) {
+            return false;
+        }
+
+        if v.size() == 1 && jdata_field(v, "_ByteStream_").is_some() {
+            return true;
+        }
+
+        (jdata_field(v, "_ArrayType_").is_some() || jdata_field(v, "_ArraySize_").is_some())
+            && (jdata_field(v, "_ArrayData_").is_some()
+                || jdata_field(v, "_ArrayZipData_").is_some())
+    }
+
+    /// The annotated nodes of a tree, in the order [`Decoder::any`] visits
+    /// them.
+    fn collect<'v>(v: &'v Value, jobs: &mut Vec<&'v Value>) {
+        if Decoder::job_node(v) {
+            jobs.push(v);
+        } else if let Ok(m) = v.as_object() {
+            for (_, x) in m {
+                Decoder::collect(x, jobs);
+            }
+        } else if let Ok(items) = v.as_array() {
+            for x in items {
+                Decoder::collect(x, jobs);
+            }
+        }
+    }
+
+    /// The final array in the requested order, from one in its stored order.
+    fn finish(&self, mut a: NdArray) -> Value {
+        if self.o.order == OrderMode::Keep
+            || a.order_free()
+            || (self.o.order == OrderMode::RowMajor) == (a.order == Order::RowMajor)
+        {
+            if self.o.order != OrderMode::Keep {
+                a.order = self.o.order.order().unwrap_or(Order::RowMajor);
+            }
+
+            return Value::nd(a);
+        }
+
+        Value::nd(a.to_order(self.o.order.order().unwrap_or(Order::RowMajor)))
+    }
+
+    /// Whether the stored order is the final one (so the payload can go
+    /// straight into the result).
+    fn direct(&self, stored: Order, size: &[u64]) -> bool {
+        let longer = size.iter().filter(|&&d| d > 1).count();
+
+        self.o.order == OrderMode::Keep
+            || longer <= 1
+            || (self.o.order == OrderMode::RowMajor) == (stored == Order::RowMajor)
+    }
+
+    /// The `_ArrayShuffle_` element size, or an error for a bit-wise shuffle.
+    fn shuffle_of(&self, a: &Value) -> Result<usize> {
+        let Some(shv) = jdata_field(a, "_ArrayShuffle_") else {
+            return Ok(0);
+        };
+
+        let mut s = Vec::new();
+        numbers(shv, &mut s)?;
+        let shuffle = if s.is_empty() { 0 } else { s[0] as i64 };
+
+        if shuffle < 0 {
+            return Err(bad(
+                "bit-wise shuffled payloads (_ArrayShuffle_ < 0) are not supported",
+            ));
+        }
+
+        Ok(shuffle as usize)
+    }
+
+    /// The pre-processed array's bytes (row-major), from `_ArrayZipData_` (one
+    /// payload or chunks).
+    #[allow(clippy::too_many_arguments)]
+    fn inflated(
+        &self,
+        a: &Value,
+        zd: &Value,
+        method: &str,
+        dst: &mut [u8],
+        total: usize,
+        es: usize,
+        zipsize: &[u64],
+        dense: Option<&[u64]>,
+        colmajor: bool,
+        planes: usize,
+        dt: DType,
+    ) -> Result<()> {
+        let shuffle = self.shuffle_of(a)?;
+
+        let Some(ch) = jdata_field(a, "_ArrayChunks_") else {
+            let z = payload_of(zd)?;
+            return inflate_into(method, &z, dst, total, shuffle, total);
+        };
+
+        if !zd.is_array() {
+            let z = payload_of(zd)?;
+            return inflate_into(method, &z, dst, total, shuffle, total);
+        }
+
+        let cs = uint_list(Some(ch), "_ArrayChunks_")?;
+        let g = chunk_grid(&cs, total, es, zipsize, dense, colmajor, planes)?;
+        let items = zd.as_array()?;
+
+        if items.len() != g.ntiles {
+            return Err(bad("the number of chunks does not match _ArrayChunks_"));
+        }
+
+        let fill = jdata_field(a, "_ArrayFillValue_");
+        let ntiles = g.ntiles;
+
+        // each tile is decoded on its own thread into its own buffer, then the
+        // tiles are scattered into the result in order (the C++ writes disjoint
+        // tile ranges straight into the result; this crate is `forbid(unsafe_code)`,
+        // so the scatter runs here instead — the tiles' ranges may overlap)
+        let sizes: Vec<usize> = (0..ntiles as u64)
+            .map(|c| g.tile_numel(c) as usize * es * g.planes)
+            .collect();
+        let tiles: Vec<Arc<Mutex<Vec<u8>>>> = sizes
+            .iter()
+            .map(|&sz| Arc::new(Mutex::new(vec![0u8; sz])))
+            .collect();
+        let failed = AtomicBool::new(false);
+
+        on_threads(ntiles, total, |c| {
+            if failed.load(Ordering::Relaxed) {
+                return;
+            }
+
+            let mut tile = tiles[c].lock().unwrap();
+            let r = tile_into(
+                &items[c], method, shuffle, &mut tile, es, dt, g.planes, fill,
+            );
+
+            if r.is_err() {
+                failed.store(true, Ordering::Relaxed);
+            }
+        });
+
+        if !failed.load(Ordering::Relaxed) {
+            for (c, slot) in tiles.iter().enumerate() {
+                let tile = slot.lock().unwrap().clone();
+                g.scatter(c as u64, &tile, dst);
+            }
+        }
+
+        if failed.load(Ordering::Relaxed) {
+            return Err(bad("a chunk could not be decoded"));
+        }
+
+        Ok(())
+    }
+
+    /// The pre-processed elements of `_ArrayData_` as bytes of type `dt`
+    /// (row-major); `count` elements.
+    fn raw_data(&self, data: &Value, dt: DType, count: usize, dst: &mut [u8]) -> Result<()> {
+        if let Ok(d) = data.as_ndarray() {
+            if !d.complex {
+                if d.numel() != count {
+                    return Err(bad("array data have the wrong number of elements"));
+                }
+
+                let r = if d.order == Order::RowMajor || d.order_free() {
+                    Cow::Borrowed(d)
+                } else {
+                    Cow::Owned(d.to_order(Order::RowMajor))
+                };
+
+                ndops::convert(r.bytes(), r.dtype, dst, dt, count);
+                return Ok(());
+            }
+        }
+
+        if dt == DType::Int64 || dt == DType::UInt64 {
+            // 64-bit integers exactly (a double holds 53 bits)
+            let mut w = Vec::new();
+            exact_ints(data, dt == DType::Int64, &mut w)?;
+
+            if w.len() != count {
+                return Err(bad("array data have the wrong number of elements"));
+            }
+
+            for (k, x) in w.iter().enumerate() {
+                dst[k * 8..k * 8 + 8].copy_from_slice(&x.to_le_bytes());
+            }
+
+            return Ok(());
+        }
+
+        let mut v = Vec::new();
+        numbers(data, &mut v)?;
+
+        if v.len() != count {
+            return Err(bad("array data have the wrong number of elements"));
+        }
+
+        for (k, x) in v.iter().enumerate() {
+            ndops::convert(
+                &x.to_le_bytes(),
+                DType::Double,
+                &mut dst[k * dt.size()..],
+                dt,
+                1,
+            );
+        }
+
+        Ok(())
+    }
+
+    /// The region `[lo, hi)` (in `_ArraySize_` coordinates) of a dense array
+    /// stored in N-D tiles, decoding only the tiles it meets; `None` when `a`
+    /// is not one (flat chunks, sparse, shaped, char).
+    fn region(
+        &self,
+        a: &Value,
+        lo0: &[u64],
+        hi0: &[u64],
+        fetch: Option<&dyn Fn(u64) -> Result<Value>>,
+    ) -> Result<Option<Value>> {
+        let Some(ch) = jdata_field(a, "_ArrayChunks_") else {
+            return Ok(None);
+        };
+
+        let zd = jdata_field(a, "_ArrayZipData_");
+
+        if fetch.is_none() && !zd.is_some_and(|z| z.is_array()) {
+            return Ok(None);
+        }
+
+        if jdata_field(a, "_ArrayIsSparse_").is_some() || jdata_field(a, "_ArrayShape_").is_some() {
+            return Ok(None);
+        }
+
+        let dt = match DType::from_name(&text_of(jdata_field(a, "_ArrayType_"))) {
+            Some(t) if t != DType::Char => t,
+            _ => return Ok(None),
+        };
+
+        let cs = uint_list(Some(ch), "_ArrayChunks_")?;
+        let size = uint_list(jdata_field(a, "_ArraySize_"), "_ArraySize_")?;
+
+        if cs.len() < 2 || size.is_empty() || lo0.len() != size.len() || hi0.len() != size.len() {
+            return Ok(None);
+        }
+
+        let cpx = truthy(jdata_field(a, "_ArrayIsComplex_"));
+        let ord = text_of(jdata_field(a, "_ArrayOrder_"));
+        let colmajor = !ord.is_empty() && matches!(ord.as_bytes()[0], b'c' | b'C' | b'f' | b'F');
+        let method = method_of(jdata_field(a, "_ArrayZipType_"));
+        let big = text_of(jdata_field(a, "_ArrayZipEndian_")) == "big";
+        let es = dt.size();
+        let planes = if cpx { 2 } else { 1 };
+        let shuffle = self.shuffle_of(a)?;
+
+        let total = product(&size)? as usize * es * planes;
+        let g = chunk_grid(&cs, total, es, &[], Some(&size), colmajor, planes)?;
+
+        if fetch.is_none() {
+            let items = zd.unwrap().as_array()?;
+
+            if items.len() != g.ntiles {
+                return Err(bad("the number of chunks does not match _ArrayChunks_"));
+            }
+        }
+
+        let mut lo = lo0.to_vec();
+        let mut hi = hi0.to_vec();
+        let mut rdims = vec![0u64; size.len()];
+
+        for k in 0..size.len() {
+            if hi[k] > size[k] || lo[k] > hi[k] {
+                return Err(bad("the region is outside the array"));
+            }
+
+            rdims[k] = hi[k] - lo[k];
+        }
+
+        if colmajor {
+            lo.reverse();
+            hi.reverse();
+        }
+
+        let rn = product(&rdims)?;
+        let mut buf = vec![0u8; rn as usize * es * planes];
+        let need = g.meeting(&lo, &hi);
+        let fill = jdata_field(a, "_ArrayFillValue_");
+
+        for &c in &need {
+            let tb = g.tile_numel(c) as usize * es * planes;
+            let mut tile = vec![0u8; tb];
+            let el = if let Some(f) = fetch {
+                f(c)?
+            } else {
+                zd.unwrap().as_array()?[c as usize].clone()
+            };
+
+            tile_into(&el, &method, shuffle, &mut tile, es, dt, planes, fill)?;
+            g.to_region(c, &tile, &lo, &hi, &mut buf);
+        }
+
+        if big {
+            swap_elements(&mut buf, rn as usize * planes, es);
+        }
+
+        let order = if colmajor {
+            Order::ColMajor
+        } else {
+            Order::RowMajor
+        };
+        let mut r = NdArray::make(dt, &rdims, order, cpx)?;
+
+        if cpx {
+            let half = rn as usize * es;
+            ndops::join_complex(&buf, &buf[half..], r.bytes_mut(), rn as usize, es);
+        } else {
+            r.bytes_mut().copy_from_slice(&buf);
+
+            if dt == DType::Bool {
+                for b in r.bytes_mut() {
+                    *b = u8::from(*b != 0);
+                }
+            }
+        }
+
+        Ok(Some(self.finish(r)))
+    }
+
+    /// One annotated array node, or `None` when `a` is not one.
+    fn array(&self, a: &Value) -> Result<Option<Value>> {
+        let ty = jdata_field(a, "_ArrayType_");
+        let sz = jdata_field(a, "_ArraySize_");
+        let data = jdata_field(a, "_ArrayData_");
+        let zd = jdata_field(a, "_ArrayZipData_");
+
+        if (ty.is_none() && sz.is_none()) || (data.is_none() && zd.is_none()) {
+            return Ok(None);
+        }
+
+        let mut dt = DType::Double;
+        let tname = text_of(ty);
+
+        if ty.is_some() {
+            match DType::from_name(&tname) {
+                Some(t) => dt = t,
+                None => return Err(bad(format!("an unknown _ArrayType_ '{tname}'"))),
+            }
+        }
+
+        let cpx = truthy(jdata_field(a, "_ArrayIsComplex_"));
+        let sparse = truthy(jdata_field(a, "_ArrayIsSparse_"));
+        let ord = text_of(jdata_field(a, "_ArrayOrder_"));
+        let order = if !ord.is_empty() && matches!(ord.as_bytes()[0], b'c' | b'C' | b'f' | b'F') {
+            Order::ColMajor
+        } else {
+            Order::RowMajor
+        };
+
+        let mut size = uint_list(sz, "_ArraySize_")?;
+
+        if let Some(shape) = jdata_field(a, "_ArrayShape_") {
+            return self.shaped(shape, dt, &size, data);
+        }
+
+        if size.is_empty() {
+            // no size: the data's own shape
+            if let Some(d) = data.and_then(|d| d.as_ndarray().ok()) {
+                size = d.dims.clone();
+            } else if let Some(d) = data {
+                let mut v = Vec::new();
+                numbers(d, &mut v)?;
+                size = vec![v.len() as u64];
+            }
+        }
+
+        let numel = product(&size)?;
+        let zipsize = uint_list(jdata_field(a, "_ArrayZipSize_"), "_ArrayZipSize_")?;
+        let method = method_of(jdata_field(a, "_ArrayZipType_"));
+        let big = text_of(jdata_field(a, "_ArrayZipEndian_")) == "big";
+
+        if zd.is_some() && method.is_empty() {
+            return Err(bad("_ArrayZipData_ without _ArrayZipType_"));
+        }
+
+        if sparse {
+            return self.sparse_array(dt, &size, cpx, data, zd, &method, &zipsize, big);
+        }
+
+        // the stored element type: logical and char payloads are bytes and code
+        // units
+        let st = dt;
+        let es = st.size();
+        let count = numel as usize * if cpx { 2 } else { 1 };
+        let total = count * es;
+
+        if dt == DType::Char {
+            return self.chars(a, &size, order, data, zd, &method, &zipsize, big);
+        }
+
+        if !cpx && self.direct(order, &size) {
+            // straight into the result's memory
+            let mut r = NdArray::make(dt, &size, order, false)?;
+
+            if let Some(zd) = zd {
+                self.inflated(
+                    a,
+                    zd,
+                    &method,
+                    r.bytes_mut(),
+                    total,
+                    es,
+                    &zipsize,
+                    Some(&size),
+                    order == Order::ColMajor,
+                    1,
+                    st,
+                )?;
+
+                if big {
+                    swap_elements(r.bytes_mut(), count, es);
+                }
+            } else if let Some(d) = data.and_then(|d| d.as_ndarray().ok()) {
+                let shares = d.dtype == dt
+                    && d.numel() == numel as usize
+                    && (if d.dims == size {
+                        d.order == order || d.order_free()
+                    } else {
+                        d.order == Order::RowMajor || d.order_free()
+                    });
+
+                if shares {
+                    // the data are the array already: share them
+                    r.buf = d.buf.clone();
+
+                    if d.dims == size {
+                        r.order = if d.order_free() { order } else { d.order };
+                    }
+                } else if d.dims == size
+                    && d.numel() == numel as usize
+                    && !d.order_free()
+                    && d.order != order
+                {
+                    // an N-D container in the other order: its logical layout
+                    // counts
+                    let c = ndops::cast(d, dt)?;
+                    r.order = c.order;
+                    r.bytes_mut()[..total].copy_from_slice(&c.bytes()[..total]);
+                } else {
+                    self.raw_data(data.unwrap(), dt, numel as usize, r.bytes_mut())?;
+                }
+            } else if let Some(d) = data {
+                self.raw_data(d, dt, numel as usize, r.bytes_mut())?;
+            }
+
+            if dt == DType::Bool {
+                for b in r.bytes_mut() {
+                    *b = u8::from(*b != 0);
+                }
+            }
+
+            return Ok(Some(self.finish(r)));
+        }
+
+        // through a buffer: complex planes, or a transpose to come
+        let mut pre = vec![0u8; total];
+
+        if let Some(zd) = zd {
+            self.inflated(
+                a,
+                zd,
+                &method,
+                &mut pre,
+                total,
+                es,
+                &zipsize,
+                Some(&size),
+                order == Order::ColMajor,
+                if cpx { 2 } else { 1 },
+                st,
+            )?;
+
+            if big {
+                swap_elements(&mut pre, count, es);
+            }
+        } else if let Some(d) = data {
+            self.raw_data(d, st, count, &mut pre)?;
+        }
+
+        let mut r = NdArray::make(dt, &size, order, cpx)?;
+
+        if cpx {
+            // row-major [2, N]: all real parts, then all imaginary parts
+            let half = total / 2;
+            ndops::join_complex(&pre, &pre[half..], r.bytes_mut(), numel as usize, es);
+        } else {
+            r.bytes_mut().copy_from_slice(&pre);
+
+            if dt == DType::Bool {
+                for b in r.bytes_mut() {
+                    *b = u8::from(*b != 0);
+                }
+            }
+        }
+
+        Ok(Some(self.finish(r)))
+    }
+
+    /// Char arrays (UTF-16 code units): a row becomes text, a matrix a list of
+    /// row texts.
+    #[allow(clippy::too_many_arguments)]
+    fn chars(
+        &self,
+        a: &Value,
+        size: &[u64],
+        order: Order,
+        data: Option<&Value>,
+        zd: Option<&Value>,
+        method: &str,
+        zipsize: &[u64],
+        big: bool,
+    ) -> Result<Option<Value>> {
+        let numel = product(size)?;
+        let mut u = Vec::new();
+
+        if let Some(zd) = zd {
+            // compressed char data: the code units as 2-byte integers
+            let mut pre = vec![0u8; numel as usize * 2];
+            let n2 = pre.len();
+            self.inflated(
+                a,
+                zd,
+                method,
+                &mut pre,
+                n2,
+                2,
+                zipsize,
+                None,
+                false,
+                1,
+                DType::UInt8,
+            )?;
+
+            if big {
+                swap_elements(&mut pre, numel as usize, 2);
+            }
+
+            for k in 0..numel as usize {
+                u.push(u16::from_le_bytes(pre[k * 2..k * 2 + 2].try_into().unwrap()) as f64);
+            }
+        } else if let Some(d) = data {
+            numbers(d, &mut u)?;
+        }
+
+        if u.len() != numel as usize {
+            return Err(bad("char data have the wrong number of elements"));
+        }
+
+        let longer = size.iter().filter(|&&d| d > 1).count();
+
+        if longer <= 1 && (size.len() <= 1 || size[0] <= 1) {
+            return Ok(Some(Value::string(utf8_of_units(&u, 0, u.len(), 1))));
+        }
+
+        if size.len() != 2 {
+            return Err(bad(
+                "char arrays of more than two dimensions are not supported",
+            ));
+        }
+
+        // rows of a 2-D char matrix
+        let m = size[0] as usize;
+        let n = size[1] as usize;
+        let mut rows = Vec::with_capacity(m);
+
+        for i in 0..m {
+            rows.push(Value::string(if order == Order::RowMajor {
+                utf8_of_units(&u, i * n, n, 1)
+            } else {
+                utf8_of_units(&u, i, n, m)
+            }));
+        }
+
+        Ok(Some(Value::list(rows)))
+    }
+
+    /// A sparse array in its normal form: `_ArrayData_` an R x nnz row-major
+    /// double NDArray.
+    #[allow(clippy::too_many_arguments)]
+    fn sparse_array(
+        &self,
+        dt: DType,
+        size: &[u64],
+        cpx: bool,
+        data: Option<&Value>,
+        zd: Option<&Value>,
+        method: &str,
+        zipsize: &[u64],
+        big: bool,
+    ) -> Result<Option<Value>> {
+        if size.len() != 2 {
+            return Err(bad("a sparse array must be 2-D"));
+        }
+
+        let colvec = size[1] == 1;
+        let rowvec = size[0] == 1 && size[1] != 1;
+        let r = (if colvec || rowvec { 1 } else { 2 }) + if cpx { 2 } else { 1 };
+        let mut v = Vec::new();
+
+        if let Some(zd) = zd {
+            if zipsize.len() != 2 {
+                return Err(bad(
+                    "a compressed sparse array needs a 2-element _ArrayZipSize_",
+                ));
+            }
+
+            let total = product(zipsize)? as usize * 8;
+            v.resize(total / 8, 0.0);
+
+            let mut buf = vec![0u8; total];
+            let z = payload_of(zd)?;
+            inflate_into(method, &z, &mut buf, total, 0, total)?;
+
+            if big {
+                swap_elements(&mut buf, v.len(), 8);
+            }
+
+            for k in 0..v.len() {
+                v[k] = f64::from_le_bytes(buf[k * 8..k * 8 + 8].try_into().unwrap());
+            }
+        } else if let Some(d) = data {
+            numbers(d, &mut v)?;
+        }
+
+        if v.len() % r != 0 {
+            return Err(bad(format!("sparse array data do not have {r} rows")));
+        }
+
+        let nnz = v.len() / r;
+        // an R x nnz matrix stored column by column (MATLAB's [i; j; v] with
+        // nnz columns written without _ArrayZipSize_ by old encoders) reads as
+        // nnz x R row-major: detect by the shape
+        let mut transposed = false;
+
+        if let Some(d) = data.and_then(|d| d.as_ndarray().ok()) {
+            if d.dims.len() == 2
+                && d.dims[0] == nnz as u64
+                && d.dims[1] == r as u64
+                && r as u64 != nnz as u64
+            {
+                transposed = true;
+            }
+        } else if let Some(items) = data.and_then(|d| d.as_array().ok()) {
+            if items.len() == nnz && nnz as u64 != r as u64 && nnz > 0 {
+                if let Ok(inner) = items[0].as_array() {
+                    if inner.len() == r {
+                        transposed = true;
+                    }
+                }
+            }
+        }
+
+        // the index rows must hold valid 1-based subscripts; some writers
+        // (jsonlab's savebj with compression) stored the R x nnz block
+        // interleaved, one nonzero after another: when the row-major reading is
+        // not valid but that one is, take it
+        let nidx = if colvec || rowvec { 1 } else { 2 };
+
+        let valid = |inter: bool| -> bool {
+            for row in 0..nidx {
+                let lim = if nidx == 2 {
+                    size[row] as f64
+                } else {
+                    size[0].max(size[1]) as f64
+                };
+
+                for k in 0..nnz {
+                    let x = if inter {
+                        v[k * r + row]
+                    } else {
+                        v[row * nnz + k]
+                    };
+
+                    if !(x >= 1.0 && x <= lim) || x != x.floor() {
+                        return false;
+                    }
+                }
+            }
+
+            true
+        };
+
+        if !transposed && nnz > 1 && !valid(false) && valid(true) {
+            transposed = true;
+        }
+
+        let mut d = NdArray::make(
+            DType::Double,
+            &[r as u64, nnz as u64],
+            Order::RowMajor,
+            false,
+        )?;
+
+        for row in 0..r {
+            for k in 0..nnz {
+                let x = if transposed {
+                    v[k * r + row]
+                } else {
+                    v[row * nnz + k]
+                };
+                let at = (row * nnz + k) * 8;
+                d.bytes_mut()[at..at + 8].copy_from_slice(&x.to_le_bytes());
+            }
+        }
+
+        // vectors carry one index row: make both explicit
+        if r == 1 + if cpx { 2 } else { 1 } && nnz > 0 {
+            let mut f = NdArray::make(
+                DType::Double,
+                &[r as u64 + 1, nnz as u64],
+                Order::RowMajor,
+                false,
+            )?;
+
+            for k in 0..nnz {
+                let x = f64::from_le_bytes(d.bytes()[k * 8..k * 8 + 8].try_into().unwrap());
+                f.bytes_mut()[k * 8..k * 8 + 8]
+                    .copy_from_slice(&if colvec { x } else { 1.0 }.to_le_bytes());
+                f.bytes_mut()[(nnz + k) * 8..(nnz + k) * 8 + 8]
+                    .copy_from_slice(&if colvec { 1.0 } else { x }.to_le_bytes());
+            }
+
+            f.bytes_mut()[2 * nnz * 8..2 * nnz * 8 + (r - 1) * nnz * 8]
+                .copy_from_slice(&d.bytes()[nnz * 8..nnz * 8 + (r - 1) * nnz * 8]);
+            d = f;
+        }
+
+        let mut m = vec![
+            ("_ArrayType_".to_string(), Value::string(dt.name())),
+            (
+                "_ArraySize_".to_string(),
+                Value::nd(NdArray::from_bytes(
+                    DType::UInt64,
+                    vec![2],
+                    Order::RowMajor,
+                    false,
+                    size.iter().flat_map(|&x| x.to_le_bytes()).collect(),
+                )?),
+            ),
+        ];
+
+        if cpx {
+            m.push(("_ArrayIsComplex_".to_string(), Value::Bool(true)));
+        }
+
+        m.push(("_ArrayIsSparse_".to_string(), Value::Bool(true)));
+        m.push(("_ArrayData_".to_string(), Value::nd(d)));
+
+        Ok(Some(Value::map(m)))
+    }
+
+    /// `_ArrayShape_`: "range" is decoded; the other shapes stay annotated.
+    fn shaped(
+        &self,
+        shape: &Value,
+        dt: DType,
+        size: &[u64],
+        data: Option<&Value>,
+    ) -> Result<Option<Value>> {
+        let kind = shape.as_str().unwrap_or("");
+
+        if kind != "range" {
+            return Ok(None);
+        }
+
+        let Some(data) = data else {
+            return Ok(None);
+        };
+
+        let mut ends = Vec::new();
+        numbers(data, &mut ends)?;
+
+        if ends.len() != 2 {
+            return Err(bad("a range needs a start and an end"));
+        }
+
+        let n = product(size)?;
+        let mut x = vec![0f64; n as usize];
+
+        for (k, slot) in x.iter_mut().enumerate() {
+            *slot = if n == 1 {
+                ends[0]
+            } else {
+                ends[0] + (ends[1] - ends[0]) * k as f64 / (n - 1) as f64
+            };
+        }
+
+        if n > 0 {
+            x[n as usize - 1] = if n == 1 { ends[0] } else { ends[1] };
+        }
+
+        let mut r = NdArray::make(dt, size, Order::RowMajor, false)?;
+
+        for (k, xv) in x.iter().enumerate() {
+            ndops::convert(
+                &xv.to_le_bytes(),
+                DType::Double,
+                &mut r.bytes_mut()[k * dt.size()..],
+                dt,
+                1,
+            );
+        }
+
+        Ok(Some(Value::nd(r)))
+    }
+
+    /// A `_ByteStream_` node as a Byte NDArray, or `None` when `v` is not one.
+    fn bytestream(&self, v: &Value) -> Result<Option<Value>> {
+        let Some(b) = jdata_field(v, "_ByteStream_") else {
+            return Ok(None);
+        };
+
+        if v.size() != 1 {
+            return Ok(None);
+        }
+
+        let z = payload_of(b)?;
+        let mut r = NdArray::make(DType::Byte, &[z.n() as u64], Order::RowMajor, false)?;
+
+        if z.n() != 0 {
+            r.bytes_mut()[..z.n()].copy_from_slice(&z.p);
+        }
+
+        Ok(Some(Value::nd(r)))
+    }
+
+    /// Decode `v`; `changed` tells whether the result differs from `v`.
+    fn any(&self, v: &Value, changed: &mut bool) -> Result<Value> {
+        *changed = false;
+
+        if v.is_string() {
+            if self.o.special_strings {
+                let s = v.as_str()?;
+
+                if (s.len() == 5 || s.len() == 6)
+                    && matches!(s, "_NaN_" | "_Inf_" | "-_Inf_" | "+_Inf_")
+                {
+                    *changed = true;
+                    return Ok(Value::number(
+                        DType::Double,
+                        match s {
+                            "_NaN_" => f64::NAN,
+                            "-_Inf_" => f64::NEG_INFINITY,
+                            _ => f64::INFINITY,
+                        },
+                    ));
+                }
+            }
+
+            return Ok(v.clone());
+        }
+
+        if let Ok(items) = v.as_array() {
+            let mut out: Option<Vec<Value>> = None;
+
+            for (k, x) in items.iter().enumerate() {
+                let mut c = false;
+                let d = self.any(x, &mut c)?;
+
+                if c && out.is_none() {
+                    *changed = true;
+                    out = Some(items[..k].to_vec());
+                }
+
+                if let Some(out) = &mut out {
+                    out.push(d);
+                }
+            }
+
+            return match out {
+                Some(out) => Ok(Value::list(out)),
+                None => Ok(v.clone()),
+            };
+        }
+
+        if v.is_object() {
+            // an array decoded ahead in parallel: its result, or its members
+            // decoded here when it was not an array after all (C++ Decoder::any
+            // with pre)
+            if let Some(pre) = self.pre.get() {
+                if Decoder::job_node(v) {
+                    let k = self.next_pre.get();
+                    self.next_pre.set(k + 1);
+
+                    let slot = pre
+                        .get(k)
+                        .ok_or_else(|| bad("a decoded array was missing"))?;
+                    let r = slot
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or_else(|| Err(bad("an array was not decoded")));
+
+                    match r? {
+                        Some(x) => {
+                            *changed = true;
+                            return Ok(x);
+                        }
+                        None => {
+                            let saved = self.pre.get();
+                            self.pre.set(None);
+                            let d = self.any_members(v, changed)?;
+                            self.pre.set(saved);
+                            return Ok(d);
+                        }
+                    }
+                }
+            }
+
+            if Decoder::job_node(v) {
+                if let Some(r) = self.array(v)? {
+                    *changed = true;
+                    return Ok(r);
+                }
+
+                if let Some(r) = self.bytestream(v)? {
+                    *changed = true;
+                    return Ok(r);
+                }
+            }
+
+            if Decoder::keyword_member(v) && self.o.enums {
+                if let Some(r) = self.enumeration(v)? {
+                    *changed = true;
+                    return Ok(r);
+                }
+            }
+
+            if Decoder::keyword_member(v) {
+                if let Some(r) = self.array(v)? {
+                    *changed = true;
+                    return Ok(r);
+                }
+
+                if let Some(r) = self.bytestream(v)? {
+                    *changed = true;
+                    return Ok(r);
+                }
+            }
+
+            return self.any_members(v, changed);
+        }
+
+        if let Ok(a) = v.as_ndarray() {
+            if self.o.order != OrderMode::Keep {
+                let r = self.finish(a.clone());
+                *changed = true;
+                return Ok(r);
+            }
+        }
+
+        Ok(v.clone())
+    }
+
+    /// An enumeration (`_EnumKey_`, `_EnumValue_`) as the list it encodes;
+    /// `None` when `v` is not one.
+    fn enumeration(&self, v: &Value) -> Result<Option<Value>> {
+        let (Some(k0), Some(c0)) = (jdata_field(v, "_EnumKey_"), jdata_field(v, "_EnumValue_"))
+        else {
+            return Ok(None);
+        };
+
+        // the members decoded first: the codes may be an annotated (compressed)
+        // array
+        let mut ch = false;
+        let dv = self.any_members(v, &mut ch)?;
+        let keys = jdata_field(&dv, "_EnumKey_").unwrap_or(k0).clone();
+        let codes = jdata_field(&dv, "_EnumValue_").unwrap_or(c0).clone();
+        let mut kv: Vec<Value> = Vec::new();
+
+        if let Ok(items) = keys.as_array() {
+            kv = items.to_vec();
+        } else if let Ok(a) = keys.as_ndarray() {
+            for k in 0..a.numel() {
+                if a.dtype == DType::Char || a.dtype == DType::Byte {
+                    kv.push(Value::string(String::from(a.bytes()[k] as char)));
+                } else {
+                    kv.push(Value::number(a.dtype, a.get(k)));
+                }
+            }
+        } else {
+            kv.push(keys); // a single key
+        }
+
+        // the codes in row-major order, and the shape to nest them in
+        let mut c: Vec<u64> = Vec::new();
+        let dims;
+
+        if let Ok(a) = codes.as_ndarray() {
+            let row = if a.order_free() {
+                Cow::Borrowed(a)
+            } else {
+                Cow::Owned(a.to_order(Order::RowMajor))
+            };
+
+            dims = row.dims.clone();
+
+            for k in 0..row.numel() {
+                let d = row.get(k);
+
+                if d < 0.0 || d.is_nan() || d != d.floor() {
+                    return Err(bad("_EnumValue_ holds a value that is not a code"));
+                }
+
+                c.push(d as u64);
+            }
+        } else if let Ok(items) = codes.as_array() {
+            for x in items {
+                if !x.is_number() {
+                    return Err(bad("_EnumValue_ holds a value that is not a code"));
+                }
+
+                let d = x.as_double()?;
+
+                if d.is_nan() || d < 0.0 {
+                    return Err(bad("_EnumValue_ holds a value that is not a code"));
+                }
+
+                c.push(d as u64);
+            }
+
+            dims = vec![c.len() as u64];
+        } else if codes.is_number() {
+            c.push(codes.as_double()? as u64);
+            dims = vec![1];
+        } else {
+            return Ok(None);
+        }
+
+        let mut flat = Vec::with_capacity(c.len());
+
+        for &code in &c {
+            if code as usize > kv.len() {
+                return Err(bad("an _EnumValue_ code beyond _EnumKey_"));
+            }
+
+            flat.push(if code != 0 {
+                kv[code as usize - 1].clone()
+            } else {
+                Value::Null
+            });
+        }
+
+        // nested as the codes are (a vector: one list)
+        let big = dims.iter().filter(|&&d| d > 1).count();
+
+        if dims.len() <= 1 || big <= 1 {
+            return Ok(Some(Value::list(flat)));
+        }
+
+        let mut at = 0usize;
+        Ok(Some(Decoder::nest(&flat, &dims, 0, &mut at)?))
+    }
+
+    fn nest(flat: &[Value], dims: &[u64], d: usize, at: &mut usize) -> Result<Value> {
+        let mut items = Vec::new();
+
+        for _ in 0..dims[d] {
+            items.push(if d + 1 == dims.len() {
+                let x = flat[*at].clone();
+                *at += 1;
+                x
+            } else {
+                Decoder::nest(flat, dims, d + 1, at)?
+            });
+        }
+
+        Ok(Value::list(items))
+    }
+
+    /// An object's members decoded (the object itself when none changes).
+    fn any_members(&self, v: &Value, changed: &mut bool) -> Result<Value> {
+        *changed = false;
+        let m = v.as_object()?;
+        let mut out: Option<Vec<(String, Value)>> = None;
+
+        for (k, (name, x)) in m.iter().enumerate() {
+            let mut c = false;
+            let d = self.any(x, &mut c)?;
+
+            if c && out.is_none() {
+                *changed = true;
+                out = Some(m[..k].to_vec());
+            }
+
+            if let Some(out) = &mut out {
+                out.push((name.clone(), d));
+            }
+        }
+
+        match out {
+            Some(out) => Ok(Value::map(out)),
+            None => Ok(v.clone()),
+        }
+    }
+}
+
+/// Sizes as the smallest unsigned type holding them (what jsonlab writes).
+fn uint_row(d: &[u64]) -> Value {
+    let mx = d.iter().copied().max().unwrap_or(0);
+    let t = if mx <= 255 {
+        DType::UInt8
+    } else if mx <= 65535 {
+        DType::UInt16
+    } else if mx <= 4_294_967_295 {
+        DType::UInt32
+    } else {
+        DType::UInt64
+    };
+
+    let mut a = NdArray::make(t, &[d.len() as u64], Order::RowMajor, false).expect("a small array");
+    let es = t.size();
+
+    for (k, &x) in d.iter().enumerate() {
+        a.bytes_mut()[k * es..k * es + es].copy_from_slice(&x.to_le_bytes()[..es]);
+    }
+
+    Value::nd(a)
+}
+
+/// The encoder: writes NDArrays as annotations where they need one.
+struct Encoder<'a> {
+    o: &'a EncodeOptions,
+}
+
+impl Encoder<'_> {
+    /// Whether an array needs an annotation.
+    fn needs(&self, a: &NdArray) -> bool {
+        if a.dtype == DType::Char {
+            return a.complex;
+        }
+
+        if a.numel() == 0 {
+            // nothing to compress; annotated when asked, so the type and shape
+            // survive
+            return a.complex
+                || self.o.annotate
+                || (self.o.annotate_nd && a.dims.len() > 2)
+                || (self.o.annotate_bool && a.dtype == DType::Bool);
+        }
+
+        a.complex
+            || self.o.annotate
+            || (self.o.annotate_nd && a.dims.len() > 2)
+            || (self.o.annotate_bool && a.dtype == DType::Bool)
+            || (!self.o.compression.is_empty() && a.numel() as u64 > self.o.compress_min)
+    }
+
+    /// The codec applied first: the last of several (comma-separated, as
+    /// `_ArrayZipType_` lists them), else the only one.
+    fn first_applied(&self) -> String {
+        match self.o.compression.rfind(',') {
+            Some(c) => self.o.compression[c + 1..].to_string(),
+            None => self.o.compression.clone(),
+        }
+    }
+
+    /// Whether the codec codes labels with their neighbours (labelac): it takes
+    /// the shape, and no byte shuffle.
+    fn label_codec(&self) -> bool {
+        matches!(self.first_applied().as_str(), "labelac" | "slabelac")
+    }
+
+    /// `_ArrayZipType_`: the codec's name, or the list of several.
+    fn zip_type(&self) -> Value {
+        if !self.o.compression.contains(',') {
+            return Value::string(self.o.compression.clone());
+        }
+
+        Value::list(
+            methods_of(&self.o.compression)
+                .into_iter()
+                .map(Value::string)
+                .collect(),
+        )
+    }
+
+    /// Compressed bytes of `n` bytes of `es`-byte elements; `nx`, `ny` the two
+    /// fastest dimensions (for labelac; 0: one row).
+    fn payload(&self, p: &[u8], n: usize, es: usize, nx: u64, ny: u64) -> Result<Value> {
+        let _ = (nx, ny); // labelac takes the shape; it is not in this build
+        let shuffle = if self.label_codec() {
+            0
+        } else if self.o.shuffle < 0 {
+            es
+        } else {
+            self.o.shuffle as usize
+        };
+
+        let shuffled;
+        let data: &[u8] = if shuffle > 1 && n.is_multiple_of(shuffle) {
+            let mut s = vec![0u8; n];
+            shuffle::shuffle_bytes(p, &mut s, n / shuffle, shuffle);
+            shuffled = s;
+            &shuffled
+        } else {
+            p
+        };
+
+        let o = zmat::Options {
+            nthread: self.o.threads,
+            ..Default::default()
+        };
+
+        // several codecs: applied from the last in the list to the first (a
+        // label codec, which takes the shape, only as the first applied)
+        let ms = methods_of(&self.o.compression);
+        let m0 = ms.last().cloned().unwrap_or_default();
+
+        for m in &ms[..ms.len().saturating_sub(1)] {
+            if m == "labelac" || m == "slabelac" {
+                return Err(bad(
+                    "labelac and slabelac can only be the first codec applied (the last in the list)",
+                ));
+            }
+        }
+
+        let mut z = zmat::compress(&m0, data, self.o.level, &o)?;
+
+        for m in ms.iter().take(ms.len() - 1).rev() {
+            z = zmat::compress(m, &z, self.o.level, &o)?;
+        }
+
+        if self.o.base64 {
+            // JSON: the payload's Base64 text, unless the codec's output is text
+            // already (the base64 codec's, applied last: stored as the string)
+            if ms.first().is_some_and(|s| s == "base64") {
+                return Ok(Value::string(String::from_utf8_lossy(&z)));
+            }
+
+            return Ok(Value::string(String::from_utf8_lossy(&base64::encode(
+                &z, 1,
+            ))));
+        }
+
+        let mut b = NdArray::make(DType::UInt8, &[z.len() as u64], Order::RowMajor, false)?;
+
+        if !z.is_empty() {
+            b.bytes_mut()[..z.len()].copy_from_slice(&z);
+        }
+
+        Ok(Value::nd(b))
+    }
+
+    /// The annotation `m` of array `a`, finished with its chunks (C++
+    /// `chunked`).
+    #[allow(clippy::too_many_arguments)]
+    fn chunked(
+        &self,
+        a: &NdArray,
+        pre: &NdArray,
+        colmajor: bool,
+        es: usize,
+        zs: &[u64],
+        mut m: Vec<(String, Value)>,
+        cs_in: Vec<u64>,
+    ) -> Result<Value> {
+        let flat = cs_in.len() == 1;
+        let mut cs = cs_in;
+
+        if !flat {
+            if cs.len() > a.dims.len() {
+                return Err(bad("chunks have more dimensions than the array"));
+            }
+
+            for &d in &a.dims[cs.len()..] {
+                cs.push(d);
+            }
+
+            for (k, c) in cs.iter_mut().enumerate() {
+                if *c == 0 {
+                    return Err(bad("chunks hold a zero"));
+                }
+
+                let hi = a.dims[k].max(1);
+                *c = (*c).max(1).min(hi).max(1);
+            }
+        } else if cs[0] == 0 {
+            return Err(bad("chunks hold a zero"));
+        }
+
+        let g = chunk_grid(
+            &cs,
+            pre.nbytes(),
+            es,
+            zs,
+            if flat { None } else { Some(&a.dims) },
+            colmajor,
+            if a.complex { 2 } else { 1 },
+        )?;
+
+        let ntiles = g.ntiles;
+        let parts: Vec<Arc<Mutex<Option<Value>>>> =
+            (0..ntiles).map(|_| Arc::new(Mutex::new(None))).collect();
+        let failed = AtomicBool::new(false);
+        let dt = pre.dtype;
+
+        // each tile on its own thread: gathered into its own buffer, then
+        // compressed (or stored as a constant) into its own slot
+        let pp = parts.clone();
+
+        on_threads(ntiles, pre.nbytes(), |c| {
+            if failed.load(Ordering::Relaxed) {
+                return;
+            }
+
+            let c = c as u64;
+            let tb = g.tile_numel(c) as usize * es * g.planes;
+            let (src, mut tile);
+
+            if g.planes == 1 && g.contiguous(c) {
+                let off = g.first(c) as usize * es;
+                src = &pre.bytes()[off..off + tb];
+            } else {
+                tile = vec![0u8; tb];
+                g.gather(c, pre.bytes(), &mut tile);
+                src = &tile;
+            }
+
+            if self.o.chunk_constants {
+                if let Some(v) = Encoder::constant_tile(src, tb, es, g.planes, dt) {
+                    *pp[c as usize].lock().unwrap() = Some(v);
+                    return;
+                }
+            }
+
+            let (mut nx, mut ny) = (0u64, 1u64);
+
+            if !flat && g.planes == 1 && self.label_codec() {
+                // the tile's own two fastest extents
+                let (_, ext) = g.tile(c);
+
+                if !ext.is_empty() {
+                    nx = if colmajor {
+                        ext[0]
+                    } else {
+                        *ext.last().unwrap()
+                    };
+                    ny = if ext.len() > 1 {
+                        if colmajor {
+                            ext[1]
+                        } else {
+                            ext[ext.len() - 2]
+                        }
+                    } else {
+                        1
+                    };
+                }
+            }
+
+            match self.payload(src, tb, es, nx, ny) {
+                Ok(v) => *pp[c as usize].lock().unwrap() = Some(v),
+                Err(_) => {
+                    failed.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+
+        if failed.load(Ordering::Relaxed) {
+            return Err(bad("a chunk could not be encoded"));
+        }
+
+        m.push(("_ArrayChunks_".to_string(), uint_row(&cs)));
+
+        if self.o.chunk_index && !self.o.base64 {
+            // the byte offsets of the chunks are filled in by the BJData writer
+            let ix = NdArray::make(DType::UInt64, &[ntiles as u64 + 1], Order::RowMajor, false)?;
+            m.push(("_ArrayChunkIndex_".to_string(), Value::nd(ix)));
+        }
+
+        let list: Vec<Value> = parts
+            .iter()
+            .map(|p| p.lock().unwrap().take().unwrap_or(Value::Null))
+            .collect();
+
+        m.push(("_ArrayZipData_".to_string(), Value::list(list)));
+        Ok(Value::map(m))
+    }
+
+    /// Whether a tile's elements are all one value (imaginary parts 0) that a
+    /// number keeps exactly; `Some`: that number.
+    fn constant_tile(p: &[u8], n: usize, es: usize, planes: usize, dt: DType) -> Option<Value> {
+        let pb = n / planes;
+
+        if pb < es {
+            return None;
+        }
+
+        for k in (es..pb).step_by(es) {
+            if p[k..k + es] != p[0..es] {
+                return None;
+            }
+        }
+
+        if p[pb..].iter().any(|&b| b != 0) {
+            return None;
+        }
+
+        let mut db = [0u8; 8];
+        ndops::convert(&p[0..es], dt, &mut db, DType::Double, 1);
+        let d = f64::from_le_bytes(db);
+        let mut back = [0u8; 16];
+        ndops::convert(&d.to_le_bytes(), DType::Double, &mut back, dt, 1);
+
+        if back[..es] != p[0..es] && !d.is_nan() {
+            return None; // a 64-bit integer a double cannot hold
+        }
+
+        Some(if !d.is_nan() && d == d.floor() && d.abs() < 2147483647.0 {
+            Value::integer(d as i64, DType::Int32)
+        } else {
+            Value::number(DType::Double, d)
+        })
+    }
+
+    /// The annotation of one array (C++ `annotate`).
+    fn annotate(&self, a0: &NdArray) -> Result<Value> {
+        let keep = self.o.keep_order && a0.order == Order::ColMajor && !a0.order_free();
+        let a;
+        let owned;
+
+        if keep || a0.order == Order::RowMajor || a0.order_free() {
+            a = Cow::Borrowed(a0);
+        } else {
+            owned = a0.to_order(Order::RowMajor);
+            a = Cow::Owned(owned);
+        }
+
+        let numel = a.numel();
+        let es = a.dtype.size();
+        let mut m = vec![
+            (
+                "_ArrayType_".to_string(),
+                Value::string(if a.dtype == DType::Byte {
+                    "uint8"
+                } else {
+                    a.dtype.name()
+                }),
+            ),
+            ("_ArraySize_".to_string(), uint_row(&a.dims)),
+        ];
+
+        if keep {
+            m.push(("_ArrayOrder_".to_string(), Value::string("c")));
+        }
+
+        if a.complex {
+            m.push(("_ArrayIsComplex_".to_string(), Value::Bool(true)));
+        }
+
+        // the pre-processed array: the flat data, or [real parts; imaginary parts]
+        let dt = if matches!(a.dtype, DType::Bool | DType::Byte) {
+            DType::UInt8
+        } else {
+            a.dtype
+        };
+
+        let pre;
+
+        if a.complex {
+            let mut p = NdArray::make(dt, &[2, numel as u64], Order::RowMajor, false)?;
+            let half = p.bytes_mut().split_at_mut(numel * es);
+            ndops::split_complex(a.bytes(), half.0, half.1, numel, es);
+            pre = p;
+        } else {
+            let mut p = (*a).clone();
+            p.dtype = dt;
+            p.dims = vec![numel as u64];
+            p.order = Order::RowMajor;
+            pre = p;
+        }
+
+        let zip = !self.o.compression.is_empty() && numel as u64 > self.o.compress_min;
+
+        if !zip {
+            m.push(("_ArrayData_".to_string(), Value::nd(pre)));
+            return Ok(Value::map(m));
+        }
+
+        if self.o.shuffle != 0 && !self.label_codec() {
+            m.push((
+                "_ArrayShuffle_".to_string(),
+                Value::integer(
+                    if self.o.shuffle < 0 {
+                        es as i64
+                    } else {
+                        self.o.shuffle
+                    },
+                    DType::Int32,
+                ),
+            ));
+        }
+
+        let zs = [if a.complex { 2 } else { 1 }, numel as u64];
+        m.push(("_ArrayZipSize_".to_string(), uint_row(&zs)));
+        m.push(("_ArrayZipType_".to_string(), self.zip_type()));
+
+        let cs = if self.o.chunk_auto {
+            auto_chunks(&a.dims, es * if a.complex { 2 } else { 1 })
+        } else {
+            self.o.chunks.clone()
+        };
+
+        if !cs.is_empty() {
+            return self.chunked(&a, &pre, keep, es, &zs, m, cs);
+        }
+
+        // (labelac: the array's two fastest dimensions, the last ones, or the
+        // first ones when it is kept column-major; a complex array's planes as
+        // rows)
+        let (mut nx, mut ny) = (0u64, 1u64);
+
+        if !a.complex && !a.dims.is_empty() {
+            nx = if keep {
+                a.dims[0]
+            } else {
+                *a.dims.last().unwrap()
+            };
+            ny = if a.dims.len() > 1 {
+                if keep {
+                    a.dims[1]
+                } else {
+                    a.dims[a.dims.len() - 2]
+                }
+            } else {
+                1
+            };
+        }
+
+        m.push((
+            "_ArrayZipData_".to_string(),
+            self.payload(pre.bytes(), pre.nbytes(), es, nx, ny)?,
+        ));
+        Ok(Value::map(m))
+    }
+
+    /// The arrays of a tree that need an annotation, in the order
+    /// [`Encoder::any`] visits them.
+    fn collect<'v>(o: &EncodeOptions, v: &'v Value, jobs: &mut Vec<&'v NdArray>) {
+        let e = Encoder { o };
+
+        if let Ok(a) = v.as_ndarray() {
+            if e.needs(a) {
+                jobs.push(a);
+            }
+        } else if let Ok(items) = v.as_array() {
+            for x in items {
+                Encoder::collect(o, x, jobs);
+            }
+        } else if let Ok(m) = v.as_object() {
+            for (_, x) in m {
+                Encoder::collect(o, x, jobs);
+            }
+        }
+    }
+
+    /// A list of strings (and nulls) with few distinct ones as an enumeration;
+    /// `None` if not one.
+    fn enumerate(&self, v: &Value) -> Result<Option<Value>> {
+        let items = v.as_array()?;
+        let n = items.len();
+
+        if !self.o.enums || (n as u64) < self.o.enum_min || n == 0 {
+            return Ok(None);
+        }
+
+        let limit = (n as f64 * self.o.enum_ratio) as usize;
+        let mut index: HashMap<String, u32> = HashMap::new();
+        let mut keys: Vec<usize> = Vec::new();
+        let mut codes = vec![0u32; n];
+
+        for (k, x) in items.iter().enumerate() {
+            if x.is_null() {
+                codes[k] = 0;
+                continue;
+            }
+
+            let Some(s) = x.as_str().ok() else {
+                return Ok(None);
+            };
+
+            if let Some(&code) = index.get(s) {
+                codes[k] = code;
+                continue;
+            }
+
+            if keys.len() >= limit {
+                return Ok(None); // too many distinct strings
+            }
+
+            keys.push(k);
+            // 1-based: code 0 means null (C++ stores keys.size() after the push)
+            index.insert(s.to_string(), keys.len() as u32);
+            codes[k] = keys.len() as u32;
+        }
+
+        if keys.is_empty() {
+            return Ok(None);
+        }
+
+        let t = if keys.len() < 256 {
+            DType::UInt8
+        } else if keys.len() < 65536 {
+            DType::UInt16
+        } else {
+            DType::UInt32
+        };
+
+        let mut c = NdArray::make(t, &[n as u64], Order::RowMajor, false)?;
+        let es = t.size();
+
+        for (k, &code) in codes.iter().enumerate() {
+            c.bytes_mut()[k * es..k * es + es].copy_from_slice(&(code as u64).to_le_bytes()[..es]);
+        }
+
+        let kv: Vec<Value> = keys.iter().map(|&k| items[k].clone()).collect();
+        let mut m = vec![("_EnumKey_".to_string(), Value::list(kv))];
+
+        // the codes are not among the collected jobs: annotated here when they
+        // are compressed; else a plain integer list (their type does not
+        // matter, and readers such as jsonlab's take that best)
+        let zip = !self.o.compression.is_empty() && c.numel() as u64 > self.o.compress_min;
+        m.push((
+            "_EnumValue_".to_string(),
+            if zip {
+                self.annotate(&c)?
+            } else {
+                Value::nd(c)
+            },
+        ));
+
+        Ok(Some(Value::map(m)))
+    }
+
+    /// Whether encoding leaves `v` as it is: no array to annotate, no list of
+    /// strings long enough to be an enumeration (a walk without copies).
+    fn plain(&self, v: &Value) -> bool {
+        if let Ok(a) = v.as_ndarray() {
+            return !self.needs(a);
+        }
+
+        if let Ok(arr) = v.as_array() {
+            if self.o.enums && (arr.len() as u64) >= self.o.enum_min {
+                for x in arr {
+                    if x.is_string() {
+                        return false; // may be an enumeration: the full pass decides
+                    }
+
+                    if !x.is_null() {
+                        break;
+                    }
+                }
+            }
+
+            return arr.iter().all(|x| self.plain(x));
+        }
+
+        if let Ok(m) = v.as_object() {
+            return m.iter().all(|(_, x)| self.plain(x));
+        }
+
+        true
+    }
+
+    /// Encode one value (C++ `Encoder::any`).
+    fn any(&self, v: &Value) -> Result<Value> {
+        if let Ok(a) = v.as_ndarray() {
+            if !self.needs(a) {
+                return Ok(v.clone());
+            }
+
+            return self.annotate(a);
+        }
+
+        if v.is_array() {
+            if let Some(en) = self.enumerate(v)? {
+                return Ok(en);
+            }
+        }
+
+        // a list or object is built again only from its first changed item:
+        // else it is shared as it is
+        if let Ok(arr) = v.as_array() {
+            let mut items: Option<Vec<Value>> = None;
+
+            for (k, x) in arr.iter().enumerate() {
+                let nx = self.any(x)?;
+
+                if items.is_none() && !kept(&nx, x) {
+                    items = Some(arr[..k].to_vec());
+                }
+
+                if let Some(items) = &mut items {
+                    items.push(nx);
+                }
+            }
+
+            return match items {
+                Some(items) => Ok(Value::list(items)),
+                None => Ok(v.clone()),
+            };
+        }
+
+        if let Ok(obj) = v.as_object() {
+            let mut m: Option<Vec<(String, Value)>> = None;
+
+            for (k, (name, x)) in obj.iter().enumerate() {
+                let nx = self.any(x)?;
+
+                if m.is_none() && !kept(&nx, x) {
+                    m = Some(obj[..k].to_vec());
+                }
+
+                if let Some(m) = &mut m {
+                    m.push((name.clone(), nx));
+                }
+            }
+
+            return match m {
+                Some(m) => Ok(Value::map(m)),
+                None => Ok(v.clone()),
+            };
+        }
+
+        Ok(v.clone())
+    }
+}
+
+/// Whether an encoded value is the input itself (shared, not rebuilt): the
+/// payload pointer equal, as C++ `Value::same`.
+fn kept(x: &Value, y: &Value) -> bool {
+    match (x, y) {
+        (Value::String(a), Value::String(b)) => Arc::ptr_eq(a, b),
+        (Value::Array(a), Value::Array(b)) => Arc::ptr_eq(a, b),
+        (Value::Object(a), Value::Object(b)) => Arc::ptr_eq(a, b),
+        (Value::Nd(a), Value::Nd(b)) => Arc::ptr_eq(a, b),
+        (Value::Ext(a), Value::Ext(b)) => Arc::ptr_eq(a, b),
+        (Value::BigNum(a), Value::BigNum(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+/// Decode the annotations in a value tree (other values pass through
+/// unchanged); C++ `jdata_decode`.
+///
+/// # Errors
+///
+/// When an annotated node is damaged.
+pub fn decode(v: &Value, o: &DecodeOptions) -> Result<Value> {
+    let d = Decoder {
+        o,
+        pre: Cell::new(None),
+        next_pre: Cell::new(0),
+    };
+    let mut jobs = Vec::new();
+    Decoder::collect(v, &mut jobs);
+
+    if jobs.len() < 2 || threads() < 2 {
+        let mut changed = false;
+        return d.any(v, &mut changed);
+    }
+
+    // several arrays: decoded side by side, each with its share of the threads
+    let done: Vec<DecSlot> = (0..jobs.len())
+        .map(|_| Arc::new(Mutex::new(None)))
+        .collect();
+    let fail = AtomicBool::new(false);
+
+    on_threads(jobs.len(), 0, |k| {
+        if fail.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let dk = Decoder {
+            o,
+            pre: Cell::new(None),
+            next_pre: Cell::new(0),
+        };
+        let r = match dk.array(jobs[k]) {
+            Ok(Some(x)) => Ok(Some(x)),
+            Ok(None) => dk.bytestream(jobs[k]),
+            Err(e) => Err(e),
+        };
+
+        if r.is_err() {
+            fail.store(true, Ordering::Relaxed);
+        }
+
+        *done[k].lock().unwrap() = Some(r);
+    });
+
+    if fail.load(Ordering::Relaxed) {
+        return Err(bad("an array could not be decoded"));
+    }
+
+    // the walk takes the decoded arrays as it meets them, in visit order (C++
+    // `d.pre = &done; return d.any(v, changed)`)
+    d.pre.set(Some(&done));
+    let mut changed = false;
+    d.any(v, &mut changed)
+}
+
+/// Whether `v` is a node [`decode_array`] would try (an object with
+/// `_ArrayType_` or `_ArraySize_` and `_ArrayData_` or `_ArrayZipData_`, or a
+/// lone `_ByteStream_`).
+pub fn is_annotated(v: &Value) -> bool {
+    Decoder::job_node(v)
+}
+
+/// Decode several annotated nodes side by side; `out[k]` is the decoded value
+/// of `nodes[k]` when `ok[k]`, else [`Value::Null`]. C++ `jdata_decode_many`.
+///
+/// # Errors
+///
+/// When a node is damaged.
+pub fn decode_many(nodes: &[&Value], o: &DecodeOptions) -> Result<(Vec<Value>, Vec<bool>)> {
+    let n = nodes.len();
+    let mut out: Vec<Value> = (0..n).map(|_| Value::Null).collect();
+    let mut ok = vec![false; n];
+
+    if n == 0 {
+        return Ok((out, ok));
+    }
+
+    let done: Vec<DecSlot> = (0..n).map(|_| Arc::new(Mutex::new(None))).collect();
+    let fail = AtomicBool::new(false);
+
+    on_threads(n, 0, |k| {
+        if fail.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let d = Decoder {
+            o,
+            pre: Cell::new(None),
+            next_pre: Cell::new(0),
+        };
+        let r = match d.array(nodes[k]) {
+            Ok(Some(x)) => Ok(Some(x)),
+            Ok(None) => d.bytestream(nodes[k]),
+            Err(e) => Err(e),
+        };
+
+        if r.is_err() {
+            fail.store(true, Ordering::Relaxed);
+        }
+
+        *done[k].lock().unwrap() = Some(r);
+    });
+
+    if fail.load(Ordering::Relaxed) {
+        return Err(bad("an array could not be decoded"));
+    }
+
+    for (k, slot) in done.iter().enumerate() {
+        if let Some(Ok(Some(x))) = slot.lock().unwrap().take() {
+            out[k] = x;
+            ok[k] = true;
+        }
+    }
+
+    Ok((out, ok))
+}
+
+/// Decode one annotated array node; `None` when `v` is not one. C++
+/// `jdata_decode_array`.
+///
+/// # Errors
+///
+/// When the node is damaged.
+pub fn decode_array(v: &Value, o: &DecodeOptions) -> Result<Option<Value>> {
+    if !v.is_object() {
+        return Ok(None);
+    }
+
+    Decoder {
+        o,
+        pre: Cell::new(None),
+        next_pre: Cell::new(0),
+    }
+    .array(v)
+}
+
+/// The region `[lo, hi)` (0-based, in `_ArraySize_` coordinates) of an
+/// annotated array stored in N-D tiles, decoding only the tiles the region
+/// meets; `None` when `v` is not such an array (decode it whole instead).
+/// `fetch`: chunk element `c` of `_ArrayZipData_`, for an annotation read
+/// without its chunks. C++ `jdata_decode_region`.
+///
+/// # Errors
+///
+/// When the region is outside the array, or a chunk is damaged.
+pub fn decode_region(
+    v: &Value,
+    lo: &[u64],
+    hi: &[u64],
+    o: &DecodeOptions,
+    fetch: Option<&dyn Fn(u64) -> Result<Value>>,
+) -> Result<Option<Value>> {
+    if !v.is_object() {
+        return Ok(None);
+    }
+
+    Decoder {
+        o,
+        pre: Cell::new(None),
+        next_pre: Cell::new(0),
+    }
+    .region(v, lo, hi, fetch)
+}
+
+/// The N-D tile shape `chunk_auto` gives an array of these dimensions (in
+/// `_ArraySize_` order) and element size (both planes of a complex array):
+/// empty, one payload, for arrays of fewer than 2 dimensions or under 2 MiB;
+/// else tiles of about 256 KiB (arrays up to 64 MiB) or 1 MiB (larger ones).
+/// Dimensions shorter than an even share are taken whole and the rest shared
+/// out among the others, each edge a power of two. C++ `auto_chunks`.
+pub fn auto_chunks(dims: &[u64], elem_bytes: usize) -> Vec<u64> {
+    let nd = dims.len();
+    let es = elem_bytes.max(1) as f64;
+    let mut bytes = es;
+
+    for &d in dims {
+        bytes *= d as f64;
+    }
+
+    if nd < 2 || bytes < 2.0 * 1_048_576.0 {
+        return Vec::new(); // one payload (zstd and zlib still split large ones)
+    }
+
+    // the elements of a tile, then the dimensions shorter than an even share
+    // of them taken whole
+    let mut left = if bytes <= 64.0 * 1_048_576.0 {
+        262_144.0
+    } else {
+        1_048_576.0
+    } / es;
+
+    let mut cs = vec![0u64; nd];
+    let mut open = nd;
+    let mut edge = 1f64;
+
+    let mut again = true;
+
+    while again && open > 0 {
+        again = false;
+        edge = left.max(1.0).powf(1.0 / open as f64);
+
+        for k in 0..nd {
+            if cs[k] == 0 && (dims[k] as f64) <= edge {
+                cs[k] = dims[k].max(1);
+                left /= cs[k] as f64;
+                open -= 1;
+                again = true;
+            }
+        }
+    }
+
+    // the others share the rest evenly, as powers of two (rounded to the
+    // nearest: C++ `floor(log2(edge) + 0.5)`)
+    let e = 1u64 << (edge.log2() + 0.5).floor().clamp(0.0, 62.0) as u32;
+
+    for k in 0..nd {
+        if cs[k] == 0 {
+            cs[k] = e.min(dims[k]);
+        }
+    }
+
+    cs
+}
+
+/// Annotate the NDArrays in a value tree (and encode NaN/Inf as nothing: the
+/// writers do); C++ `jdata_encode`.
+///
+/// # Errors
+///
+/// When an array cannot be compressed by the chosen method.
+pub fn encode(v: &Value, o: &EncodeOptions) -> Result<Value> {
+    let e = Encoder { o };
+
+    if e.plain(v) {
+        return Ok(v.clone()); // nothing to encode (a document of plain values)
+    }
+
+    let mut jobs = Vec::new();
+    Encoder::collect(o, v, &mut jobs);
+
+    if jobs.len() < 2 || threads() < 2 {
+        return e.any(v);
+    }
+
+    // several arrays: annotated (and compressed) side by side, each with its
+    // share of the threads
+    let done: Vec<EncSlot> = (0..jobs.len())
+        .map(|_| Arc::new(Mutex::new(None)))
+        .collect();
+    let fail = AtomicBool::new(false);
+
+    on_threads(jobs.len(), 0, |k| {
+        if fail.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let r = e.annotate(jobs[k]);
+
+        if r.is_err() {
+            fail.store(true, Ordering::Relaxed);
+        }
+
+        *done[k].lock().unwrap() = Some(r);
+    });
+
+    if fail.load(Ordering::Relaxed) {
+        return Err(bad("an array could not be encoded"));
+    }
+
+    let at = AtomicUsize::new(0);
+    splice_encoded(v, &done, &at, o)
+}
+
+/// Replace the arrays of `v` with their annotated forms (the parallel encode's
+/// results), in visit order: the nodes that need an annotation take the next
+/// result, the others pass through.
+fn splice_encoded(
+    v: &Value,
+    done: &[Arc<Mutex<Option<Result<Value>>>>],
+    at: &AtomicUsize,
+    o: &EncodeOptions,
+) -> Result<Value> {
+    let e = Encoder { o };
+
+    if let Ok(a) = v.as_ndarray() {
+        if !e.needs(a) {
+            return Ok(v.clone());
+        }
+
+        let k = at.fetch_add(1, Ordering::Relaxed);
+        return done[k]
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| Err(bad("an array was not encoded")));
+    }
+
+    if let Ok(items) = v.as_array() {
+        let mut out: Option<Vec<Value>> = None;
+
+        for (k, x) in items.iter().enumerate() {
+            let nx = splice_encoded(x, done, at, o)?;
+
+            if out.is_none() && !kept(&nx, x) {
+                out = Some(items[..k].to_vec());
+            }
+
+            if let Some(out) = &mut out {
+                out.push(nx);
+            }
+        }
+
+        return match out {
+            Some(out) => Ok(Value::list(out)),
+            None => Ok(v.clone()),
+        };
+    }
+
+    if let Ok(m) = v.as_object() {
+        let mut out: Option<Vec<(String, Value)>> = None;
+
+        for (k, (name, x)) in m.iter().enumerate() {
+            let nx = splice_encoded(x, done, at, o)?;
+
+            if out.is_none() && !kept(&nx, x) {
+                out = Some(m[..k].to_vec());
+            }
+
+            if let Some(out) = &mut out {
+                out.push((name.clone(), nx));
+            }
+        }
+
+        return match out {
+            Some(out) => Ok(Value::map(out)),
+            None => Ok(v.clone()),
+        };
+    }
+
+    Ok(v.clone())
+}
+
+/// A decoded sparse array: its size and nonzeros (0-based indices).
+#[derive(Clone, Debug)]
+pub struct SparseView {
+    /// The number of rows.
+    pub rows: u64,
+    /// The number of columns.
+    pub cols: u64,
+    /// `_ArrayType_` (logical, double, ...).
+    pub dtype: DType,
+    /// Whether the values are complex.
+    pub complex: bool,
+    /// The 0-based row of each nonzero.
+    pub i: Vec<u64>,
+    /// The 0-based column of each nonzero.
+    pub j: Vec<u64>,
+    /// The real parts.
+    pub re: Vec<f64>,
+    /// The imaginary parts (empty when not complex).
+    pub im: Vec<f64>,
+}
+
+impl Default for SparseView {
+    fn default() -> SparseView {
+        SparseView {
+            rows: 0,
+            cols: 0,
+            dtype: DType::Double,
+            complex: false,
+            i: Vec::new(),
+            j: Vec::new(),
+            re: Vec::new(),
+            im: Vec::new(),
+        }
+    }
+}
+
+/// Read a sparse array in its normal form (as [`decode`] leaves it); `None`
+/// otherwise. C++ `sparse_view`.
+///
+/// # Errors
+///
+/// When a sparse index is out of range.
+pub fn sparse_view(v: &Value) -> Result<Option<SparseView>> {
+    if !truthy(jdata_field(v, "_ArrayIsSparse_")) {
+        return Ok(None);
+    }
+
+    let Some(d) = jdata_field(v, "_ArrayData_") else {
+        return Ok(None);
+    };
+
+    let Ok(a) = d.as_ndarray() else {
+        return Ok(None);
+    };
+
+    let size = uint_list(jdata_field(v, "_ArraySize_"), "_ArraySize_")?;
+
+    if a.dtype != DType::Double || a.dims.len() != 2 || size.len() != 2 {
+        return Ok(None);
+    }
+
+    let row = a.to_order(Order::RowMajor);
+    let r = row.dims[0];
+    let nnz = row.dims[1] as usize;
+    let complex = truthy(jdata_field(v, "_ArrayIsComplex_"));
+
+    if r != if complex { 4 } else { 3 } {
+        return Ok(None);
+    }
+
+    let mut s = SparseView {
+        rows: size[0],
+        cols: size[1],
+        dtype: DType::from_name(&text_of(jdata_field(v, "_ArrayType_"))).unwrap_or(DType::Double),
+        complex,
+        i: Vec::new(),
+        j: Vec::new(),
+        re: Vec::new(),
+        im: Vec::new(),
+    };
+    let p = row.bytes();
+
+    for k in 0..nnz {
+        let at = |off: usize| f64::from_le_bytes(p[off..off + 8].try_into().unwrap());
+        let i = at(k * 8);
+        let j = at((nnz + k) * 8);
+
+        if i < 1.0 || j < 1.0 || i > s.rows as f64 || j > s.cols as f64 {
+            return Err(bad("a sparse index out of range"));
+        }
+
+        s.i.push(i as u64 - 1);
+        s.j.push(j as u64 - 1);
+        s.re.push(at((2 * nnz + k) * 8));
+
+        if s.complex {
+            s.im.push(at((3 * nnz + k) * 8));
+        }
+    }
+
+    Ok(Some(s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bjdata::{self, ReadOptions};
+    use crate::bjwrite::{self, WriteOptions};
+    use crate::json::{self, JsonReadOptions, JsonWriteOptions};
+    use jdai_codecs::zmat;
+    use std::fs;
+
+    fn pjson(s: &str) -> Value {
+        json::parse(s).unwrap_or_else(|e| panic!("JSON {s}: {e}"))
+    }
+
+    fn pjson_int(s: &str) -> Value {
+        let o = JsonReadOptions {
+            integers: true,
+            ..Default::default()
+        };
+
+        json::parse_bytes(s.as_bytes(), &o).unwrap()
+    }
+
+    fn djson(v: &Value) -> String {
+        json::dump(v, &JsonWriteOptions::default()).unwrap()
+    }
+
+    fn dbjd(v: &Value) -> Vec<u8> {
+        bjwrite::dump(v, &WriteOptions::default()).unwrap()
+    }
+
+    fn pbjd(b: &[u8]) -> Value {
+        bjdata::parse(b, &ReadOptions::default()).unwrap()
+    }
+
+    fn bj_round(v: &Value) -> Value {
+        pbjd(&dbjd(v))
+    }
+
+    fn corpus(name: &str) -> Vec<u8> {
+        fs::read(format!(
+            "{}/tests/reference/bjdata/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap_or_else(|e| panic!("reading the {name} fixture: {e}"))
+    }
+
+    /// The C++ led-bjdata corpus, copied from a jdai build into
+    /// tests/reference/bjdata; the cross-validation tests skip when it is not
+    /// there (as labelac_golden does for its fixtures).
+    fn have_corpus() -> bool {
+        std::path::Path::new(&format!(
+            "{}/tests/reference/bjdata",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .is_dir()
+    }
+
+    /// A MATLAB value as savebj writes it (jdata_encode, then the compact writer)
+    fn savebj(v: &Value, zip: &str) -> Vec<u8> {
+        let e = EncodeOptions {
+            compression: zip.to_string(),
+            annotate_bool: false,
+            ..Default::default()
+        };
+        let w = WriteOptions {
+            compact: true,
+            typed_list_min: 0,
+            keep_order: false,
+            ..Default::default()
+        };
+        bjwrite::dump(&encode(v, &e).unwrap(), &w).unwrap()
+    }
+
+    fn nd_of(v: &Value) -> &NdArray {
+        v.as_ndarray().expect("an NDArray")
+    }
+
+    /// The numbers of an NDArray or a list, as u64 (the encoder writes chunk
+    /// shapes and sizes as typed NDArrays, jsonlab's readers as lists)
+    fn uints(v: &Value) -> Vec<u64> {
+        if let Ok(a) = v.as_ndarray() {
+            return (0..a.numel()).map(|k| a.get(k) as u64).collect();
+        }
+
+        if let Ok(items) = v.as_array() {
+            return items.iter().map(|x| x.as_u64().unwrap()).collect();
+        }
+
+        panic!("not a list of numbers");
+    }
+
+    /// A deterministic fill of `n` bytes (no NaN bit patterns among them)
+    fn fill(seed: &mut u64, n: usize) -> Vec<u8> {
+        let mut b = Vec::with_capacity(n);
+
+        for _ in 0..n {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            b.push((*seed >> 33) as u8 % 50);
+        }
+
+        b
+    }
+
+    fn f64le(v: &[f64]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(v.len() * 8);
+
+        for &x in v {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+
+        b
+    }
+
+    fn f32le(v: &[f32]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(v.len() * 4);
+
+        for &x in v {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+
+        b
+    }
+
+    fn i16le(v: &[i16]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(v.len() * 2);
+
+        for &x in v {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+
+        b
+    }
+
+    #[test]
+    fn savebj_bytes() {
+        if !have_corpus() {
+            eprintln!(
+                "tests/reference/bjdata missing; skipping the C++ savebj \
+                     cross-validation (copy tests/reference/led-bjdata from a jdai build)"
+            );
+            return;
+        }
+
+        let cases: Vec<(&str, Value, &str)> = vec![
+            ("int", Value::integer(-5, DType::Int8), ""),
+            ("uint64", Value::uinteger(u64::MAX, DType::UInt64), ""),
+            (
+                "row",
+                Value::nd(
+                    NdArray::from_bytes(
+                        DType::Double,
+                        vec![3],
+                        Order::RowMajor,
+                        false,
+                        f64le(&[1.0, 2.0, 3.0]),
+                    )
+                    .unwrap(),
+                ),
+                "",
+            ),
+            (
+                "col",
+                Value::nd(
+                    NdArray::from_bytes(
+                        DType::Double,
+                        vec![3, 1],
+                        Order::ColMajor,
+                        false,
+                        f64le(&[1.0, 2.0, 3.0]),
+                    )
+                    .unwrap(),
+                ),
+                "",
+            ),
+            (
+                "matrix",
+                Value::nd(
+                    NdArray::from_bytes(
+                        DType::Double,
+                        vec![3, 2],
+                        Order::ColMajor,
+                        false,
+                        f64le(&[1.0, 3.0, 5.0, 2.0, 4.0, 6.0]),
+                    )
+                    .unwrap(),
+                ),
+                "",
+            ),
+            (
+                "nd",
+                Value::nd(
+                    NdArray::from_bytes(
+                        DType::Int16,
+                        vec![2, 3, 4],
+                        Order::ColMajor,
+                        false,
+                        i16le(&(1..=24).map(|k| k as i16).collect::<Vec<i16>>()),
+                    )
+                    .unwrap(),
+                ),
+                "",
+            ),
+            (
+                "floats",
+                Value::nd(
+                    NdArray::from_bytes(
+                        DType::Double,
+                        vec![4],
+                        Order::RowMajor,
+                        false,
+                        f64le(&[0.5, -1.25, 1e300, std::f64::consts::PI]),
+                    )
+                    .unwrap(),
+                ),
+                "",
+            ),
+            (
+                "single",
+                Value::nd(
+                    NdArray::from_bytes(
+                        DType::Single,
+                        vec![2, 2],
+                        Order::ColMajor,
+                        false,
+                        f32le(&[1.5, 3.5, 2.5, 4.5]),
+                    )
+                    .unwrap(),
+                ),
+                "",
+            ),
+            (
+                "special",
+                Value::nd(
+                    NdArray::from_bytes(
+                        DType::Double,
+                        vec![4],
+                        Order::RowMajor,
+                        false,
+                        f64le(&[f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0]),
+                    )
+                    .unwrap(),
+                ),
+                "",
+            ),
+            (
+                "logical",
+                Value::nd(
+                    NdArray::from_bytes(
+                        DType::Bool,
+                        vec![3],
+                        Order::RowMajor,
+                        false,
+                        vec![1, 0, 1],
+                    )
+                    .unwrap(),
+                ),
+                "",
+            ),
+            (
+                "complex",
+                Value::nd(
+                    NdArray::from_bytes(
+                        DType::Double,
+                        vec![1, 2],
+                        Order::ColMajor,
+                        true,
+                        f64le(&[1.0, 2.0, 3.0, -4.0]),
+                    )
+                    .unwrap(),
+                ),
+                "",
+            ),
+            (
+                "compressed",
+                Value::nd(
+                    NdArray::from_bytes(
+                        DType::UInt8,
+                        vec![10, 100],
+                        Order::ColMajor,
+                        false,
+                        (0..1000u32).map(|k| (k % 7) as u8).collect(),
+                    )
+                    .unwrap(),
+                ),
+                "zlib",
+            ),
+        ];
+
+        for (name, v, zip) in cases {
+            let want = corpus(&format!("{name}.bjd"));
+            let got = savebj(&v, zip);
+
+            if !zip.is_empty() {
+                // the corpus came from an older version of the same deflater:
+                // the annotation must match byte for byte, the payload by what
+                // it holds
+                let at = want
+                    .windows(b"_ArrayZipData_".len())
+                    .position(|w| w == b"_ArrayZipData_")
+                    .expect("the fixture's _ArrayZipData_");
+                assert!(
+                    got.len() > at && got[..at] == want[..at],
+                    "{name}: the annotation differs from savebj's"
+                );
+                assert_eq!(
+                    decode(&pbjd(&got), &DecodeOptions::default()).unwrap(),
+                    decode(&pbjd(&want), &DecodeOptions::default()).unwrap()
+                );
+                continue;
+            }
+
+            assert_eq!(
+                got,
+                want,
+                "{}: {} bytes vs savebj's {}",
+                name,
+                got.len(),
+                want.len()
+            );
+        }
+    }
+
+    #[test]
+    fn spec_codecs_and_bytestreams() {
+        // "identity" and "base64": the payload's Base64 text in JSON (a
+        // "base64" payload encoded a second time, as earlier jdai wrote it,
+        // also reads); "+_Inf_"
+        let forms = [
+            ("identity", "AAAAAAAA8D8AAAAAAAAAQA=="),
+            ("base64", "QUFBQUFBQUE4RDhBQUFBQUFBQUFRQT09"),
+            ("base64", "AAAAAAAA8D8AAAAAAAAAQA=="),
+        ];
+
+        for (m, data) in forms {
+            let s = format!(
+                "{{\"_ArrayType_\":\"double\",\"_ArraySize_\":[2],\"_ArrayZipType_\":\"{m}\",\"_ArrayZipSize_\":[1,2],\"_ArrayZipData_\":\"{data}\"}}"
+            );
+            let v = decode(&pjson(&s), &DecodeOptions::default()).unwrap();
+            let a = nd_of(&v);
+            assert_eq!(a.numel(), 2);
+            assert_eq!(a.get(0), 1.0);
+            assert_eq!(a.get(1), 2.0);
+        }
+
+        let inf = decode(&pjson("{\"a\":\"+_Inf_\"}"), &DecodeOptions::default()).unwrap();
+        assert!(inf.get("a").unwrap().as_double().unwrap() > 0.0);
+        assert!(inf.get("a").unwrap().as_double().unwrap().is_infinite());
+
+        // a _ByteStream_ as [$B and as H (an earlier JData draft's form)
+        let mut b: Vec<u8> = Vec::new();
+        b.extend_from_slice(b"{U\x0c_ByteStream_[$B#U\x03");
+        b.extend_from_slice(&[0x00, 0x01, 0xFF, b'}']);
+        let mut h: Vec<u8> = Vec::new();
+        h.extend_from_slice(b"{U\x0c_ByteStream_HU\x03");
+        h.extend_from_slice(&[0x00, 0x01, 0xFF, b'}']);
+
+        for raw in [b, h] {
+            let v = decode(&pbjd(&raw), &DecodeOptions::default()).unwrap();
+            let a = nd_of(&v);
+            assert_eq!(a.numel(), 3);
+            assert_eq!(a.bytes()[0], 0);
+            assert_eq!(a.bytes()[2], 255);
+        }
+
+        assert_eq!(
+            zmat::decompress("identity", b"ab", &zmat::Options::default())
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // writing: the base64 codec's text is the JSON string, once
+        let mut a = NdArray::make(DType::Double, &[2], Order::RowMajor, false).unwrap();
+        a.bytes_mut()[..8].copy_from_slice(&1f64.to_le_bytes());
+        a.bytes_mut()[8..16].copy_from_slice(&2f64.to_le_bytes());
+
+        let mut e = EncodeOptions {
+            compression: "base64".to_string(),
+            compress_min: 0,
+            base64: true,
+            ..Default::default()
+        };
+        let enc = encode(&Value::nd(a.clone()), &e).unwrap();
+        assert_eq!(
+            enc.get("_ArrayZipData_").unwrap().as_str().unwrap(),
+            "AAAAAAAA8D8AAAAAAAAAQA=="
+        );
+
+        // several codecs: applied from the last in the list to the first,
+        // decoded the other way; in JSON, a last-applied base64 codec's text is
+        // the string (Base64 once). lzma is not in this build.
+        for l in ["base64,zlib", "zlib,base64", "zstd,zstd", "zlib,zlib"] {
+            e.compression = l.to_string();
+            let m = encode(&Value::nd(a.clone()), &e).unwrap();
+            let zt = m.get("_ArrayZipType_").unwrap();
+            assert_eq!(zt.as_array().unwrap().len(), 2);
+            let d = decode(&pjson(&djson(&m)), &DecodeOptions::default()).unwrap();
+            let da = nd_of(&d);
+            assert_eq!(da.numel(), 2);
+            assert_eq!(da.get(0), 1.0);
+            assert_eq!(da.get(1), 2.0);
+        }
+
+        e.compression = "base64,zlib".to_string();
+        let m = encode(&Value::nd(a), &e).unwrap();
+        assert!(m
+            .get("_ArrayZipData_")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .starts_with("eJ")); // zlib's header, in Base64
+    }
+
+    #[test]
+    fn decode_corpus() {
+        if !have_corpus() {
+            eprintln!(
+                "tests/reference/bjdata missing; skipping the C++ led-bjdata \
+                     corpus cross-validation (copy tests/reference/led-bjdata from a jdai build)"
+            );
+            return;
+        }
+
+        // nd.bjd: int16 2x3x4 annotated, its data stored as uint8
+        let nd = decode(&pbjd(&corpus("nd.bjd")), &DecodeOptions::default()).unwrap();
+        let a = nd_of(&nd);
+        assert_eq!(a.dtype, DType::Int16);
+        assert_eq!(a.dims, vec![2, 3, 4]);
+        // element (1,2,3) 0-based: reshape(1:24,2,3,4)(2,3,4) in MATLAB = 24
+        let c = a.to_order(Order::ColMajor);
+        assert_eq!(
+            i16::from_le_bytes(c.bytes()[46..48].try_into().unwrap()),
+            24
+        );
+        assert_eq!(i16::from_le_bytes(c.bytes()[2..4].try_into().unwrap()), 2);
+
+        let z = decode(&pbjd(&corpus("compressed.bjd")), &DecodeOptions::default()).unwrap();
+        let a = nd_of(&z);
+        assert_eq!(a.dtype, DType::UInt8);
+        assert_eq!(a.dims, vec![10, 100]);
+        let zc = a.to_order(Order::ColMajor);
+
+        for k in 0..1000 {
+            assert_eq!(zc.bytes()[k], (k % 7) as u8);
+        }
+
+        let cx = decode(&pbjd(&corpus("complex.bjd")), &DecodeOptions::default()).unwrap();
+        let a = nd_of(&cx);
+        assert!(a.complex);
+        assert_eq!(a.numel(), 2);
+        let cp: Vec<f64> = a
+            .bytes()
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(cp, vec![1.0, 2.0, 3.0, -4.0]);
+
+        // the same decoding into column-major memory
+        let cm = DecodeOptions {
+            order: OrderMode::ColMajor,
+            ..Default::default()
+        };
+        let ndc = decode(&pbjd(&corpus("nd.bjd")), &cm).unwrap();
+        let a = nd_of(&ndc);
+        assert_eq!(a.order, Order::ColMajor);
+        assert_eq!(
+            i16::from_le_bytes(a.bytes()[46..48].try_into().unwrap()),
+            24
+        );
+        assert_eq!(ndc, nd);
+    }
+
+    #[test]
+    fn round_trips() {
+        let mut seed = 7u64;
+        // lzma/lzip/xz: codecs this build leaves out
+        let methods = ["", "zlib", "gzip", "lz4", "lz4hc", "zstd"];
+        let types = [
+            DType::Int8,
+            DType::UInt16,
+            DType::Int32,
+            DType::UInt64,
+            DType::Half,
+            DType::Single,
+            DType::Double,
+            DType::Bool,
+        ];
+        let mut checked = 0;
+
+        for m in methods {
+            for &t in &types {
+                for variant in 0..4 {
+                    let cpx = variant == 1 && t.is_float();
+                    let ord = if variant >= 2 {
+                        Order::ColMajor
+                    } else {
+                        Order::RowMajor
+                    };
+                    let dims = vec![7, 1 + (seed % 9), 3];
+                    let a = {
+                        let mut a = NdArray::make(t, &dims, ord, cpx).unwrap();
+                        let mut b = fill(&mut seed, a.nbytes());
+
+                        if t == DType::Bool {
+                            for x in b.iter_mut() {
+                                *x &= 1;
+                            }
+                        }
+
+                        a.bytes_mut().copy_from_slice(&b);
+                        a
+                    };
+
+                    let mut e = EncodeOptions {
+                        compression: m.to_string(),
+                        compress_min: 10,
+                        shuffle: if variant == 3 { -1 } else { 0 },
+                        keep_order: variant == 2,
+                        ..Default::default()
+                    };
+                    let enc = encode(&Value::nd(a.clone()), &e).unwrap();
+                    assert!(enc.is_object());
+
+                    // through BJData
+                    let b =
+                        decode(&pbjd(&dbjd(&enc)), &DecodeOptions::default()).unwrap_or_else(|e| {
+                            panic!(
+                                "bjd round trip: method '{m}' type {} variant {variant}: {e}",
+                                t.name()
+                            )
+                        });
+                    assert_eq!(b, Value::nd(a.clone()));
+
+                    // through JSON, payloads as base64
+                    e.base64 = true;
+                    let j = encode(&Value::nd(a.clone()), &e).unwrap();
+                    let d = decode(&pjson(&djson(&j)), &DecodeOptions::default());
+
+                    match d {
+                        Ok(d) => assert_eq!(d, Value::nd(a.clone())),
+                        Err(err) => panic!(
+                            "json round trip failed: method '{m}' type {} variant {variant}: {err}",
+                            t.name()
+                        ),
+                    }
+
+                    checked += 1;
+                }
+            }
+        }
+
+        assert_eq!(checked, methods.len() * types.len() * 4);
+
+        // 1-D chunks
+        let big = {
+            let mut a = NdArray::make(DType::Double, &[1000], Order::RowMajor, false).unwrap();
+
+            for (k, c) in a.bytes_mut().chunks_exact_mut(8).enumerate() {
+                c.copy_from_slice(&(k as f64 * 0.5).to_le_bytes());
+            }
+
+            a
+        };
+
+        let ch = EncodeOptions {
+            compression: "zstd".to_string(),
+            chunks: vec![128],
+            ..Default::default()
+        };
+        let enc = encode(&Value::nd(big.clone()), &ch).unwrap();
+        assert_eq!(
+            jdata_field(&enc, "_ArrayZipData_")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            8
+        );
+        assert_eq!(
+            decode(&pbjd(&dbjd(&enc)), &DecodeOptions::default()).unwrap(),
+            Value::nd(big)
+        );
+    }
+
+    #[test]
+    fn chunked_tiles() {
+        // the specification's example: a 100x100 single array in 32x32 zlib tiles
+        let a = {
+            let mut a = NdArray::make(DType::Single, &[100, 100], Order::RowMajor, false).unwrap();
+
+            for (k, c) in a.bytes_mut().chunks_exact_mut(4).enumerate() {
+                c.copy_from_slice(&(k as f32).to_le_bytes());
+            }
+
+            a
+        };
+
+        let mut tiles = Value::array();
+
+        for ti in 0..4 {
+            for tj in 0..4 {
+                let mut t: Vec<f32> = Vec::new();
+
+                for i in ti * 32..(100i64).min(ti as i64 * 32 + 32) as usize {
+                    for j in tj * 32..(100i64).min(tj as i64 * 32 + 32) as usize {
+                        t.push(a.get(i * 100 + j) as f32);
+                    }
+                }
+
+                let z = zmat::compress("zlib", &f32le(&t), 0, &zmat::Options::default()).unwrap();
+                tiles.push(Value::string(String::from_utf8_lossy(&base64::encode(
+                    &z, 1,
+                ))));
+            }
+        }
+
+        let mut doc = Value::object();
+        doc.set("_ArrayType_", Value::string("single"));
+        doc.set("_ArraySize_", pjson("[100, 100]"));
+        doc.set("_ArrayChunks_", pjson("[32, 32]"));
+        doc.set("_ArrayZipType_", Value::string("zlib"));
+        doc.set("_ArrayZipSize_", pjson("[100, 100]"));
+        doc.set("_ArrayZipData_", tiles);
+        assert_eq!(
+            decode(&pjson(&djson(&doc)), &DecodeOptions::default()).unwrap(),
+            Value::nd(a)
+        );
+    }
+
+    #[test]
+    fn auto_chunks_exact() {
+        // one payload: 1-D, or under 2 MiB
+        assert!(auto_chunks(&[1 << 24], 4).is_empty());
+        assert!(auto_chunks(&[64, 64, 64], 4).is_empty());
+        assert!(auto_chunks(&[256, 2047], 4).is_empty());
+        // 256 KiB tiles up to 64 MiB, 1 MiB above; edges powers of two, nearest
+        // by their logarithm
+        assert_eq!(auto_chunks(&[256, 2048], 4), vec![256, 256]);
+        assert_eq!(auto_chunks(&[4096, 4096], 4), vec![256, 256]);
+        assert_eq!(auto_chunks(&[128, 128, 128], 4), vec![32, 32, 32]);
+        assert_eq!(auto_chunks(&[181, 217, 181], 4), vec![32, 32, 32]);
+        assert_eq!(auto_chunks(&[181, 217, 181], 8), vec![32, 32, 32]);
+        assert_eq!(auto_chunks(&[362, 434, 181], 4), vec![64, 64, 64]);
+        assert_eq!(auto_chunks(&[8192, 8192], 4), vec![512, 512]);
+        // short dimensions whole, the rest shared among the others
+        assert_eq!(auto_chunks(&[39277, 181], 4), vec![512, 181]);
+        assert_eq!(auto_chunks(&[1, 1 << 20], 4), vec![1, 65536]);
+        assert_eq!(auto_chunks(&[3, 1000, 1000], 4), vec![3, 128, 128]);
+        assert_eq!(auto_chunks(&[1000, 1000, 3], 4), vec![128, 128, 3]);
+        assert_eq!(auto_chunks(&[2, 2, 2, 1 << 20], 1), vec![2, 2, 2, 32768]);
+    }
+
+    #[test]
+    fn auto_chunks_encoded() {
+        // encoded: tiles for the large array, one payload for the small one;
+        // both read back
+        let big = {
+            let mut a =
+                NdArray::make(DType::Single, &[128, 128, 64], Order::RowMajor, false).unwrap();
+
+            for (k, c) in a.bytes_mut().chunks_exact_mut(4).enumerate() {
+                c.copy_from_slice(&((k % 977) as f32).to_le_bytes());
+            }
+
+            a
+        };
+        let small = {
+            let mut a = NdArray::make(DType::Single, &[64, 64], Order::RowMajor, false).unwrap();
+
+            for (k, c) in a.bytes_mut().chunks_exact_mut(4).enumerate() {
+                c.copy_from_slice(&((k % 31) as f32).to_le_bytes());
+            }
+
+            a
+        };
+
+        let mut doc = Value::object();
+        doc.set("big", Value::nd(big));
+        doc.set("small", Value::nd(small.clone()));
+
+        let o = EncodeOptions {
+            compression: "zstd".to_string(),
+            shuffle: -1,
+            chunk_auto: true,
+            chunks: vec![7], // not used with chunk_auto
+            ..Default::default()
+        };
+        let enc = encode(&doc, &o).unwrap();
+
+        let big_node = enc.get("big").unwrap().clone();
+        let chunks = jdata_field(&big_node, "_ArrayChunks_").unwrap();
+        assert_eq!(uints(chunks), vec![32, 32, 32]);
+        assert_eq!(
+            jdata_field(&big_node, "_ArrayZipData_")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            32
+        );
+        assert!(jdata_field(enc.get("small").unwrap(), "_ArrayChunks_").is_none());
+        assert_eq!(
+            decode(&pbjd(&dbjd(&enc)), &DecodeOptions::default()).unwrap(),
+            doc
+        );
+
+        // chunks as BJData byte strings of type B (pybj writes Python bytes so)
+        // are compressed chunks
+        let zd = jdata_field(&big_node, "_ArrayZipData_").unwrap().clone();
+        let mut bytes = Value::array();
+
+        for item in zd.as_array().unwrap() {
+            let a = item.as_ndarray().unwrap();
+            let b = NdArray::from_bytes(
+                DType::Byte,
+                a.dims.clone(),
+                a.order,
+                false,
+                a.bytes().to_vec(),
+            )
+            .unwrap();
+            bytes.push(Value::nd(b));
+        }
+
+        let mut asb = enc.clone();
+        let mut big2 = asb.get("big").unwrap().clone();
+        big2.set("_ArrayZipData_", bytes);
+        asb.set("big", big2);
+        assert_ne!(dbjd(&asb), dbjd(&enc));
+        assert_eq!(
+            decode(&pbjd(&dbjd(&asb)), &DecodeOptions::default()).unwrap(),
+            doc
+        );
+    }
+
+    #[test]
+    fn sparse() {
+        // MATLAB sparse([1 3 2], [1 1 3], [5 6 7], 3, 3): rows of indices and values
+        let s = pjson(
+            "{\"_ArrayType_\":\"double\",\"_ArraySize_\":[3,3],\"_ArrayIsSparse_\":true,\
+             \"_ArrayZipSize_\":[3,3],\"_ArrayData_\":[1,3,2,1,1,3,5,6,7]}",
+        );
+        let d = decode(&s, &DecodeOptions::default()).unwrap();
+        let v = sparse_view(&d).unwrap().expect("a sparse view");
+        assert_eq!(v.rows, 3);
+        assert_eq!(v.cols, 3);
+        assert_eq!(v.i.len(), 3);
+        assert_eq!(v.i[1], 2);
+        assert_eq!(v.j[2], 2);
+        assert_eq!(v.re[2], 7.0);
+        assert!(!v.complex);
+
+        // compressed, as savebj writes it
+        let rows = f64le(&[1.0, 3.0, 2.0, 1.0, 1.0, 3.0, 5.0, 6.0, 7.0]);
+        let z = zmat::compress("zlib", &rows, 0, &zmat::Options::default()).unwrap();
+        let mut cz = Value::object();
+        cz.set("_ArrayType_", Value::string("double"));
+        cz.set("_ArraySize_", pjson("[3,3]"));
+        cz.set("_ArrayIsSparse_", Value::Bool(true));
+        cz.set("_ArrayZipSize_", pjson("[3,3]"));
+        cz.set("_ArrayZipType_", Value::string("zlib"));
+        cz.set(
+            "_ArrayZipData_",
+            Value::nd(
+                NdArray::from_bytes(
+                    DType::UInt8,
+                    vec![z.len() as u64],
+                    Order::RowMajor,
+                    false,
+                    z,
+                )
+                .unwrap(),
+            ),
+        );
+        let w = sparse_view(&decode(&cz, &DecodeOptions::default()).unwrap())
+            .unwrap()
+            .expect("a sparse view");
+        assert_eq!(w.re, v.re);
+        assert_eq!(w.i, v.i);
+        assert_eq!(w.j, v.j);
+
+        // a column vector: one index row; complex values
+        let cv = pjson(
+            "{\"_ArrayType_\":\"double\",\"_ArraySize_\":[5,1],\"_ArrayIsSparse_\":true,\
+             \"_ArrayIsComplex_\":true,\"_ArrayData_\":[[2,4],[1.5,2.5],[-1,-2]]}",
+        );
+        let c = sparse_view(&decode(&cv, &DecodeOptions::default()).unwrap())
+            .unwrap()
+            .expect("a sparse view");
+        assert!(c.complex);
+        assert_eq!(c.i[1], 3);
+        assert_eq!(c.j[1], 0);
+        assert_eq!(c.im[1], -2.0);
+
+        // a sparse index outside the array is an error
+        let bad = pjson(
+            "{\"_ArrayType_\":\"double\",\"_ArraySize_\":[3,3],\"_ArrayIsSparse_\":true,\
+             \"_ArrayData_\":[9,4,1,1,1,1,5.0,6.0,7.0]}",
+        );
+        let d = decode(&bad, &DecodeOptions::default());
+        let threw = match d {
+            Ok(d) => sparse_view(&d).is_err(),
+            Err(_) => true,
+        };
+        assert!(threw);
+    }
+
+    #[test]
+    fn other_keywords() {
+        // prefixed keywords, special strings, byte streams, ranges, char arrays, nested trees
+        let p = decode(
+            &pjson(
+                "{\"x0x5F_ArrayType_\":\"uint8\",\"x0x5F_ArraySize_\":[2],\"x0x5F_ArrayData_\":[7,9]}",
+            ),
+            &DecodeOptions::default(),
+        )
+        .unwrap();
+        let a = nd_of(&p);
+        assert_eq!(a.dtype, DType::UInt8);
+        assert_eq!(a.bytes()[1], 9);
+
+        let q = decode(
+            &pjson("{\"x_ArrayType_\":\"int8\",\"x_ArraySize_\":[1],\"x_ArrayData_\":[-3]}"),
+            &DecodeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(nd_of(&q).get(0), -3.0);
+
+        let sp = decode(
+            &pjson("[\"_NaN_\", \"_Inf_\", \"-_Inf_\", \"x\"]"),
+            &DecodeOptions::default(),
+        )
+        .unwrap();
+        let items = sp.as_array().unwrap();
+        assert!(items[0].as_double().unwrap().is_nan());
+        assert!(items[1].as_double().unwrap().is_infinite());
+        assert!(items[2].as_double().unwrap() < 0.0);
+        assert_eq!(items[3].as_str().unwrap(), "x");
+
+        let bs = decode(
+            &pjson("{\"_ByteStream_\":\"AAEC/w==\"}"),
+            &DecodeOptions::default(),
+        )
+        .unwrap();
+        let a = nd_of(&bs);
+        assert_eq!(a.dtype, DType::Byte);
+        assert_eq!(a.numel(), 4);
+        assert_eq!(a.bytes()[3], 0xFF);
+
+        let r = decode(
+            &pjson(
+                "{\"_ArrayType_\":\"double\",\"_ArraySize_\":[1,5],\"_ArrayShape_\":\"range\",\"_ArrayData_\":[0,1]}",
+            ),
+            &DecodeOptions::default(),
+        )
+        .unwrap();
+        let a = nd_of(&r);
+        assert_eq!(a.numel(), 5);
+        assert_eq!(a.get(1), 0.25);
+        assert_eq!(a.get(4), 1.0);
+
+        let ch = decode(
+            &pjson(
+                "{\"_ArrayType_\":\"char\",\"_ArraySize_\":[1,3],\"_ArrayData_\":[104,233,121]}",
+            ),
+            &DecodeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(ch.as_str().unwrap(), "h\u{e9}y");
+
+        let cm = decode(
+            &pjson(
+                "{\"_ArrayType_\":\"char\",\"_ArraySize_\":[2,2],\"_ArrayData_\":[97,98,99,100]}",
+            ),
+            &DecodeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(cm.as_array().unwrap()[1].as_str().unwrap(), "cd");
+
+        // inside a tree, and nothing else changes
+        let tree = pjson(
+            "{\"a\":{\"b\":[1,{\"_ArrayType_\":\"logical\",\"_ArraySize_\":[2],\"_ArrayData_\":[1,0]}]},\"c\":\"_NaN_x\"}",
+        );
+        let dt = decode(&tree, &DecodeOptions::default()).unwrap();
+        let lg = dt.get("a").unwrap().get("b").unwrap().as_array().unwrap()[1].clone();
+        let a = nd_of(&lg);
+        assert_eq!(a.dtype, DType::Bool);
+        assert_eq!(a.bytes()[0], 1);
+        assert_eq!(a.bytes()[1], 0);
+        assert_eq!(dt.get("c").unwrap().as_str().unwrap(), "_NaN_x");
+
+        let untouched = pjson("{\"a\":[1,2],\"b\":\"t\"}");
+        assert_eq!(
+            decode(&untouched, &DecodeOptions::default()).unwrap(),
+            untouched
+        );
+
+        // malformed annotations
+        assert!(decode(
+            &pjson("{\"_ArrayType_\":\"float128\",\"_ArraySize_\":[1],\"_ArrayData_\":[1]}"),
+            &DecodeOptions::default()
+        )
+        .is_err());
+        assert!(decode(
+            &pjson("{\"_ArrayType_\":\"double\",\"_ArraySize_\":[3],\"_ArrayData_\":[1,2]}"),
+            &DecodeOptions::default()
+        )
+        .is_err());
+        assert!(decode(
+            &pjson(
+                "{\"_ArrayType_\":\"double\",\"_ArraySize_\":[3],\"_ArrayZipType_\":\"zlib\",\"_ArrayZipData_\":\"AAAA\"}"
+            ),
+            &DecodeOptions::default()
+        )
+        .is_err());
+        assert!(decode(
+            &pjson("{\"_ArrayType_\":\"double\",\"_ArraySize_\":[-1],\"_ArrayData_\":[]}"),
+            &DecodeOptions::default()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn enumerations() {
+        // a list of strings with few distinct ones: _EnumKey_ (first-seen
+        // order), 1-based uint8 codes
+        let mut list = Value::array();
+        let words = ["red", "green", "blue"];
+
+        for k in 0..100 {
+            list.push(if k == 7 {
+                Value::null()
+            } else {
+                Value::string(words[(k * 7) % 3])
+            });
+        }
+
+        let e = encode(&list, &EncodeOptions::default()).unwrap();
+        assert!(e.is_object());
+        assert!(e.get("_EnumKey_").is_some() && e.get("_EnumValue_").is_some());
+
+        let keys = e.get("_EnumKey_").unwrap();
+        assert_eq!(keys.as_array().unwrap().len(), 3);
+        assert_eq!(keys.as_array().unwrap()[0].as_str().unwrap(), "red");
+
+        let codes = nd_of(e.get("_EnumValue_").unwrap());
+        assert_eq!(codes.dtype, DType::UInt8);
+        assert_eq!(codes.numel(), 100);
+        assert_eq!(codes.bytes()[0], 1);
+        assert_eq!(codes.bytes()[7], 0);
+        assert_eq!(decode(&e, &DecodeOptions::default()).unwrap(), list); // nulls come back from code 0
+
+        // through BJData and JSON (and compressed codes)
+        assert_eq!(
+            decode(&bj_round(&e), &DecodeOptions::default()).unwrap(),
+            list
+        );
+
+        let z = EncodeOptions {
+            compression: "zstd".to_string(),
+            compress_min: 0,
+            ..Default::default()
+        };
+        let ez = encode(&list, &z).unwrap();
+        let ev = ez.get("_EnumValue_").unwrap();
+        assert!(ev.is_object() && ev.get("_ArrayZipData_").is_some());
+        assert_eq!(
+            decode(&bj_round(&ez), &DecodeOptions::default()).unwrap(),
+            list
+        );
+        assert_eq!(
+            decode(&pjson_int(&djson(&e)), &DecodeOptions::default()).unwrap(),
+            list
+        );
+
+        // what stays a list: too many distinct strings, too short, not all
+        // strings, or turned off
+        let mut distinct = Value::array();
+
+        for k in 0..100 {
+            distinct.push(Value::string(format!("s{}", k % 60)));
+        }
+
+        assert!(encode(&distinct, &EncodeOptions::default())
+            .unwrap()
+            .is_array());
+
+        let mut few = Value::array();
+
+        for _ in 0..10 {
+            few.push(Value::string("a"));
+        }
+
+        assert!(encode(&few, &EncodeOptions::default()).unwrap().is_array());
+
+        let mut mixed = list.clone();
+        mixed.set_index(3, Value::number(DType::Double, 1.0));
+        assert!(encode(&mixed, &EncodeOptions::default())
+            .unwrap()
+            .is_array());
+
+        let off = EncodeOptions {
+            enums: false,
+            ..Default::default()
+        };
+        assert!(encode(&list, &off).unwrap().is_array());
+
+        // many distinct strings: wider codes
+        let mut wide = Value::array();
+
+        for k in 0..1200 {
+            wide.push(Value::string(format!("w{}", k % 300)));
+        }
+
+        let ew = encode(&wide, &EncodeOptions::default()).unwrap();
+        assert_eq!(nd_of(ew.get("_EnumValue_").unwrap()).dtype, DType::UInt16);
+        assert_eq!(decode(&ew, &DecodeOptions::default()).unwrap(), wide);
+
+        // the specification's example (with jsonlab's name prefixes), ordered
+        let spec = pjson(
+            "{\"g\": {\"x0x5F_EnumKey_\": [\"M\",\"F\"], \"x0x5F_EnumOrdered_\": true, \
+             \"x0x5F_EnumValue_\": [1,1,2,0,2]}}",
+        );
+        let g = decode(&spec, &DecodeOptions::default())
+            .unwrap()
+            .get("g")
+            .unwrap()
+            .clone();
+        assert!(g.is_array());
+        assert_eq!(g.as_array().unwrap().len(), 5);
+        assert_eq!(g.as_array().unwrap()[2].as_str().unwrap(), "F");
+        assert!(g.as_array().unwrap()[3].is_null());
+
+        // N-D codes
+        let c2 = {
+            let mut c = NdArray::make(DType::UInt8, &[2, 3], Order::RowMajor, false).unwrap();
+
+            for (k, x) in c.bytes_mut().iter_mut().enumerate() {
+                *x = (k % 2 + 1) as u8;
+            }
+
+            c
+        };
+
+        let mut nd = Value::object();
+        nd.set("_EnumKey_", pjson("[\"a\",\"b\"]"));
+        nd.set("_EnumValue_", Value::nd(c2));
+        let d2 = decode(&nd, &DecodeOptions::default()).unwrap();
+        assert!(d2.is_array());
+        assert_eq!(d2.as_array().unwrap().len(), 2);
+        assert_eq!(d2.as_array().unwrap()[1].as_array().unwrap().len(), 3);
+        assert_eq!(
+            d2.as_array().unwrap()[1].as_array().unwrap()[0]
+                .as_str()
+                .unwrap(),
+            "b"
+        );
+
+        // numbers as keys, a bad code
+        let nums = decode(
+            &pjson("{\"_EnumKey_\": [10, 20], \"_EnumValue_\": [2, 1]}"),
+            &DecodeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(nums.as_array().unwrap()[0].as_double().unwrap(), 20.0);
+        assert!(decode(
+            &pjson("{\"_EnumKey_\": [\"a\"], \"_EnumValue_\": [2]}"),
+            &DecodeOptions::default()
+        )
+        .is_err());
+
+        let keep = DecodeOptions {
+            enums: false,
+            ..Default::default()
+        };
+        assert!(decode(&e, &keep).unwrap().is_object());
+    }
+
+    #[test]
+    fn decode_region_of_tiles() {
+        // a 4x4 double array in 2x2 zlib tiles: the region [1,1)-[3,3) decodes
+        // from the tiles alone, with and without a fetch callback
+        let a = {
+            let mut a = NdArray::make(DType::Double, &[4, 4], Order::RowMajor, false).unwrap();
+
+            for (k, c) in a.bytes_mut().chunks_exact_mut(8).enumerate() {
+                c.copy_from_slice(&(k as f64).to_le_bytes());
+            }
+
+            a
+        };
+
+        let mut doc = Value::object();
+        doc.set("_ArrayType_", Value::string("double"));
+        doc.set("_ArraySize_", pjson("[4, 4]"));
+        doc.set("_ArrayChunks_", pjson("[2, 2]"));
+        doc.set("_ArrayZipType_", Value::string("zlib"));
+        doc.set("_ArrayZipSize_", pjson("[4, 4]"));
+
+        let mut tiles = Value::array();
+
+        for ti in 0..2 {
+            for tj in 0..2 {
+                let mut t: Vec<f64> = Vec::new();
+
+                for i in ti * 2..ti * 2 + 2 {
+                    for j in tj * 2..tj * 2 + 2 {
+                        t.push(a.get(i * 4 + j));
+                    }
+                }
+
+                let z = zmat::compress("zlib", &f64le(&t), 0, &zmat::Options::default()).unwrap();
+                tiles.push(Value::nd(
+                    NdArray::from_bytes(
+                        DType::UInt8,
+                        vec![z.len() as u64],
+                        Order::RowMajor,
+                        false,
+                        z,
+                    )
+                    .unwrap(),
+                ));
+            }
+        }
+
+        doc.set("_ArrayZipData_", tiles.clone());
+
+        let o = DecodeOptions::default();
+        let whole = decode(&doc, &o).unwrap();
+
+        let part = decode_region(&doc, &[1, 1], &[3, 3], &o, None)
+            .unwrap()
+            .expect("a region");
+        let pa = nd_of(&part);
+        assert_eq!(pa.dims, vec![2, 2]);
+
+        for i in 0..2 {
+            for j in 0..2 {
+                assert_eq!(
+                    pa.get(i * 2 + j),
+                    whole.as_ndarray().unwrap().get((i + 1) * 4 + j + 1)
+                );
+            }
+        }
+
+        // the same region with the payloads fetched by chunk index
+        let mut without = doc.clone();
+        without.remove("_ArrayZipData_");
+        let zd = tiles.clone();
+        let fetch = |c: u64| -> Result<Value> { Ok(zd.as_array().unwrap()[c as usize].clone()) };
+
+        let part2 = decode_region(&without, &[1, 1], &[3, 3], &o, Some(&fetch))
+            .unwrap()
+            .expect("a region");
+        assert_eq!(part2, part);
+
+        // a region outside the array is an error
+        assert!(decode_region(&doc, &[3, 3], &[5, 5], &o, None).is_err());
+
+        // not a tiled annotation: None, for the caller to decode whole
+        assert!(
+            decode_region(&Value::integer(1, DType::Int64), &[0], &[1], &o, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn decode_many_and_is_annotated() {
+        let a = Value::nd(
+            NdArray::from_bytes(
+                DType::Double,
+                vec![2],
+                Order::RowMajor,
+                false,
+                f64le(&[1.0, 2.0]),
+            )
+            .unwrap(),
+        );
+        let e = EncodeOptions {
+            compress_min: 0,
+            compression: "zlib".to_string(),
+            ..Default::default()
+        };
+        let enc = encode(&a, &e).unwrap();
+        assert!(is_annotated(&enc));
+        assert!(!is_annotated(&a));
+
+        let plain = Value::integer(3, DType::Int32);
+        let nodes = [&enc, &plain];
+        let (out, done) = decode_many(&nodes, &DecodeOptions::default()).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(done, vec![true, false]);
+        assert_eq!(out[0], a);
+
+        // decode_array: Some for an annotation, None otherwise
+        assert!(decode_array(&enc, &DecodeOptions::default())
+            .unwrap()
+            .is_some());
+        assert!(decode_array(&plain, &DecodeOptions::default())
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn jdata_field_prefixes() {
+        let v = pjson("{\"x0x5F_ArraySize_\":[2],\"x_ArraySize_\":[3]}");
+        assert!(jdata_field(&v, "_ArraySize_").is_some());
+
+        let w = pjson("{\"_ArraySize_\":[4]}");
+        assert_eq!(
+            jdata_field(&w, "_ArraySize_").unwrap().as_array().unwrap()[0]
+                .as_u64()
+                .unwrap(),
+            4
+        );
+        assert!(jdata_field(&w, "_Nope_").is_none());
+    }
+}
