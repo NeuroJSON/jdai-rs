@@ -1,0 +1,1 @@
+zmat 441d7ec 2026-10-29 (the holder's own; libzmat with miniz, lz4, easylzma/LZMA SDK, zstd from blosc2)

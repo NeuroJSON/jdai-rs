@@ -1,0 +1,11 @@
+empty.zlib refused
+empty.gzip refused
+empty.lzma refused
+empty.lzip refused
+empty.xz refused
+empty.lz4 refused
+empty.lz4hc refused
+empty.zstd refused
+empty.base64-1 refused
+empty.base64-2 refused
+empty.base64-3 refused

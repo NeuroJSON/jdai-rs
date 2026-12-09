@@ -1,0 +1,13 @@
+python 3.10.12 zlib 1.2.11
+in0_lv0.z     3158444 ->  3158073 bytes, full-flush marks  12, sha256 ee4ac9d5ae9b2b96, equal
+in0_lv1.z     3159164 ->  3158073 bytes, full-flush marks  12, sha256 ee4ac9d5ae9b2b96, equal
+in0_lv6.z     3159164 ->  3158073 bytes, full-flush marks  12, sha256 ee4ac9d5ae9b2b96, equal
+in0_lv9.z     3159164 ->  3158073 bytes, full-flush marks  12, sha256 ee4ac9d5ae9b2b96, equal
+in1_lv0.z     3158444 ->  3158073 bytes, full-flush marks 515, sha256 4995507c45cd2378, equal
+in1_lv1.z      490750 ->  3158073 bytes, full-flush marks  12, sha256 4995507c45cd2378, equal
+in1_lv6.z       85516 ->  3158073 bytes, full-flush marks  12, sha256 4995507c45cd2378, equal
+in1_lv9.z       73041 ->  3158073 bytes, full-flush marks  12, sha256 4995507c45cd2378, equal
+in2_lv0.z     3158444 ->  3158073 bytes, full-flush marks  46, sha256 fa68c56883a35dfd, equal
+in2_lv1.z      346267 ->  3158073 bytes, full-flush marks  12, sha256 fa68c56883a35dfd, equal
+in2_lv6.z      292151 ->  3158073 bytes, full-flush marks  12, sha256 fa68c56883a35dfd, equal
+in2_lv9.z      252852 ->  3158073 bytes, full-flush marks  12, sha256 fa68c56883a35dfd, equal

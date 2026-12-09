@@ -1,0 +1,1 @@
+*** zstd command line interface 64-bits v1.4.8, by Yann Collet *** (Ubuntu 22.04 package; BSD-3-Clause)

@@ -1,6 +1,6 @@
 [package]
 name = "jdai-codecs"
-description = "The compression codecs of jdai-rs: deflate/zlibmt, zstd, lz4, labelac, base64, shuffle"
+description = "Codecs of jdai-rs: DEFLATE/zlib/gzip, LZ4, Zstandard, base64, byte shuffle, checksums"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,3 +8,5 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+
+[dev-dependencies]

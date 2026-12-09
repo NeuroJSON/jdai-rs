@@ -1,0 +1,259 @@
+// Copyright (c) 2026 Qianqian Fang. All rights reserved.
+// Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
+
+//! Cross-validation against the C++ jdai: golden files produced by the
+//! prebuilt library (see the `crossval` probe) live in the directory named by
+//! `JDAI_XVAL_DIR`; the test inflates every C++ stream with the Rust inflater
+//! and writes the Rust streams back for the C++ side to check. Skipped when
+//! the directory is not set.
+
+use jdai_codecs::{base64, deflate_raw, inflate_raw, shuffle, streams};
+use std::fs;
+use std::path::Path;
+
+fn xval_dir() -> Option<std::path::PathBuf> {
+    std::env::var("JDAI_XVAL_DIR")
+        .ok()
+        .map(std::path::PathBuf::from)
+}
+
+fn read_file(path: &Path) -> Vec<u8> {
+    fs::read(path).unwrap_or_else(|e| panic!("reading {}: {}", path.display(), e))
+}
+
+fn write_file(path: &Path, data: &[u8]) {
+    fs::write(path, data).unwrap_or_else(|e| panic!("writing {}: {}", path.display(), e));
+}
+
+#[test]
+fn cpp_streams_inflate_and_rust_streams_are_written() {
+    let dir = match std::env::var("JDAI_XVAL_DIR") {
+        Ok(d) => d,
+        Err(_) => {
+            eprintln!("JDAI_XVAL_DIR not set; skipping the C++ cross-validation");
+            return;
+        }
+    };
+    let dir = Path::new(&dir);
+    let cases = [
+        "empty", "aaa", "ramp", "text", "rand", "zeros", "mod251", "huge",
+    ];
+    let mut checked = 0;
+
+    for name in cases {
+        let input = read_file(&dir.join(format!("{}.in", name)));
+        for level in 0..=9i32 {
+            // the C++ stream must inflate to the input with the Rust inflater
+            let cpp = read_file(&dir.join(format!("{}.L{}.cpp", name, level)));
+            let back = inflate_raw(&cpp, 0)
+                .unwrap_or_else(|e| panic!("inflating {} L{} from C++: {}", name, level, e));
+            assert_eq!(
+                back, input,
+                "{} L{}: C++ stream inflates differently",
+                name, level
+            );
+
+            // the Rust stream goes out for the C++ side to check, and its
+            // own round trip must hold here too
+            let mut mine = Vec::new();
+            deflate_raw(&input, level, true, &mut mine, 3);
+            write_file(&dir.join(format!("{}.L{}.rs", name, level)), &mine);
+            let back2 = inflate_raw(&mine, 0)
+                .unwrap_or_else(|e| panic!("rust round trip {} L{}: {}", name, level, e));
+            assert_eq!(back2, input, "{} L{}: rust round trip", name, level);
+            checked += 1;
+        }
+    }
+    assert!(checked >= cases.len() * 10);
+}
+#[test]
+fn base64_matches_cpp_goldens() {
+    let dir = match xval_dir() {
+        Some(d) => d,
+        None => return,
+    };
+    for name in ["empty", "one", "two", "three", "text", "rand"] {
+        let data = read_file(&dir.join(format!("{}.bin", name)));
+        for mode in 1..=3 {
+            let cpp = read_file(&dir.join(format!("b64.{}.m{}.cpp", name, mode)));
+            let mine = base64::encode(&data, mode);
+            assert_eq!(mine, cpp, "base64 {} mode {}", name, mode);
+            if !data.is_empty() {
+                // the C++ stream must decode with the Rust decoder too
+                assert_eq!(
+                    base64::decode(&cpp).unwrap(),
+                    data,
+                    "decode {} mode {}",
+                    name,
+                    mode
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn zlib_gzip_match_cpp_goldens() {
+    let dir = match xval_dir() {
+        Some(d) => d,
+        None => return,
+    };
+    let cases = [
+        "empty", "aaa", "ramp", "text", "rand", "zeros", "mod251", "huge",
+    ];
+    let o = streams::ParallelOptions::default();
+    for name in cases {
+        let input = read_file(&dir.join(format!("{}.in", name)));
+
+        // zlib: the C++ stream decodes with the Rust decoder, and the Rust
+        // stream is byte-identical to the C++ one (the block split depends on
+        // the size alone)
+        let cpp = read_file(&dir.join(format!("{}.zlib.cpp", name)));
+        assert_eq!(
+            streams::zlib_decompress(&cpp, 0)
+                .unwrap_or_else(|e| panic!("zlib {} from C++: {}", name, e)),
+            input,
+            "{}: C++ zlib stream decodes differently",
+            name
+        );
+        let mine = streams::zlib_compress(&input, &o);
+        assert_eq!(mine, cpp, "{}: Rust zlib stream differs from C++", name);
+        write_file(&dir.join(format!("{}.zlib.rs", name)), &mine);
+        assert_eq!(
+            streams::zlib_decompress(&mine, 0).unwrap(),
+            input,
+            "{}: rust zlib round trip",
+            name
+        );
+
+        // gzip: the same, with the CRC-32 and size trailer
+        let cpp = read_file(&dir.join(format!("{}.gzip.cpp", name)));
+        assert_eq!(
+            streams::gzip_decompress(&cpp, 0)
+                .unwrap_or_else(|e| panic!("gzip {} from C++: {}", name, e)),
+            input,
+            "{}: C++ gzip stream decodes differently",
+            name
+        );
+        let mine = streams::gzip_compress(&input, &o);
+        assert_eq!(mine, cpp, "{}: Rust gzip stream differs from C++", name);
+        write_file(&dir.join(format!("{}.gzip.rs", name)), &mine);
+        assert_eq!(
+            streams::gzip_decompress(&mine, 0).unwrap(),
+            input,
+            "{}: rust gzip round trip",
+            name
+        );
+    }
+}
+
+#[test]
+fn zstd_matches_cpp_goldens() {
+    let dir = match xval_dir() {
+        Some(d) => d,
+        None => return,
+    };
+    let cases = [
+        "empty", "aaa", "ramp", "text", "rand", "zeros", "mod251", "huge",
+    ];
+    let mut checked = 0;
+
+    for name in cases {
+        let input = read_file(&dir.join(format!("{}.in", name)));
+        for level in 1..=19i32 {
+            // the C++ stream must decode to the input with the Rust decoder
+            let cpp = read_file(&dir.join(format!("{}.zL{}.cpp", name, level)));
+            let back = jdai_codecs::zstd_decompress(&cpp, 0)
+                .unwrap_or_else(|e| panic!("zstd-decoding {} L{} from C++: {}", name, level, e));
+            assert_eq!(
+                back, input,
+                "{} L{}: C++ stream decodes differently",
+                name, level
+            );
+
+            // the Rust stream goes out for the C++ side to check, must decode
+            // with the Rust decoder too, and is byte-identical to the C++ one
+            // (the split and the encoder are deterministic in the size and
+            // level alone)
+            let mine = jdai_codecs::zstd_compress(&input, level);
+            write_file(&dir.join(format!("{}.zL{}.rs", name, level)), &mine);
+            let back2 = jdai_codecs::zstd_decompress(&mine, 0)
+                .unwrap_or_else(|e| panic!("rust zstd round trip {} L{}: {}", name, level, e));
+            assert_eq!(back2, input, "{} L{}: rust round trip", name, level);
+            assert_eq!(
+                mine, cpp,
+                "{} L{}: Rust stream differs from C++",
+                name, level
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= cases.len() * 19);
+}
+
+#[test]
+fn shuffle_matches_cpp_goldens() {
+    let dir = match xval_dir() {
+        Some(d) => d,
+        None => return,
+    };
+    for es in [1usize, 2, 4, 8] {
+        for count in [0usize, 1, 999, 70000] {
+            let tag = format!("shuf_e{}_c{}", es, count);
+            let data = read_file(&dir.join(format!("{}.in", tag)));
+            let cpp = read_file(&dir.join(format!("{}.shuf.cpp", tag)));
+            let mut mine = vec![0u8; data.len()];
+            shuffle::shuffle_bytes(&data, &mut mine, count, es);
+            assert_eq!(mine, cpp, "shuffle {}", tag);
+            let mut back = vec![0u8; data.len()];
+            shuffle::unshuffle_bytes(&cpp, &mut back, count, es);
+            assert_eq!(back, data, "unshuffle {} (C++ stream)", tag);
+        }
+    }
+}
+
+#[test]
+fn lz4_matches_cpp_goldens() {
+    let dir = match xval_dir() {
+        Some(d) => d,
+        None => return,
+    };
+    let cases = [
+        "empty", "ramp", "text", "rand", "zeros", "aaa", "mod251", "huge",
+    ];
+    let levels = [0i32, 8, 9, 10, 11, 12];
+    let mut checked = 0;
+
+    for name in cases {
+        let input = read_file(&dir.join(format!("{}.in", name)));
+        for level in levels {
+            let tag = format!("{}.lzL{}", name, level);
+
+            // the C++ block must decode to the input with the Rust decoder
+            let cpp = read_file(&dir.join(format!("{}.cpp", tag)));
+            let back = jdai_codecs::lz4_decompress(&cpp, input.len(), 0)
+                .unwrap_or_else(|e| panic!("lz4-decoding {} from C++: {}", tag, e));
+            assert_eq!(back, input, "{}: C++ block decodes differently", tag);
+
+            // the Rust block must round trip, decode into place at the exact
+            // size, and be byte-identical to the C++ one: both encoders are
+            // deterministic in the input and the level alone
+            let mine = jdai_codecs::lz4_compress(&input, level)
+                .unwrap_or_else(|e| panic!("{}: {}", tag, e));
+            write_file(&dir.join(format!("{}.rs", tag)), &mine);
+            let back2 = jdai_codecs::lz4_decompress(&mine, input.len(), 0)
+                .unwrap_or_else(|e| panic!("rust lz4 round trip {}: {}", tag, e));
+            assert_eq!(back2, input, "{}: rust round trip", tag);
+            let mut into = vec![0u8; input.len()];
+            assert!(
+                jdai_codecs::lz4_decompress_into(&mine, &mut into, input.len()),
+                "{}: decompress_into failed",
+                tag
+            );
+            assert_eq!(into, input, "{}: decompress_into content", tag);
+            assert_eq!(mine, cpp, "{}: Rust block differs from C++", tag);
+            checked += 1;
+        }
+    }
+    assert!(checked >= cases.len() * levels.len());
+}
