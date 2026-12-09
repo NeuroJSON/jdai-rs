@@ -438,6 +438,71 @@ pub fn table_bytes(t: &MmapTable, j: bool) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The table bytes before a BJData document of `docsize` bytes with these
+/// locators (as [`crate::api::save`] writes it: `$` first, ReferenceFileBytes
+/// the file's size). C++ `mmapi::table_for_document`.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] when the table changed size when padded for `align`.
+pub fn table_for_document(loc: &MmapTable, docsize: u64, align: usize) -> Result<Vec<u8>> {
+    if align < 2 {
+        return table_for(loc, docsize, false, 0, 0);
+    }
+
+    // the table, then no-op bytes up to a multiple of align, so that the
+    // document's aligned payloads stay aligned in the file; the locators count
+    // from the end of the table, so they move by the padding (the table's
+    // numbers have fixed widths: its size stays the same)
+    let n = table_for(loc, docsize, false, 0, 0)?.len();
+    let pad = (align - n % align) % align;
+    let mut t = table_for(loc, docsize, false, pad as u64, pad as u64)?;
+
+    if t.len() != n {
+        return Err(Error::bad(
+            "bjdata: the JSON-Mmap table changed size when padded",
+        ));
+    }
+
+    t.resize(t.len() + pad, b'N');
+    Ok(t)
+}
+
+/// The table of a document of `docsize` bytes laid out with locators `loc`:
+/// the whole file's size (table, separators extra, document) in
+/// ReferenceFileBytes. C++ `api.cpp`'s `table_for`.
+fn table_for(loc: &MmapTable, docsize: u64, j: bool, extra: u64, shift: u64) -> Result<Vec<u8>> {
+    let mut t = MmapTable::default();
+    t.meta
+        .push(("MmapVersion".to_string(), Value::string("0.5")));
+    t.meta.push((
+        "ReferenceFileBytes".to_string(),
+        Value::uinteger(0, DType::UInt64),
+    ));
+    t.entries = loc.entries.clone();
+
+    // the document's own locator first (the writers record it last)
+    if let Some(k) = t
+        .entries
+        .iter()
+        .position(|e| e.path == "$")
+        .filter(|&k| k > 0)
+    {
+        let e = t.entries.remove(k);
+        t.entries.insert(0, e);
+    }
+
+    for e in t.entries.iter_mut() {
+        e.start += shift;
+        e.fields = 4;
+    }
+
+    // fixed-width numbers: the size does not depend on the value
+    let probe = table_bytes(&t, j)?;
+    t.meta[1].1 = Value::uinteger(probe.len() as u64 + extra + docsize, DType::UInt64);
+    table_bytes(&t, j)
+}
+
 /// A BJData int64 (`L`, little-endian) of `v`.
 fn bj_int64(out: &mut Vec<u8>, v: u64) {
     out.push(b'L');
@@ -1613,5 +1678,100 @@ mod tests {
         assert!(!payload_key("_ArraySize_"));
         assert!(!payload_key("x"));
         assert_eq!(PAYLOAD_LOCATOR_MIN, 4096);
+    }
+
+    #[test]
+    fn table_for_document_puts_the_document_locator_first() {
+        // the writers record "$" last; the table puts it first
+        let loc = MmapTable {
+            meta: vec![],
+            entries: vec![
+                MmapEntry {
+                    path: "$.a".into(),
+                    start: 5,
+                    length: 10,
+                    before: 1,
+                    after: 1,
+                    fields: 4,
+                },
+                MmapEntry {
+                    path: "$".into(),
+                    start: 1,
+                    length: 100,
+                    before: 0,
+                    after: 0,
+                    fields: 2,
+                },
+            ],
+        };
+
+        let b = table_for_document(&loc, 100, 0).unwrap();
+        let v = bjdata::parse(&b, &Default::default()).unwrap();
+        let t = MmapTable::from_value(&v).unwrap();
+
+        // the metadata comes first, "$" leads the locators
+        assert_eq!(t.meta[0].0, "MmapVersion");
+        assert_eq!(t.meta[0].1.as_str().unwrap(), "0.5");
+        assert_eq!(t.meta[1].0, "ReferenceFileBytes");
+        assert_eq!(t.entries[0].path, "$");
+        assert_eq!(t.entries[1].path, "$.a");
+
+        // every locator holds four numbers now
+        assert_eq!(t.entries[0].fields, 4);
+        assert_eq!(t.entries[1].fields, 4);
+
+        // ReferenceFileBytes is the whole file: table + document
+        let total = b.len() as u64 + 100;
+        assert_eq!(t.meta[1].1.as_u64().unwrap(), total);
+    }
+
+    #[test]
+    fn table_for_document_pads_to_the_alignment() {
+        let loc = MmapTable {
+            meta: vec![],
+            entries: vec![MmapEntry {
+                path: "$".into(),
+                start: 1,
+                length: 50,
+                before: 0,
+                after: 0,
+                fields: 2,
+            }],
+        };
+
+        let align = 64;
+        let b = table_for_document(&loc, 50, align).unwrap();
+
+        // the table plus its no-op padding is a multiple of align
+        assert_eq!(b.len() % align, 0);
+        // the padding is no-op bytes after the table's closing bracket
+        assert_eq!(*b.last().unwrap(), b'N');
+
+        // the locators moved by the padding (they count from the table's end)
+        let v = bjdata::parse(&b, &Default::default()).unwrap();
+        let t = MmapTable::from_value(&v).unwrap();
+        let pad = b.len() - table_for_document(&loc, 50, 0).unwrap().len();
+        assert_eq!(t.entries[0].start, 1 + pad as u64);
+    }
+
+    #[test]
+    fn table_for_document_keeps_its_size_fixed_width() {
+        // the numbers are of fixed width, so a larger locator value does not
+        // change the table's size (an update rewrites it in place)
+        let mk = |start: u64| MmapTable {
+            meta: vec![],
+            entries: vec![MmapEntry {
+                path: "$".into(),
+                start,
+                length: 50,
+                before: 0,
+                after: 0,
+                fields: 2,
+            }],
+        };
+
+        let a = table_for_document(&mk(1), 100, 0).unwrap();
+        let b = table_for_document(&mk(u64::MAX), 100, 0).unwrap();
+        assert_eq!(a.len(), b.len());
     }
 }
