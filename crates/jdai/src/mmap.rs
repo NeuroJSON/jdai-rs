@@ -740,6 +740,34 @@ fn wanted(q: &str, want: &[String]) -> bool {
     false
 }
 
+/// The paths to keep when reading through a table: `keys` with `$` added when
+/// it holds none (the document itself), each a path or a bare member name or
+/// item index (`a`, `a.b`, `[0]`, `[0].a` — C++ `jdai::load`'s `keys` takes
+/// them either way). Empty when nothing is asked for.
+pub fn load_keys(keys: &[String]) -> Vec<String> {
+    let mut want = Vec::new();
+
+    for k in keys {
+        let p = if k.starts_with('$') {
+            k.clone()
+        } else if k.is_empty() || k.starts_with(['.', '[']) {
+            format!("${k}")
+        } else {
+            format!("$.{k}")
+        };
+
+        if !want.contains(&p) {
+            want.push(p);
+        }
+    }
+
+    if want.is_empty() {
+        want.push("$".to_string());
+    }
+
+    want
+}
+
 /// A direct table at `p[at]` read straight into `t`, no [`Value`] built:
 /// records `[name, value]` with string or integer metadata and locators of 1
 /// to 4 integers (as jdai and jsonlab write them). `at` is left past the
@@ -974,16 +1002,10 @@ pub fn inline_table(
         *e = inside;
     }
 
-    // positions count from the byte after the table's last significant byte
-    let mut end = at;
-
-    if j {
-        while end > 0 && matches!(p[end - 1], b' ' | b'\t' | b'\n' | b'\r') {
-            end -= 1;
-        }
-    }
-
-    *docbase = end;
+    // positions count from the byte the document starts at: past the white
+    // space or no-op bytes that follow the table (a document of its own may
+    // start with `[`, which the table scan must not read as a record)
+    *docbase = rest;
     Ok(())
 }
 
@@ -1752,6 +1774,50 @@ mod tests {
         let t = MmapTable::from_value(&v).unwrap();
         let pad = b.len() - table_for_document(&loc, 50, 0).unwrap().len();
         assert_eq!(t.entries[0].start, 1 + pad as u64);
+    }
+
+    #[test]
+    fn load_keys_normalizes_the_paths() {
+        // a bare name is a member of the first root; a bracket is an item
+        assert_eq!(
+            load_keys(&["a".to_string(), "[0]".to_string()]),
+            vec!["$.a".to_string(), "$[0]".to_string()]
+        );
+        // a dotted path keeps its shape, with the $ prefix added
+        assert_eq!(
+            load_keys(&["a.b".to_string(), ".c".to_string()]),
+            vec!["$.a.b".to_string(), "$.c".to_string()]
+        );
+        // a $ path is kept as it is, and duplicates go
+        assert_eq!(
+            load_keys(&["$.x".to_string(), "$.x".to_string(), "x".to_string()]),
+            vec!["$.x".to_string()]
+        );
+        // nothing asked for: the document itself
+        assert_eq!(load_keys(&[]), vec!["$".to_string()]);
+    }
+
+    #[test]
+    fn inline_table_starts_the_document_past_white_space() {
+        // the document after the table starts on its own line: docbase is the
+        // byte it starts at, not the end of the table
+        let t = sample_table();
+        let mut bytes = table_bytes(&t, true).unwrap();
+        bytes.extend_from_slice(b"\n  {\"a\":1}");
+        let mut got = MmapTable::default();
+        let mut docbase = 0;
+        inline_table(&bytes, true, &mut got, &mut docbase, None).unwrap();
+        assert_eq!(&bytes[docbase..], b"{\"a\":1}");
+
+        // a document that starts with '[' (a list) after white space: the
+        // table scan must not read its first item as a record
+        let mut bytes = table_bytes(&t, true).unwrap();
+        bytes.extend_from_slice(b"\n[1, 2, 3]");
+        let mut got = MmapTable::default();
+        let mut docbase = 0;
+        inline_table(&bytes, true, &mut got, &mut docbase, None).unwrap();
+        assert_eq!(&bytes[docbase..], b"[1, 2, 3]");
+        assert_eq!(got.entries.len(), 2);
     }
 
     #[test]

@@ -29,6 +29,7 @@ use crate::bjwrite::{self, WriteOptions};
 use crate::error::Result;
 use crate::jdata::{self, DecodeOptions, EncodeOptions};
 use crate::json::{self, JsonReadOptions, JsonWriteOptions, NonFinite};
+use crate::mmap::{self, MmapEntry, MmapTable};
 use crate::msgpack;
 use crate::value::Value;
 
@@ -204,8 +205,7 @@ pub fn format_from_name(name: &str) -> Option<Format> {
     }
 }
 
-/// How a document is read (C++ `jdai::LoadOptions`, without the JSON-Mmap
-/// table fields: `keys` and `mmap` come with the mmap file integration).
+/// How a document is read (C++ `jdai::LoadOptions`).
 #[derive(Clone, Debug)]
 pub struct LoadOptions {
     /// The format to read as; [`Format::Auto`] takes it from the path extension
@@ -219,6 +219,17 @@ pub struct LoadOptions {
     pub json: JsonReadOptions,
     /// JData annotation settings (used when `decode`).
     pub jdata: DecodeOptions,
+    /// The paths to read through a JSON-Mmap table (C++ `LoadOptions::keys`):
+    /// `$` for the document, `$k` for the root `k` after it, `.key`/`['key']`
+    /// for a member, `[i]` for an item — a bare name (`a`) or index (`[0]`)
+    /// names a member or item of the first root. Empty (the default) reads the
+    /// whole document; with a table present, only the values the paths name
+    /// are parsed, and a payload the table locates is read through it.
+    pub keys: Vec<String>,
+    /// Read through a JSON-Mmap table when one leads the document, even with
+    /// no `keys` (C++ `LoadOptions::mmap`, default true): the table's locators
+    /// then let an update replace values in place.
+    pub mmap: bool,
 }
 
 impl Default for LoadOptions {
@@ -229,6 +240,8 @@ impl Default for LoadOptions {
             binary: ReadOptions::new(),
             json: JsonReadOptions::default(),
             jdata: DecodeOptions::default(),
+            keys: Vec::new(),
+            mmap: true,
         }
     }
 }
@@ -295,9 +308,11 @@ fn finish(v: Value, o: &LoadOptions) -> Result<Value> {
 
 /// Parse bytes: the format from `o.format`, else [`format_of_bytes`].
 ///
-/// A single-root document is the scope of this layer: a document whose JSON-Mmap
-/// table leads several roots is parsed as the parsers return it (a list of the
-/// roots), without the table's partial reads or moved values.
+/// A JSON-Mmap table at the start of the bytes is honoured when
+/// [`LoadOptions::mmap`](crate::api::LoadOptions::mmap) is set (the default):
+/// with [`LoadOptions::keys`](crate::api::LoadOptions::keys), only the values
+/// the table locates for those paths are read; without, the document after the
+/// table is read whole. A document with no table reads as it did before.
 ///
 /// # Errors
 ///
@@ -311,7 +326,33 @@ pub fn load_bytes(p: &[u8], o: &LoadOptions) -> Result<Value> {
         format_of_bytes(p)
     };
 
+    // a JSON-Mmap table leads the document: read through it. The format is
+    // re-sniffed from the byte after the table (a table and its document can
+    // be of different formats, and a table of JSON records sniffs as BJData:
+    // `[[` with no white space before the record's quote)
+    if o.mmap && matches!(f, Format::Json | Format::Bjdata | Format::Yaml) {
+        let mut t = MmapTable::default();
+        let mut docbase = 0;
+
+        if mmap::inline_table(p, json_of(f), &mut t, &mut docbase, None).is_ok() {
+            let dj = if o.format != Format::Auto {
+                json_of(f)
+            } else {
+                format_of_bytes(&p[docbase..]) == Format::Json
+            };
+
+            let mut lo = o.clone();
+            lo.format = if dj { Format::Json } else { Format::Bjdata };
+            return load_table(p, &t, docbase, &lo);
+        }
+    }
+
     finish(parse_as(f, p, o)?, o)
+}
+
+/// Whether a format reads its document as JSON text.
+fn json_of(f: Format) -> bool {
+    matches!(f, Format::Json | Format::Yaml)
 }
 
 /// Write a value as bytes in `o.format` (C++ `api.cpp`'s `save_bytes`, without
@@ -367,6 +408,128 @@ fn encoded(v: &Value, o: &SaveOptions, f: Format) -> Result<Value> {
     }
 
     jdata::encode(v, &e)
+}
+
+/// Read one value the table locates at `e`: its bytes, or a null when the
+/// locator has no bytes. C++ `api.cpp`'s table read path.
+fn read_located(p: &[u8], docbase: usize, e: &MmapEntry, o: &LoadOptions) -> Value {
+    let f = o.format;
+    let base = docbase as usize;
+
+    if e.length == 0 || e.start as usize > p.len().saturating_sub(base) {
+        return Value::Null;
+    }
+
+    let a = base + (e.start - 1) as usize;
+    let b = (a + e.length as usize).min(p.len());
+
+    match f {
+        Format::Json | Format::Yaml => {
+            let mut j = o.json.clone();
+            j.numeric_arrays = false; // the shape comes from the annotation
+            match json::parse_one_at(p, b, a, &j) {
+                Ok((v, _)) => v,
+                Err(_) => Value::Null,
+            }
+        }
+        Format::MessagePack => match msgpack::parse_at(&p[a..b], &o.binary) {
+            Ok((v, _)) => v,
+            Err(_) => Value::Null,
+        },
+        _ => match bjdata::parse_at(&p[a..b], &o.binary) {
+            Ok((v, _)) => v,
+            Err(_) => Value::Null,
+        },
+    }
+}
+
+/// Read through the JSON-Mmap table `t` of a document starting at `docbase`.
+///
+/// With no `keys`, the document after the table is read whole. With `keys`,
+/// each wanted path is read through the locator that names it; a path with no
+/// locator of its own is walked inside the value of the locator that holds it
+/// (its ancestor), or inside the document when no locator holds it. C++
+/// `api.cpp`'s keyed load.
+fn load_table(
+    p: &[u8],
+    t: &MmapTable,
+    docbase: usize,
+    o: &LoadOptions,
+) -> Result<Value> {
+    let want = mmap::load_keys(&o.keys);
+
+    // the document itself: read whole (the default with no keys)
+    if o.keys.is_empty() || want.iter().any(|q| q == "$") {
+        let v = match o.format {
+            Format::Json | Format::Yaml => json::parse_bytes(&p[docbase..], &o.json)?,
+            Format::MessagePack => msgpack::parse(&p[docbase..], &o.binary)?,
+            _ => bjdata::parse(&p[docbase..], &o.binary)?,
+        };
+
+        return finish(v, o);
+    }
+
+    // a keyed read: one value per wanted path, or the list of them when more
+    // than one is asked for (C++ `load(keys=...)` returns one value per key)
+    let mut out = Vec::new();
+
+    for q in &want {
+        if let Some(e) = t.find(q) {
+            let v = read_located(p, docbase, e, o);
+            out.push(finish(v, o)?);
+            continue;
+        }
+
+        // no locator of its own: walk the wanted path inside a value the
+        // table locates that holds it (its ancestor), or inside the document
+        let host = t
+            .entries
+            .iter()
+            .find(|e| e.path != "$" && q.starts_with(&e.path) && holds(e, q));
+
+        let hv = match host {
+            Some(e) => {
+                let hv = read_located(p, docbase, e, o);
+                finish(hv, o)?
+            }
+            None => {
+                // no locator holds it: read the document and walk it there
+                let v = match o.format {
+                    Format::Json | Format::Yaml => json::parse_bytes(&p[docbase..], &o.json)?,
+                    Format::MessagePack => msgpack::parse(&p[docbase..], &o.binary)?,
+                    _ => bjdata::parse(&p[docbase..], &o.binary)?,
+                };
+
+                finish(v, o)?
+            }
+        };
+
+        out.push(
+            mmap::mmap_lookup(&hv, q)
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+    }
+
+    if out.is_empty() {
+        return Ok(Value::Null);
+    }
+
+    Ok(if out.len() == 1 {
+        out.pop().unwrap()
+    } else {
+        Value::list(out)
+    })
+}
+
+/// Whether a locator's path is a proper prefix of a wanted path (the wanted
+/// value lives inside the located one).
+fn holds(e: &MmapEntry, q: &str) -> bool {
+    let Some(rest) = q.strip_prefix(&e.path) else {
+        return false;
+    };
+
+    matches!(rest.as_bytes().first(), Some(b'.' | b'['))
 }
 
 /// The JSON text options of a save (C++ `api.cpp`'s `json_options`).
@@ -778,5 +941,165 @@ mod tests {
         // sniffed as BJData, the marker 'Z' is not one
         let e = load_bytes(b"Z\x01\x02", &LoadOptions::default()).unwrap_err();
         assert!(matches!(e, crate::error::Error::Malformed { .. }), "{e}");
+    }
+
+    /// A JSON-Mmap document: a table of locators, then the document. The
+    /// locators count from the byte after the table (1-based).
+    fn mmap_doc(doc: &[u8]) -> Vec<u8> {
+        let mut t = crate::mmap::MmapTable::default();
+        t.meta.push((
+            "MmapVersion".to_string(),
+            Value::string("0.5"),
+        ));
+        t.entries.push(crate::mmap::MmapEntry {
+            path: "$".into(),
+            start: 1,
+            length: doc.len() as u64,
+            before: 0,
+            after: 0,
+            fields: 2,
+        });
+
+        let mut bytes = crate::mmap::table_bytes(&t, true).unwrap();
+        bytes.extend_from_slice(doc);
+        bytes
+    }
+
+    /// Where the first `needle` sits in `doc`: its 0-based byte offset.
+    fn find(doc: &[u8], needle: &[u8]) -> usize {
+        doc.windows(needle.len())
+            .position(|w| w == needle)
+            .expect("the needle")
+    }
+
+    /// The locator of `path` at `start`, `length` bytes long.
+    fn entry(path: &str, start: u64, length: u64) -> crate::mmap::MmapEntry {
+        crate::mmap::MmapEntry {
+            path: path.into(),
+            start,
+            length,
+            before: 0,
+            after: 0,
+            fields: 2,
+        }
+    }
+
+    #[test]
+    fn a_table_leading_a_document_reads_the_document() {
+        let doc = br#"{"a":1,"b":[2,3]}"#;
+        let bytes = mmap_doc(doc);
+
+        // no keys: the document after the table, as if the table were not there
+        let v = load_bytes(&bytes, &LoadOptions::default()).unwrap();
+        assert_eq!(v.get("a").unwrap().as_i64().unwrap(), 1);
+        assert_eq!(v.get("b").unwrap().as_array().unwrap().len(), 2);
+
+        // the table itself is not the document: mmap = false reads the bytes as
+        // they are (a list of records, then the document)
+        let lo = LoadOptions {
+            mmap: false,
+            ..Default::default()
+        };
+        let v = load_bytes(&bytes, &lo).unwrap();
+        assert!(v.is_array());
+    }
+
+    #[test]
+    fn keyed_reads_take_one_value_from_the_table() {
+        let doc = br#"{"a":1,"b":[2,3]}"#;
+
+        // a member the locator names: read from its bytes alone
+        let mut t = crate::mmap::MmapTable::default();
+        t.meta
+            .push(("MmapVersion".to_string(), Value::string("0.5")));
+        t.entries.push(entry("$", 1, doc.len() as u64));
+        // "a" is the first member: its value `1` sits right after `"a":`
+        // (start counts from 1, the needle ends one past the 0-based offset)
+        t.entries.push(entry("$.a", (find(doc, br#""a":"#) + 4) as u64 + 1, 1));
+        let mut bytes = crate::mmap::table_bytes(&t, true).unwrap();
+        bytes.extend_from_slice(doc);
+
+        let lo = LoadOptions {
+            keys: vec!["a".to_string()],
+            ..Default::default()
+        };
+        let v = load_bytes(&bytes, &lo).unwrap();
+        assert_eq!(v.as_i64().unwrap(), 1);
+
+        // a path with no locator of its own is walked inside the document
+        let lo = LoadOptions {
+            keys: vec!["b[1]".to_string()],
+            ..Default::default()
+        };
+        let v = load_bytes(&bytes, &lo).unwrap();
+        assert_eq!(v.as_i64().unwrap(), 3);
+
+        // a path that is nowhere: null
+        let lo = LoadOptions {
+            keys: vec!["zz".to_string()],
+            ..Default::default()
+        };
+        let v = load_bytes(&bytes, &lo).unwrap();
+        assert!(v.is_null());
+    }
+
+    #[test]
+    fn keyed_reads_work_in_bjdata_too() {
+        // a BJData document behind a table of locators
+        let doc = bjwrite::dump(
+            &Value::map(vec![
+                ("a".to_string(), Value::integer(7, DType::Int64)),
+                ("b".to_string(), Value::integer(9, DType::Int64)),
+            ]),
+            &bjwrite::WriteOptions::default(),
+        )
+        .unwrap();
+
+        let mut t = crate::mmap::MmapTable::default();
+        t.meta
+            .push(("MmapVersion".to_string(), Value::string("0.5")));
+        t.entries.push(entry("$", 1, doc.len() as u64));
+        // find "a" in the document: the int64 marker follows its key, then
+        // the eight bytes of the value
+        let pos = find(&doc, b"a");
+        assert_eq!(doc[pos + 1], b'L', "the value is an int64");
+        t.entries.push(entry("$.a", (pos + 2) as u64, 9));
+
+        let mut bytes = crate::mmap::table_bytes(&t, false).unwrap();
+        bytes.extend_from_slice(&doc);
+
+        let lo = LoadOptions {
+            format: Format::Bjdata,
+            keys: vec!["a".to_string()],
+            ..Default::default()
+        };
+        let v = load_bytes(&bytes, &lo).unwrap();
+        assert_eq!(v.as_i64().unwrap(), 7);
+
+        // no keys: the whole document
+        let lo = LoadOptions {
+            format: Format::Bjdata,
+            ..Default::default()
+        };
+        let v = load_bytes(&bytes, &lo).unwrap();
+        assert_eq!(v.get("a").unwrap().as_i64().unwrap(), 7);
+        assert_eq!(v.get("b").unwrap().as_i64().unwrap(), 9);
+    }
+
+    #[test]
+    fn a_document_with_no_table_reads_as_before() {
+        let v = load_bytes(br#"{"a":[1,2,3]}"#, &LoadOptions::default()).unwrap();
+        assert_eq!(v.get("a").unwrap().as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn keys_without_a_table_read_the_whole_document() {
+        // no table: keys cannot prune the read, the document comes whole
+        let lo = LoadOptions {
+            keys: vec!["a".to_string()],
+            ..Default::default()
+        };
+        let v = load_bytes(br#"{"a":[1,2,3]}"#, &lo).unwrap();
+        assert_eq!(v.get("a").unwrap().as_array().unwrap().len(), 3);
     }
 }
