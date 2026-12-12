@@ -1958,7 +1958,6 @@ impl Encoder<'_> {
     /// Compressed bytes of `n` bytes of `es`-byte elements; `nx`, `ny` the two
     /// fastest dimensions (for labelac; 0: one row).
     fn payload(&self, p: &[u8], n: usize, es: usize, nx: u64, ny: u64) -> Result<Value> {
-        let _ = (nx, ny); // labelac takes the shape; it is not in this build
         let shuffle = if self.label_codec() {
             0
         } else if self.o.shuffle < 0 {
@@ -1995,7 +1994,25 @@ impl Encoder<'_> {
             }
         }
 
-        let mut z = zmat::compress(&m0, data, self.o.level, &o)?;
+        // labelac and slabelac code a label array with its neighbours' contexts,
+        // so they take the array's shape — the two fastest dimensions — and are
+        // called directly rather than through the method table, which codes the
+        // bytes as one row (C++ jdata.cpp's payload does the same). With the real
+        // element size the codec also sees the array's own values, so it rejects
+        // more than 65536 distinct ones (not a label array) as C++ does; the
+        // one-row table path, reading bytes, could not. `nx` 0 means one row, as
+        // the caller's; C++ turns that into the element count here.
+        let mut z = if m0 == "slabelac" || m0 == "labelac" {
+            let nx_eff = if nx != 0 { nx } else { (n / es.max(1)) as u64 };
+
+            if m0 == "slabelac" {
+                jdai_codecs::labelac::slabelac_compress(data, es, nx_eff, ny)?
+            } else {
+                jdai_codecs::labelac::labelac_compress(data, es, nx_eff, ny)?
+            }
+        } else {
+            zmat::compress(&m0, data, self.o.level, &o)?
+        };
 
         for m in ms.iter().take(ms.len() - 1).rev() {
             z = zmat::compress(m, &z, self.o.level, &o)?;
@@ -3445,6 +3462,68 @@ mod tests {
             24
         );
         assert_eq!(ndc, nd);
+    }
+
+    #[test]
+    fn labelac_takes_the_shape_and_rejects_many_labels() {
+        // A coherent 3-D label array (a segmentation, in shape): 8x8x8 blocks of
+        // one label, so neighbours share values and labelac's neighbour contexts
+        // pay. Coded with its shape this is far smaller than as one row; the
+        // review found the port coding it as one row (30x worse than C++).
+        let dims = [24u64, 24, 24];
+        let mut a = NdArray::make(DType::UInt32, &dims, Order::RowMajor, false).unwrap();
+        let mut at = 0;
+
+        for z in 0..dims[2] {
+            for y in 0..dims[1] {
+                for x in 0..dims[0] {
+                    let label = (x / 8 + 3 * (y / 8) + 9 * (z / 8)) as u32;
+                    a.bytes_mut()[at..at + 4].copy_from_slice(&label.to_le_bytes());
+                    at += 4;
+                }
+            }
+        }
+
+        let v = Value::nd(a.clone());
+        let raw = a.nbytes(); // 24^3 * 4 = 55296 bytes
+
+        for codec in ["labelac", "slabelac"] {
+            let e = EncodeOptions {
+                compression: codec.to_string(),
+                compress_min: 0,
+                ..Default::default()
+            };
+            let enc = encode(&v, &e).expect("a label array encodes");
+
+            // the round trip is exact
+            let back = decode(&pbjd(&dbjd(&enc)), &DecodeOptions::default()).expect("decodes");
+            assert_eq!(back, v, "{codec} round trip");
+
+            // shape-aware: the stored payload is a small share of the raw bytes
+            let stored = dbjd(&enc).len();
+            assert!(
+                stored * 8 < raw,
+                "{codec}: {stored} stored against {raw} raw is not much smaller"
+            );
+        }
+
+        // more than 65536 distinct values is not a label array: rejected, as C++
+        // rejects it (the one-row table path read bytes, so it never could)
+        let mut many = NdArray::make(DType::UInt32, &[70_000], Order::RowMajor, false).unwrap();
+
+        for (k, c) in many.bytes_mut().chunks_exact_mut(4).enumerate() {
+            c.copy_from_slice(&(k as u32).to_le_bytes()); // 70000 distinct values
+        }
+
+        let e = EncodeOptions {
+            compression: "labelac".to_string(),
+            compress_min: 0,
+            ..Default::default()
+        };
+        assert!(
+            encode(&Value::nd(many), &e).is_err(),
+            "70000 distinct labels must be rejected"
+        );
     }
 
     #[test]
