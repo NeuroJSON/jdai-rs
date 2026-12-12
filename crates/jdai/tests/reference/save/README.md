@@ -70,3 +70,11 @@ the file bytes after each step:
   after the document as a replacement record, its slot holding a stub
 - `tiles_record_bj` — the moved tile rewritten with its first value 1.0:
   in its record, which has room to grow
+
+The repack goldens come from the probe's `moved_values` flow (C++
+`test_more.cpp`): members that outgrow their places move after the
+document, and the repack (`slack` 16) compacts them back — checked by
+`the_repack_matches_the_bytes_the_cpp_writes` in `save_xval.rs`:
+
+- `repacked_bj`, `repacked_json` — the file after the repack: the moved
+  values in their places, no records after the document, a fresh table

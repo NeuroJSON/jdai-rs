@@ -360,5 +360,35 @@ int main(int argc, char** argv) {
         std::remove(path.c_str());
     }
 
+    // the repack goldens: C++ test_more.cpp's moved_values flow — members that
+    // outgrow their place move after the document, and the repack compacts
+    // them back; the Rust test replays the steps and compares the bytes
+    for (int j = 0; j < 2; ++j) {
+        const bool json = j == 1;
+        const std::string suffix = json ? "_json" : "_bj";
+        const std::string path = dir + (json ? "/m.jmat" : "/m.pmat");
+        jdai::Value doc = jdai::Value::object();
+        doc["a"] = std::string(40, 'a');
+        doc["q\"uote"] = std::string(40, 'b'); // a name that JSON escapes
+        doc["b"] = jdai::Value::array({std::string(40, 'c'), std::string("x")});
+        doc["n"] = 3;
+        jdai::SaveOptions so;
+        so.format = json ? jdai::Format::JSON : jdai::Format::BJData;
+        jdai::save(path, doc, so);
+
+        jdai::Value big = jdai::Value::object();
+        big["x"] = std::string(500, 'x');
+        big["list"] = jdai::Value::array({std::string("l0"), std::string("l1"), std::string("l2")});
+        jdai::update(path, "a", big);
+        jdai::update(path, "q\"uote", std::string(300, 'q'));
+        jdai::Value deep = jdai::Value::object();
+        deep["deep"] = std::string(200, 'd');
+        jdai::update(path, "b", jdai::Value::array({deep, std::string("seven")}));
+        jdai::update(path, "n", 4);
+        jdai::repack(path);
+        write_file(dir + "/repacked" + suffix, read_file(path));
+        std::remove(path.c_str());
+    }
+
     return 0;
 }

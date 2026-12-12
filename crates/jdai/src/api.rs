@@ -1228,6 +1228,106 @@ pub fn update(path: &str, target: &str, v: &Value, o: &SaveOptions) -> Result<()
     Ok(())
 }
 
+/// The share of a file's bytes after its document (values and chunks moved by
+/// updates, and what they left behind): 0 for a file without a JSON-Mmap table
+/// or with nothing moved (C++ `jdai::moved_fraction`).
+///
+/// # Errors
+///
+/// [`Error::Io`](crate::error::Error) when the file cannot be read.
+pub fn moved_fraction(path: &str) -> Result<f64> {
+    let bytes = std::fs::read(path)?;
+    let mut f = format_of_path(path);
+
+    if f == Format::Auto {
+        f = format_of_bytes(&bytes);
+    }
+
+    if !matches!(f, Format::Json | Format::Bjdata) || bytes.is_empty() {
+        return Ok(0.0);
+    }
+
+    let mut t = MmapTable::default();
+    let mut docbase = 0;
+
+    if mmap::inline_table(&bytes, json_of(f), &mut t, &mut docbase, None).is_err() {
+        return Ok(0.0);
+    }
+
+    match replace::data_after(f, &bytes, docbase, &t) {
+        Some(docend) => Ok((bytes.len() - docend) as f64 / bytes.len() as f64),
+        None => Ok(0.0),
+    }
+}
+
+/// Rewrite a file that has a JSON-Mmap table compactly (as h5repack does for
+/// HDF5): values and chunks moved by updates (JData `_DataReplace_` stubs, and
+/// the bare `"$k"` of older files) put back in their places, the expired
+/// records and old copies left behind by updates dropped, chunk lists with an
+/// `_ArrayChunkIndex_` written again with fresh slack (1/slack of each chunk,
+/// 0: none) and a new index. Nothing is decoded or recompressed. The new file
+/// is written beside the target and renamed over it. `out`: where to write
+/// (empty: replace `path`). Returns the file sizes before and after (equal,
+/// and nothing written, for a file without a table) (C++ `jdai::repack`).
+///
+/// # Errors
+///
+/// [`Error::Io`](crate::error::Error) when the file cannot be read, written or
+/// renamed; [`Error::Malformed`](crate::error::Error) for a format without a
+/// table; as [`save_bytes`] and the writers.
+pub fn repack(path: &str, out: &str, slack: usize) -> Result<(u64, u64)> {
+    let target = if out.is_empty() { path } else { out };
+    let tmp = format!("{target}.repack-tmp");
+    let bytes = std::fs::read(path)?;
+    let before = bytes.len() as u64;
+    let mut f = format_of_path(path);
+
+    if f == Format::Auto {
+        f = format_of_bytes(&bytes);
+    }
+
+    if !matches!(f, Format::Json | Format::Bjdata) {
+        return Err(Error::bad(
+            "repack: only JSON and BJData files have JSON-Mmap tables",
+        ));
+    }
+
+    let mut t = MmapTable::default();
+    let mut docbase = 0;
+
+    if mmap::inline_table(&bytes, json_of(f), &mut t, &mut docbase, None).is_err() {
+        return Ok((before, before)); // no table: nothing was moved
+    }
+
+    // the document as stored (annotations and compressed chunks kept), moved
+    // values put back
+    let mut lo = LoadOptions {
+        format: f,
+        decode: false,
+        ..Default::default()
+    };
+    lo.json.integers = true; // integers stay integers when written again
+    let doc = load_bytes(&bytes, &lo)?;
+
+    let mut so = SaveOptions {
+        format: f,
+        encode: false,
+        mmap: MmapMode::On,
+        ..Default::default()
+    };
+    so.binary.chunk_slack = slack;
+    so.binary.typed_list_min = 0; // lists stay lists (typed arrays are NDArrays already)
+    save(&tmp, &doc, &so)?;
+
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::Io(e));
+    }
+
+    let after = std::fs::metadata(target)?.len();
+    Ok((before, after))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2310,6 +2410,141 @@ mod tests {
             back.get("vol").unwrap().as_ndarray().unwrap().dims,
             vec![8, 8]
         );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_moved_values_come_back_and_a_repack_compacts() {
+        // C++ test_more.cpp's moved_values: members that outgrow their place
+        // move after the document; reads and repack put them back
+        let dir = std::env::temp_dir().join(format!("jdai-moved-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (name, format) in [("moved.pmat", Format::Bjdata), ("moved.jmat", Format::Json)] {
+            let p = dir.join(name);
+            let p = p.to_str().unwrap();
+
+            // the old values leave room for a stub ({"_DataReplace_": "$k"}):
+            // the new ones move
+            let doc = Value::map(vec![
+                ("a".to_string(), Value::string("a".repeat(40))),
+                ("q\"uote".to_string(), Value::string("b".repeat(40))), // a name JSON escapes
+                (
+                    "b".to_string(),
+                    Value::list(vec![Value::string("c".repeat(40)), Value::string("x")]),
+                ),
+                ("n".to_string(), Value::integer(3, DType::Int64)),
+            ]);
+            save(
+                p,
+                &doc,
+                &SaveOptions {
+                    format,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            let big = Value::map(vec![
+                ("x".to_string(), Value::string("x".repeat(500))),
+                (
+                    "list".to_string(),
+                    Value::list(vec![
+                        Value::string("l0"),
+                        Value::string("l1"),
+                        Value::string("l2"),
+                    ]),
+                ),
+            ]);
+            update(p, "a", &big, &SaveOptions::default()).unwrap();
+            update(
+                p,
+                "q\"uote",
+                &Value::string("q".repeat(300)),
+                &SaveOptions::default(),
+            )
+            .unwrap();
+            update(
+                p,
+                "b",
+                &Value::list(vec![
+                    Value::map(vec![("deep".to_string(), Value::string("d".repeat(200)))]),
+                    Value::string("seven"),
+                ]),
+                &SaveOptions::default(),
+            )
+            .unwrap();
+            assert!(moved_fraction(p).unwrap() > 0.0);
+
+            let all = load(
+                p,
+                &LoadOptions {
+                    format,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(all.get("a").unwrap(), &big);
+            assert_eq!(all.get("q\"uote").unwrap().as_str().unwrap().len(), 300);
+            assert_eq!(
+                all.get("b").unwrap().as_array().unwrap()[1]
+                    .as_str()
+                    .unwrap(),
+                "seven"
+            );
+            assert_eq!(all.get("n").unwrap().as_i64().unwrap(), 3);
+
+            let mut k = LoadOptions {
+                format,
+                keys: vec!["a".to_string(), "q\"uote".to_string(), "n".to_string()],
+                ..Default::default()
+            };
+            let some = load(p, &k).unwrap();
+            assert_eq!(some.as_object().unwrap().len(), 3);
+            assert_eq!(some.get("a").unwrap(), &big);
+            assert_eq!(some.get("n").unwrap().as_i64().unwrap(), 3);
+            k.keys = vec!["$.a.list[2]".to_string(), "$.b[0].deep".to_string()];
+            let deep = load(p, &k).unwrap();
+            assert_eq!(deep.as_object().unwrap().len(), 2);
+            assert_eq!(deep.get("$.a.list[2]").unwrap().as_str().unwrap(), "l2");
+            assert_eq!(
+                deep.get("$.b[0].deep").unwrap().as_str().unwrap().len(),
+                200
+            );
+            k.keys = vec!["missing".to_string()];
+            assert!(load(p, &k).unwrap().as_object().unwrap().is_empty());
+
+            // a member that fits in place again, then a repack
+            update(
+                p,
+                "n",
+                &Value::integer(4, DType::Int64),
+                &SaveOptions::default(),
+            )
+            .unwrap();
+            let back = load(
+                p,
+                &LoadOptions {
+                    format,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(back.get("n").unwrap().as_i64().unwrap(), 4);
+            let (first, second) = repack(p, "", 16).unwrap();
+            assert!(second < first);
+            assert_eq!(moved_fraction(p).unwrap(), 0.0);
+            let back = load(
+                p,
+                &LoadOptions {
+                    format,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(back.get("a").unwrap(), &big);
+        }
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -496,3 +496,84 @@ fn the_tiles_match_the_bytes_the_cpp_writes() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn the_repack_matches_the_bytes_the_cpp_writes() {
+    // C++ test_more.cpp's moved_values flow: members that outgrow their places
+    // move after the document, and the repack compacts them back — the result
+    // must be the bytes the C++ repack wrote
+    let dir = std::env::temp_dir().join(format!("jdai-repack-xval-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    for (name, format, suffix) in [
+        ("m.pmat", Format::Bjdata, "_bj"),
+        ("m.jmat", Format::Json, "_json"),
+    ] {
+        let p = dir.join(name);
+        let p = p.to_str().unwrap();
+        let doc = Value::map(vec![
+            ("a".to_string(), Value::string("a".repeat(40))),
+            ("q\"uote".to_string(), Value::string("b".repeat(40))),
+            (
+                "b".to_string(),
+                Value::list(vec![Value::string("c".repeat(40)), Value::string("x")]),
+            ),
+            // the probe's `doc["n"] = 3`: a C++ int is an Int32
+            ("n".to_string(), Value::integer(3, DType::Int32)),
+        ]);
+        save(
+            p,
+            &doc,
+            &SaveOptions {
+                format,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let big = Value::map(vec![
+            ("x".to_string(), Value::string("x".repeat(500))),
+            (
+                "list".to_string(),
+                Value::list(vec![
+                    Value::string("l0"),
+                    Value::string("l1"),
+                    Value::string("l2"),
+                ]),
+            ),
+        ]);
+        jdai::api::update(p, "a", &big, &SaveOptions::default()).unwrap();
+        jdai::api::update(
+            p,
+            "q\"uote",
+            &Value::string("q".repeat(300)),
+            &SaveOptions::default(),
+        )
+        .unwrap();
+        jdai::api::update(
+            p,
+            "b",
+            &Value::list(vec![
+                Value::map(vec![("deep".to_string(), Value::string("d".repeat(200)))]),
+                Value::string("seven"),
+            ]),
+            &SaveOptions::default(),
+        )
+        .unwrap();
+        jdai::api::update(
+            p,
+            "n",
+            &Value::integer(4, DType::Int32),
+            &SaveOptions::default(),
+        )
+        .unwrap();
+        jdai::api::repack(p, "", 16).unwrap();
+        assert_eq!(
+            std::fs::read(p).unwrap(),
+            golden(&format!("repacked{suffix}")),
+            "the repack of {name}"
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
