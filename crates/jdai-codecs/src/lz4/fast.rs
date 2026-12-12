@@ -25,6 +25,8 @@ const DISTANCE_MAX: u32 = 65535;
 const MIN_LENGTH: usize = 13;
 /// The prime the 64-bit hash multiplies by (`prime5bytes`).
 const PRIME5: u64 = 889523592379;
+/// The prime the 32-bit hash multiplies by (the C original's literal).
+const PRIME4: u32 = 2654435761;
 
 /// The hash table of one compression: 16-bit indices for small inputs,
 /// 32-bit indices otherwise, exactly as `LZ4_compress_fast_extState` picks.
@@ -55,11 +57,18 @@ impl Table {
     }
 }
 
-/// The 64-bit position hash of `src[at..]` (`LZ4_hash5`), with the given
-/// table log (12 for `byU32`, 13 for `byU16`).
+/// The position hash of `src[at..]` (`LZ4_hashPosition`), as the C original
+/// picks it by the table type: the 64-bit `LZ4_hash5` on the 64-bit read for
+/// the 32-bit table (12 bits), the 32-bit `LZ4_hash4` on the 32-bit read for
+/// the 16-bit table (13 bits). The two are not interchangeable: they scatter
+/// the positions differently, and the stream depends on it.
 #[inline]
-fn hash_position(src: &[u8], at: usize, log: u32) -> u32 {
-    ((read64(src, at) << 24).wrapping_mul(PRIME5) >> (64 - log)) as u32
+fn hash_position(src: &[u8], at: usize, small: bool) -> u32 {
+    if small {
+        read32(src, at).wrapping_mul(PRIME4) >> (32 - 13)
+    } else {
+        ((read64(src, at) << 24).wrapping_mul(PRIME5) >> (64 - 12)) as u32
+    }
 }
 
 /// Compress `src` with the fast coder (`LZ4_compress_default`), returning
@@ -93,7 +102,6 @@ fn compress_fast(src: &[u8], out: &mut [u8]) -> usize {
     }
 
     let small = n < K64_LIMIT;
-    let log = if small { 13 } else { 12 };
     let mut table = if small {
         Table::U16([0; HASH_SIZE_U16])
     } else {
@@ -107,9 +115,9 @@ fn compress_fast(src: &[u8], out: &mut [u8]) -> usize {
     let matchlimit = iend - 5; // iend - LASTLITERALS
 
     // First byte: register position 0, then hash position 1.
-    table.put(0, hash_position(src, 0, log));
+    table.put(0, hash_position(src, 0, small));
     let mut ip = 1usize;
-    let mut forward_h = hash_position(src, 1, log);
+    let mut forward_h = hash_position(src, 1, small);
 
     let mut anchor = 0usize;
     let mut op = 0usize;
@@ -132,15 +140,17 @@ fn compress_fast(src: &[u8], out: &mut [u8]) -> usize {
                 let idx = table.get(h);
                 ip = forward_ip;
                 forward_ip += step as usize;
-                search_match_nb += 1;
+                // the C's post-increment: the step comes from the counter
+                // before it grows, one iteration later than a pre-increment
                 step = search_match_nb >> SKIP_TRIGGER;
+                search_match_nb += 1;
 
                 if forward_ip > mflimit_plus_one {
                     // No match to the end: emit the rest as literals.
                     return last_literals_at(out, src, anchor, op);
                 }
 
-                forward_h = hash_position(src, forward_ip, log);
+                forward_h = hash_position(src, forward_ip, small);
                 table.put(current, h);
 
                 // Too far back (the `byU16` distance test is always true).
@@ -223,10 +233,10 @@ fn compress_fast(src: &[u8], out: &mut [u8]) -> usize {
         }
 
         // Fill the table at ip-2.
-        table.put(ip - 2, hash_position(src, ip - 2, log));
+        table.put(ip - 2, hash_position(src, ip - 2, small));
 
         // Test the next position.
-        let h = hash_position(src, ip, log);
+        let h = hash_position(src, ip, small);
         let current = ip;
         let idx = table.get(h);
         table.put(current, h);
@@ -240,7 +250,7 @@ fn compress_fast(src: &[u8], out: &mut [u8]) -> usize {
         // Prepare the next loop.
         have_match = false;
         ip += 1;
-        forward_h = hash_position(src, ip, log);
+        forward_h = hash_position(src, ip, small);
     }
 
     last_literals_at(out, src, anchor, op)
