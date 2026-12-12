@@ -1073,6 +1073,58 @@ impl Value {
         None
     }
 
+    /// The value at a JSON Pointer (`/a/b/2`; `~1` for `/`, `~0` for `~`), as
+    /// C++ `Value::at_pointer`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] when the pointer does not start with `/`, or a `~`
+    /// is not `~0`/`~1`; [`Error::OutOfRange`] when a member or item is not
+    /// there.
+    pub fn at_pointer(&self, pointer: &str) -> Result<&Value> {
+        let tokens = pointer_tokens(pointer)?;
+        let mut cur = self;
+
+        for t in &tokens {
+            cur = if let Value::Array(a) = cur {
+                let i = array_index(t).ok_or_else(|| {
+                    Error::OutOfRange(format!(
+                        "\"{t}\" is not an index of the array at \"{pointer}\""
+                    ))
+                })?;
+                a.get(i).ok_or_else(|| {
+                    Error::OutOfRange(format!(
+                        "\"{t}\" is not an index of the array at \"{pointer}\""
+                    ))
+                })?
+            } else {
+                cur.get(t)
+                    .ok_or_else(|| Error::OutOfRange(format!("no member '{t}'")))?
+            };
+        }
+
+        Ok(cur)
+    }
+
+    /// The value at a path: a JSON Pointer when it is empty or starts with `/`,
+    /// a JSON-Mmap path (`$.a.b[2]`, `['k']`) otherwise, as C++
+    /// `Value::at_path`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] when the path is not a pointer or an Mmap path;
+    /// [`Error::OutOfRange`] when a member or item is not there.
+    pub fn at_path(&self, path: &str) -> Result<&Value> {
+        if path.is_empty() || path.starts_with('/') {
+            return self.at_pointer(path);
+        }
+
+        crate::mmap::mmap_lookup(self, path).ok_or_else(|| Error::Malformed {
+            msg: format!("not a JSON-Mmap path: \"{path}\""),
+            pos: None,
+        })
+    }
+
     /// An empty value of the same kind: 0, false, "", [], {} — null stays null.
     pub fn clear(&mut self) {
         match self {
@@ -1174,6 +1226,73 @@ impl std::fmt::Display for Value {
             _ => write!(f, "{:?}", self),
         }
     }
+}
+
+/// The tokens of a JSON Pointer (`/a/0`; `~1` for `/`, `~0` for `~`), as C++
+/// `pointer_tokens`.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] when the pointer does not start with `/`, or a `~` is
+/// not `~0` or `~1`.
+fn pointer_tokens(p: &str) -> Result<Vec<String>> {
+    if p.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let b = p.as_bytes();
+
+    if b[0] != b'/' {
+        return Err(Error::bad(format!(
+            "a JSON Pointer starts with '/': \"{p}\""
+        )));
+    }
+
+    let mut t = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut k = 1;
+
+    while k <= b.len() {
+        if k == b.len() || b[k] == b'/' {
+            t.push(
+                String::from_utf8(cur.clone()).map_err(|_| {
+                    Error::bad(format!("a JSON Pointer token must be UTF-8: \"{p}\""))
+                })?,
+            );
+            cur.clear();
+        } else if b[k] == b'~' && k + 1 < b.len() && (b[k + 1] == b'0' || b[k + 1] == b'1') {
+            cur.push(if b[k + 1] == b'0' { b'~' } else { b'/' });
+            k += 1;
+        } else if b[k] == b'~' {
+            return Err(Error::bad(format!(
+                "a '~' in a JSON Pointer must be ~0 or ~1: \"{p}\""
+            )));
+        } else {
+            cur.push(b[k]);
+        }
+        k += 1;
+    }
+
+    Ok(t)
+}
+
+/// Whether a pointer token is an array index (no leading zero unless it is the
+/// only digit), as C++ `array_index`.
+fn array_index(t: &str) -> Option<usize> {
+    if t.is_empty() || (t.len() > 1 && t.starts_with('0')) {
+        return None;
+    }
+
+    let mut i: usize = 0;
+
+    for c in t.bytes() {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        i = i.checked_mul(10)?.checked_add((c - b'0') as usize)?;
+    }
+
+    Some(i)
 }
 
 /// Builds a [`Value`] from a Rust type.
@@ -1474,6 +1593,63 @@ mod tests {
         assert!(v.index(0).unwrap().is_null());
         assert_eq!(v.remove_index(0).unwrap().size(), 0);
         assert!(v.remove_index(99).is_none());
+    }
+
+    #[test]
+    fn paths_walk_members_items_and_pointers() {
+        let sites = vec![
+            Value::integer(10, DType::Int64),
+            Value::integer(20, DType::Int64),
+        ];
+        let mut subject = Value::object();
+        subject.set("id", Value::string("s01"));
+        subject.set("sites", Value::list(sites));
+        let mut doc = Value::object();
+        doc.set("subject", subject);
+
+        // a JSON Pointer: /subject/sites/0
+        assert_eq!(
+            doc.at_pointer("/subject/sites/0")
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            10
+        );
+        assert_eq!(
+            doc.at_pointer("/subject/sites/1")
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            20
+        );
+        assert_eq!(
+            doc.at_pointer("/subject/id").unwrap().as_str().unwrap(),
+            "s01"
+        );
+        // ~1 for '/', ~0 for '~'
+        let mut esc = Value::object();
+        esc.set("a/b", Value::integer(1, DType::Int64));
+        esc.set("c~d", Value::integer(2, DType::Int64));
+        assert_eq!(esc.at_pointer("/a~1b").unwrap().as_i64().unwrap(), 1);
+        assert_eq!(esc.at_pointer("/c~0d").unwrap().as_i64().unwrap(), 2);
+        // a missing member or a bad index is an error
+        assert!(doc.at_pointer("/subject/zz").is_err());
+        assert!(doc.at_pointer("/subject/sites/9").is_err());
+        assert!(doc.at_pointer("/subject/sites/01").is_err()); // a leading zero
+        assert!(doc.at_pointer("subject").is_err()); // must start with '/'
+
+        // a JSON-Mmap path
+        assert_eq!(
+            doc.at_path("$.subject.id").unwrap().as_str().unwrap(),
+            "s01"
+        );
+        assert_eq!(
+            doc.at_path("$.subject.sites[1]").unwrap().as_i64().unwrap(),
+            20
+        );
+        assert!(doc.at_path("$.subject.zz").is_err());
+        // an empty path is the root
+        assert!(doc.at_path("").unwrap().is_object());
     }
 
     #[test]
