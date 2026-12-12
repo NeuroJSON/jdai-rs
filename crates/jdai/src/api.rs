@@ -19,10 +19,11 @@
 //!
 //! # Limitations (later increments)
 //!
-//! This is the single-root, non-mmap layer only: the JSON-Mmap table that may
-//! lead a document (multiple roots, `LoadOptions::keys`, in-place updates and
-//! replacement records), `update`, `repack` and `ChunkedArray` are not ported
-//! yet. YAML is read and written as JSON text until the YAML phase lands.
+//! The JSON-Mmap table that may lead a document, `LoadOptions::keys`,
+//! in-place updates with replacement records and [`ChunkedArray`]
+//! (`crate::chunks`) are ported; `repack`, the multi-root lists and the
+//! zero-copy views are not yet. YAML is read and written as JSON text until
+//! the YAML phase lands.
 
 use crate::bjdata::{self, ReadOptions};
 use crate::bjwrite::{self, WriteOptions};
@@ -525,12 +526,14 @@ pub(crate) fn read_located(
     }
 }
 
-/// The document after the table, read whole.
+/// The document after the table, read whole: one root, as C++ `api.cpp`'s
+/// `parse_one` reads it — the roots after the document are the replacement
+/// records, not part of it.
 fn parse_document(p: &[u8], docbase: usize, o: &LoadOptions) -> Result<Value> {
     let v = match o.format {
-        Format::Json | Format::Yaml => json::parse_bytes(&p[docbase..], &o.json)?,
-        Format::MessagePack => msgpack::parse(&p[docbase..], &o.binary)?,
-        _ => bjdata::parse(&p[docbase..], &o.binary)?,
+        Format::Json | Format::Yaml => json::parse_one_at(p, p.len(), docbase, &o.json)?.0,
+        Format::MessagePack => msgpack::parse_at(&p[docbase..], &o.binary)?.0,
+        _ => bjdata::parse_at(&p[docbase..], &o.binary)?.0,
     };
 
     Ok(v)
@@ -539,7 +542,7 @@ fn parse_document(p: &[u8], docbase: usize, o: &LoadOptions) -> Result<Value> {
 /// The path of a key: itself when it is a path (`$...`), else the name of a
 /// top-level member (C++ `api.cpp`'s `key_path`, with `mmap.cpp`'s
 /// `mmap_member` for the name).
-fn key_path(key: &str) -> String {
+pub(crate) fn key_path(key: &str) -> String {
     if key.starts_with('$') {
         key.to_string()
     } else {
@@ -1173,6 +1176,7 @@ pub fn update(path: &str, target: &str, v: &Value, o: &SaveOptions) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chunks::ChunkedArray;
     use crate::dtype::DType;
     use crate::value::{NdArray, Order};
 
@@ -2020,6 +2024,178 @@ mod tests {
         let v = load(p, &LoadOptions::default()).unwrap();
         assert_eq!(v.get("a").unwrap().as_i64().unwrap(), 5);
         assert_eq!(v.get("b").unwrap().as_array().unwrap().len(), 2);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_chunked_array_reads_regions_and_rewrites_tiles() {
+        // a 32x32x16 volume in 16x16x8 tiles, with an index and slack: regions
+        // read and tiles rewritten in place (C++ test_more.cpp's
+        // chunked_arrays, minus its repack and moved_fraction parts)
+        let dir = std::env::temp_dir().join(format!("jdai-tiles-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("tiles.pmat");
+        let p = p.to_str().unwrap();
+
+        // the volume: smooth in the first half, zeros in the second
+        let mut a = NdArray::make(DType::Single, &[32, 32, 16], Order::RowMajor, false).unwrap();
+        let half = a.numel() / 2;
+
+        for k in 0..half {
+            let v = (0.01 * k as f64).sin() as f32;
+            a.bytes_mut()[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+
+        let mut so = SaveOptions::default();
+        so.jdata.compression = "zlib".to_string();
+        so.jdata.compress_min = 0;
+        so.jdata.chunks = vec![16, 16, 8];
+        so.jdata.chunk_index = true;
+        so.binary.chunk_slack = 4;
+
+        let v = Value::map(vec![
+            ("vol".to_string(), Value::nd(a.clone())),
+            ("note".to_string(), Value::string("tiles")),
+        ]);
+        save(p, &v, &so).unwrap();
+
+        // not an array in tiles: open says false, read and write throw
+        let mut none = ChunkedArray::default();
+        assert!(!none.indexed());
+        assert!(none.read(&[0, 0, 0], &[1, 1, 1]).is_err());
+        assert!(none.write_tiles(&[0, 0, 0], &a, &so.jdata).is_err());
+        assert!(!none.open(p, "note", &LoadOptions::default()).unwrap());
+        assert!(!none.open(p, "missing", &LoadOptions::default()).unwrap());
+
+        let mut ca = ChunkedArray::default();
+        assert!(ca.open(p, "vol", &LoadOptions::default()).unwrap());
+        assert_eq!(ca.size(), &[32, 32, 16]);
+        assert!(ca.indexed());
+        let eo = ca.layout();
+        assert_eq!(eo.compression, "zlib");
+        assert_eq!(eo.chunks, vec![16, 16, 8]);
+        assert!(eo.chunk_index);
+
+        // the smallest box of whole tiles holding [3, 20, 9)..[5, 21, 10)
+        let (blo, bhi) = ca.tile_box(&[3, 20, 9], &[5, 21, 10]);
+        assert_eq!(blo, vec![0, 16, 8]);
+        assert_eq!(bhi, vec![16, 32, 16]);
+        let boxv = ca.read(&blo, &bhi).unwrap();
+        assert!(boxv.is_ndarray());
+        assert_eq!(boxv.as_ndarray().unwrap().dims, vec![16, 16, 8]);
+
+        // the box's first element is the volume's element (0, 16, 8): 264
+        let at = 264 * 4;
+        let want = (0.01 * 264.0f64).sin() as f32;
+        assert_eq!(boxv.as_ndarray().unwrap().bytes()[..4], want.to_le_bytes());
+
+        // a tile of one value (a constant chunk) and a smooth one: both fit
+        // their slots
+        let mut nb = boxv.as_ndarray().unwrap().to_order(Order::RowMajor);
+
+        for chunk in nb.bytes_mut().chunks_exact_mut(4) {
+            chunk.copy_from_slice(&2.5f32.to_le_bytes());
+        }
+
+        let mut ec = eo.clone();
+        ec.chunk_constants = true;
+        let (ok, written) = ca.write_tiles(&blo, &nb, &ec).unwrap();
+        assert!(ok);
+        assert_eq!(written, 1);
+
+        let mut again = ChunkedArray::default();
+        assert!(again.open(p, "vol", &LoadOptions::default()).unwrap());
+        let back = again.read(&blo, &bhi).unwrap();
+        assert_eq!(
+            back.as_ndarray().unwrap().bytes()[400..404],
+            2.5f32.to_le_bytes()
+        );
+        let all = load(p, &LoadOptions::default()).unwrap();
+        let vol = all.get("vol").unwrap();
+        assert_eq!(
+            vol.as_ndarray().unwrap().bytes()[at..at + 4],
+            2.5f32.to_le_bytes()
+        );
+
+        // the same values again: nothing to write
+        let (ok, written) = again.write_tiles(&blo, &nb, &ec).unwrap();
+        assert!(ok);
+        assert_eq!(written, 0);
+
+        // noise does not fit the slot of a tile of zeros: the chunk moves after
+        // the document as a replacement record, its slot holding a stub, and
+        // reads back as written
+        let mut third = ChunkedArray::default();
+        assert!(third.open(p, "vol", &LoadOptions::default()).unwrap());
+        let mut noise = nb.clone();
+        let mut s = 12345u32;
+
+        for chunk in noise.bytes_mut().chunks_exact_mut(4) {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            chunk.copy_from_slice(&((s as f32) * 1e-9f32).to_le_bytes());
+        }
+
+        let b2lo = [16, 0, 0];
+        let (ok, written) = third.write_tiles(&b2lo, &noise, &eo).unwrap();
+        assert!(ok);
+        assert_eq!(written, 1);
+        let all = load(p, &LoadOptions::default()).unwrap();
+        let at2 = 8192 * 4; // the volume's element (16, 0, 0)
+        assert_eq!(
+            all.get("vol").unwrap().as_ndarray().unwrap().bytes()[at2..at2 + 4],
+            noise.bytes()[..4]
+        );
+
+        let mut moved = ChunkedArray::default();
+        assert!(moved.open(p, "vol", &LoadOptions::default()).unwrap());
+        let back = moved.read(&b2lo, &[32, 16, 8]).unwrap();
+        assert_eq!(
+            back.as_ndarray().unwrap().bytes()[20..24],
+            noise.bytes()[20..24]
+        );
+
+        // rewritten: in its record, which has room to grow
+        let mut noise1 = noise.clone();
+        noise1.bytes_mut()[..4].copy_from_slice(&1.0f32.to_le_bytes());
+        let (ok, written) = moved.write_tiles(&b2lo, &noise1, &eo).unwrap();
+        assert!(ok);
+        assert_eq!(written, 1);
+        let all = load(p, &LoadOptions::default()).unwrap();
+        assert_eq!(
+            all.get("vol").unwrap().as_ndarray().unwrap().bytes()[at2..at2 + 4],
+            1.0f32.to_le_bytes()
+        );
+
+        // a box that is not made of whole tiles
+        let mut fourth = ChunkedArray::default();
+        assert!(fourth.open(p, "vol", &LoadOptions::default()).unwrap());
+        let odd = NdArray::make(DType::Single, &[8, 16, 8], Order::RowMajor, false).unwrap();
+        assert!(fourth.write_tiles(&[0, 0, 0], &odd, &eo).is_err());
+
+        // tiles of one value saved as constant chunks, with no slack: their
+        // slots hold just a number, too small for a stub
+        let cpath = dir.join("tiles_const.pmat");
+        let cpath = cpath.to_str().unwrap();
+        let mut sc = so.clone();
+        sc.jdata.chunk_constants = true;
+        sc.binary.chunk_slack = 0;
+
+        let cdoc = Value::map(vec![
+            ("vol".to_string(), Value::nd(a.clone())),
+            ("note".to_string(), Value::string("tiles")),
+        ]);
+        save(cpath, &cdoc, &sc).unwrap();
+        let mut cc = ChunkedArray::default();
+        assert!(cc.open(cpath, "vol", &LoadOptions::default()).unwrap());
+        let (ok, written) = cc.write_tiles(&b2lo, &noise, &eo).unwrap();
+        assert!(!ok);
+        assert_eq!(written, 0);
+        let all = load(cpath, &LoadOptions::default()).unwrap();
+        assert_eq!(
+            all.get("vol").unwrap().as_ndarray().unwrap().bytes()[at2..at2 + 4],
+            0.0f32.to_le_bytes() // nothing written
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

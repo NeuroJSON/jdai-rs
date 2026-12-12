@@ -293,6 +293,9 @@ struct BjWriter<'a> {
     /// Collect the JSON-Mmap locators of the written value (C++
     /// `WriteOptions::locate`).
     loc: Option<&'a mut MmapTable>,
+    /// Where the pending `_ArrayChunkIndex_` entries are written (C++
+    /// `BjWriter::index_at`).
+    index_at: usize,
 }
 
 impl<'a> BjWriter<'a> {
@@ -310,6 +313,7 @@ impl<'a> BjWriter<'a> {
             level: 0,
             member,
             loc,
+            index_at: 0,
         }
     }
 
@@ -1306,6 +1310,7 @@ impl<'a> BjWriter<'a> {
 
         self.put(b'{');
         self.level += 1;
+        let indexed = self.indexed_chunks(members);
 
         for (k, val) in members {
             if self.o.align > 1 && aligned_member(k) {
@@ -1330,7 +1335,7 @@ impl<'a> BjWriter<'a> {
                     self.member = path.clone();
                 }
 
-                self.any(val)?;
+                self.member_value(k, val, indexed)?;
                 let b = self.cur.len();
 
                 // a payload member deeper down is located only when large
@@ -1339,12 +1344,130 @@ impl<'a> BjWriter<'a> {
                     self.locate(&path, a, b);
                 }
             } else {
-                self.any(val)?;
+                self.member_value(k, val, indexed)?;
             }
         }
 
         self.level -= 1;
         self.put(b'}');
+        Ok(())
+    }
+
+    /// Whether an annotation is a chunked array with an index to fill in:
+    /// `_ArrayChunkIndex_` (uint64, one more entry than chunks) before an
+    /// `_ArrayZipData_` list (C++ `BjWriter::indexed_chunks`).
+    fn indexed_chunks(&self, members: &[(String, Value)]) -> bool {
+        if self.big {
+            return false;
+        }
+
+        let mut ix: Option<&Value> = None;
+
+        for (name, val) in members {
+            if name == "_ArrayChunkIndex_" {
+                ix = Some(val);
+            } else if name == "_ArrayZipData_" {
+                let Some(ix) = ix else {
+                    return false;
+                };
+                let Ok(a) = ix.as_ndarray() else {
+                    return false;
+                };
+                let Ok(items) = val.as_array() else {
+                    return false;
+                };
+                return a.dtype == DType::UInt64
+                    && a.dims.len() == 1
+                    && a.numel() == items.len() + 1;
+            }
+        }
+
+        false
+    }
+
+    /// One member of an annotation: the index and the chunk list of a chunked
+    /// array written by their special forms, anything else as it lies
+    /// (C++ `BjWriter::member_value`).
+    fn member_value(&mut self, name: &str, v: &Value, indexed: bool) -> Result<()> {
+        if indexed && name == "_ArrayChunkIndex_" {
+            self.chunk_index(v);
+        } else if indexed && name == "_ArrayZipData_" {
+            self.chunk_list(v)?;
+        } else {
+            self.any(v)?;
+        }
+
+        Ok(())
+    }
+
+    /// The index's place: a uint64 typed array, filled in by `chunk_list`
+    /// (C++ `BjWriter::chunk_index`).
+    fn chunk_index(&mut self, v: &Value) {
+        let n = v.as_ndarray().map(|a| a.numel()).unwrap_or(0);
+        self.put(b'[');
+        self.put(b'$');
+        self.put(b'M');
+        self.put(b'#');
+        self.count(n as u64);
+        self.index_at = self.cur.len();
+
+        for _ in 0..n {
+            self.word(0, 8);
+        }
+    }
+
+    /// The chunks: byte streams with fixed-width counts (`[$U#L`) so a chunk
+    /// can change size in place, each followed by `o.chunk_slack` no-op slack
+    /// (1/chunk_slack of its size, at least 64 bytes; none when 0); then their
+    /// offsets into the index (C++ `BjWriter::chunk_list`).
+    fn chunk_list(&mut self, v: &Value) -> Result<()> {
+        let items = v.as_array()?;
+        let mut off = vec![0u64; items.len() + 1];
+        self.put(b'[');
+        let start = self.cur.len() - 1;
+
+        for (k, it) in items.iter().enumerate() {
+            off[k] = (self.cur.len() - start) as u64;
+            let mut len = 0usize;
+
+            if it.is_ndarray()
+                && it
+                    .as_ndarray()
+                    .is_ok_and(|a| a.dtype == DType::UInt8 && a.dims.len() == 1 && !a.complex)
+            {
+                let a = it.as_ndarray().unwrap();
+                len = a.numel();
+                self.put(b'[');
+                self.put(b'$');
+                self.put(b'U');
+                self.put(b'#');
+                self.put(b'L');
+                self.word(len as u64, 8);
+                self.payload(a.bytes(), 1);
+            } else {
+                self.any(it)?;
+            }
+
+            if self.o.chunk_slack != 0 {
+                self.cur.extend(std::iter::repeat_n(
+                    b'N',
+                    (64).max(len / self.o.chunk_slack),
+                ));
+            }
+        }
+
+        off[items.len()] = (self.cur.len() - start) as u64;
+        self.put(b']');
+
+        // the offsets into the index, over the zeros chunk_index left
+        for (k, o) in off.iter().enumerate() {
+            let at = self.index_at + k * 8;
+
+            if at + 8 <= self.cur.len() {
+                self.cur[at..at + 8].copy_from_slice(&o.to_le_bytes());
+            }
+        }
+
         Ok(())
     }
 

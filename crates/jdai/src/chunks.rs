@@ -2,15 +2,26 @@
 // Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
 
 //! The tile grid of chunked arrays (JData `_ArrayChunks_`, port of
-//! `chunks.cpp`): the tiles of an array, and the copies between a tile's
-//! buffer, the whole array and a region of it.
+//! `chunks.cpp`): the tiles of an array, the copies between a tile's buffer,
+//! the whole array and a region of it, and [`ChunkedArray`] — one array member
+//! of a BJData file stored in tiles, opened for reading regions and for
+//! rewriting them in place.
 //!
 //! Everything is in the array's storage order, taken as row-major (a
 //! column-major array passes its dimensions reversed). A buffer holds `planes`
 //! planes one after another (2 for complex arrays: the real parts, then the
 //! imaginary parts), in the whole array and in each tile alike.
 
+use crate::api::{Format, LoadOptions};
+use crate::bjdata;
+use crate::dtype::DType;
 use crate::error::{Error, Result};
+use crate::jdata::{self, DecodeOptions, EncodeOptions};
+use crate::mmap::{self, MmapTable};
+use crate::ndops;
+use crate::replace::{self, Roots};
+use crate::value::{NdArray, Order, Value};
+use jdai_codecs::{shuffle, zmat};
 
 /// The tile grid of a chunked array.
 #[derive(Clone, Debug)]
@@ -367,6 +378,1054 @@ impl Grid {
             }
         }
     }
+}
+
+/// The text of a JData field, or "" when it is not a string (C++ `api.cpp`'s
+/// `text_of_value`).
+fn text_of(v: Option<&Value>) -> String {
+    match v {
+        Some(v) if v.is_string() => v.as_str().unwrap_or("").to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The bytes of a BJData integer of marker `m` (0: not an integer marker)
+/// (C++ `api.cpp`'s `int_bytes`).
+fn int_bytes(m: u8) -> usize {
+    match m {
+        b'i' | b'U' | b'C' => 1,
+        b'I' | b'u' | b'h' => 2,
+        b'l' | b'm' | b'd' => 4,
+        b'L' | b'M' | b'D' => 8,
+        _ => 0,
+    }
+}
+
+/// A little-endian unsigned integer (C++ `api.cpp`'s `le_uint`).
+fn le_uint(p: &[u8]) -> u64 {
+    let mut v = 0u64;
+
+    for &b in p.iter().rev() {
+        v = (v << 8) | b as u64;
+    }
+
+    v
+}
+
+/// Past the no-op bytes at `p[at..end)` (the slack left in tile slots by
+/// updates): eight at a time, as a slot may hold thousands of them (C++
+/// `api.cpp`'s `skip_noops`).
+fn skip_noops(p: &[u8], mut at: usize, end: usize) -> usize {
+    while at + 8 <= end && &p[at..at + 8] == b"NNNNNNNN" {
+        at += 8;
+    }
+
+    while at < end && p[at] == b'N' {
+        at += 1;
+    }
+
+    at
+}
+
+/// Past one BJData value at `p[at..end)` (no-ops before it skipped): typed 1-D
+/// arrays and scalars by their headers, anything else parsed; `false` at the
+/// list's end (C++ `api.cpp`'s `skip_element`). `start`: where the value begins
+/// (the chunk's own offset in the slot).
+fn skip_element(p: &[u8], end: usize, at: &mut usize, start: &mut usize, o: &LoadOptions) -> bool {
+    let a = skip_noops(p, *at, end);
+
+    if a >= end || p[a] == b']' {
+        *at = a;
+        return false;
+    }
+
+    *start = a;
+    let c = p[a];
+
+    if c == b'Z' || c == b'T' || c == b'F' {
+        *at = a + 1;
+        return true;
+    }
+
+    if int_bytes(c) != 0 && c != b'C' {
+        *at = a + 1 + int_bytes(c);
+        return true;
+    }
+
+    // a typed 1-D array: [$ <marker> <count>]
+    if c == b'['
+        && a + 5 < end
+        && p[a + 1] == b'$'
+        && p[a + 3] == b'#'
+        && int_bytes(p[a + 2]) != 0
+        && int_bytes(p[a + 4]) != 0
+        && p[a + 4] != b'd'
+        && p[a + 4] != b'D'
+        && p[a + 4] != b'h'
+    {
+        let cb = int_bytes(p[a + 4]);
+        let n = le_uint(&p[a + 5..a + 5 + cb]);
+        *at = a + 5 + cb + n as usize * int_bytes(p[a + 2]);
+        return *at <= end;
+    }
+
+    match bjdata::parse_at(&p[a..end], &o.binary) {
+        Ok((_, n)) => {
+            *at = a + n;
+            true
+        }
+        Err(_) => {
+            *at = a;
+            false
+        }
+    }
+}
+
+/// Whether a JData field holds a truth (C++ `attach`'s `truthy_of`).
+fn truthy_of(v: Option<&Value>) -> bool {
+    match v {
+        Some(x) if x.is_bool() => x.as_bool().unwrap_or(false),
+        Some(x) if x.is_number() => x.as_double().unwrap_or(0.0) != 0.0,
+        _ => false,
+    }
+}
+
+/// One array member of a BJData file stored in N-D tiles (JData
+/// `_ArrayChunks_`), opened for reading regions: the member is found through
+/// the file's JSON-Mmap table, its annotation read without its chunks, and
+/// the chunks' places taken from its `_ArrayChunkIndex_` (or from their
+/// headers); [`ChunkedArray::read`] parses and decompresses only the chunks a
+/// region meets. C++ `jdai::ChunkedArray`.
+///
+/// The file is read into memory (a zero-copy view of a mapped file is a later
+/// phase); the chunks of a column-major array are gathered through the
+/// reversed grid, as C++ does.
+#[derive(Default)]
+pub struct ChunkedArray {
+    d: Option<Box<Impl>>,
+}
+
+/// What `open` reads: the file's bytes, the annotation without its chunks, the
+/// chunks' places and the stored layout (C++ `ChunkedArray::Impl`).
+struct Impl {
+    p: Vec<u8>,
+    /// the options the chunk elements are read with
+    lo: LoadOptions,
+    /// the annotation, `_ArrayZipData_` null
+    annot: Value,
+    /// `_ArraySize_`
+    size: Vec<u64>,
+    /// `_ArrayZipData_`'s bytes: `[z0, z1)`
+    z0: usize,
+    z1: usize,
+    /// chunk `c` starts at `z0 + off[c]`
+    off: Vec<u64>,
+    /// `z0 + end`: the list's closing `]` (the last slot's end)
+    end: u64,
+    /// whether the chunks' places came from `_ArrayChunkIndex_`
+    indexed: bool,
+    // the stored layout
+    dt: DType,
+    cpx: bool,
+    colmajor: bool,
+    big: bool,
+    method: String,
+    level: i32,
+    shuffle: usize,
+    /// the tile shape, in `_ArraySize_` coordinates (all dimensions)
+    cs: Vec<u64>,
+    path: String,
+    /// the path of `_ArrayZipData_` (for its items' records)
+    zpath: String,
+    // the table and the roots after the document (records of chunks moved by updates)
+    table: MmapTable,
+    tstart: usize,
+    tsize: usize,
+    docend: usize,
+    roots: Roots,
+}
+
+impl ChunkedArray {
+    /// Open the array member `key` of the file `path`: `Ok(false)` when the
+    /// key is not such an array or the file has no table that locates it;
+    /// `Err` when the file cannot be read. Reopening replaces what was open
+    /// (C++ `ChunkedArray::open`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`](crate::error::Error) when the file cannot be read.
+    pub fn open(&mut self, path: &str, key: &str, o: &LoadOptions) -> Result<bool> {
+        let p = std::fs::read(path)?;
+        let mut d = Box::new(Impl {
+            p,
+            lo: o.clone(),
+            annot: Value::Null,
+            size: Vec::new(),
+            z0: 0,
+            z1: 0,
+            off: Vec::new(),
+            end: 0,
+            indexed: false,
+            dt: DType::Double,
+            cpx: false,
+            colmajor: false,
+            big: false,
+            method: String::new(),
+            level: 0,
+            shuffle: 0,
+            cs: Vec::new(),
+            path: path.to_string(),
+            zpath: String::new(),
+            table: MmapTable::default(),
+            tstart: 0,
+            tsize: 0,
+            docend: 0,
+            roots: Roots::new(),
+        });
+
+        let n = d.p.len();
+        let f = if o.format != Format::Auto {
+            o.format
+        } else {
+            crate::api::format_of_path(path)
+        };
+        let f = if f == Format::Auto {
+            crate::api::format_of_bytes(&d.p)
+        } else {
+            f
+        };
+
+        if f != Format::Bjdata {
+            return Ok(false);
+        }
+
+        let mut at = 0;
+
+        while at < n && d.p[at] == b'N' {
+            at += 1;
+        }
+
+        d.tstart = at;
+
+        if at >= n || d.p[at] != b'[' || !mmap::fast_table(&d.p, false, &mut at, &mut d.table, None)
+        {
+            return Ok(false);
+        }
+
+        d.tsize = at - d.tstart;
+        self.attach(d, key)
+    }
+
+    /// `_ArraySize_` (C++ `ChunkedArray::size`).
+    pub fn size(&self) -> &[u64] {
+        match &self.d {
+            Some(d) => &d.size,
+            None => &[],
+        }
+    }
+
+    /// Whether the chunks' places came from `_ArrayChunkIndex_` (C++
+    /// `ChunkedArray::indexed`).
+    pub fn indexed(&self) -> bool {
+        self.d.as_ref().is_some_and(|d| d.indexed)
+    }
+
+    /// The smallest box of whole tiles holding `[lo, hi)`: `[blo, bhi)`
+    /// (C++ `ChunkedArray::tile_box`).
+    pub fn tile_box(&self, lo: &[u64], hi: &[u64]) -> (Vec<u64>, Vec<u64>) {
+        let Some(d) = &self.d else {
+            return (Vec::new(), Vec::new());
+        };
+        let nd = d.size.len();
+        let mut blo = vec![0u64; nd];
+        let mut bhi = vec![0u64; nd];
+
+        for k in 0..nd {
+            blo[k] = lo[k] / d.cs[k] * d.cs[k];
+            bhi[k] = d.size[k].min(hi[k].max(lo[k] + 1).div_ceil(d.cs[k]) * d.cs[k]);
+        }
+
+        (blo, bhi)
+    }
+
+    /// The stored layout as encode options: compression, level, shuffle,
+    /// chunks, chunk_index (C++ `ChunkedArray::layout`).
+    pub fn layout(&self) -> EncodeOptions {
+        let mut o = EncodeOptions::default();
+
+        if let Some(d) = &self.d {
+            o.compression = d.method.clone();
+            o.level = d.level;
+            o.shuffle = if d.shuffle > 1 && d.shuffle == d.dt.size() {
+                -1
+            } else {
+                d.shuffle as i64
+            };
+            o.chunks = d.cs.clone();
+            o.chunk_index = d.indexed;
+        }
+
+        o
+    }
+}
+
+impl ChunkedArray {
+    /// The body of `open`, with the file read and its table taken (C++
+    /// `ChunkedArray::attach`): find the member and its `_ArrayZipData_`, read
+    /// the annotation without the chunks, take the chunks' places from the
+    /// index when it checks out, else from their headers, and read the stored
+    /// layout.
+    fn attach(&mut self, mut d: Box<Impl>, key: &str) -> Result<bool> {
+        let p = std::mem::take(&mut d.p);
+        let n = p.len();
+        let mpath = crate::api::key_path(key);
+        let zpath = format!("{mpath}._ArrayZipData_");
+        d.zpath = zpath.clone();
+
+        let ok = self.attach_inner(&mut d, &p, n, &mpath, &zpath);
+        d.p = p;
+
+        if ok {
+            self.d = Some(d);
+        }
+
+        Ok(ok)
+    }
+
+    fn attach_inner(&self, d: &mut Impl, p: &[u8], n: usize, mpath: &str, zpath: &str) -> bool {
+        let bytes = d.table.meta_value("ReferenceFileBytes");
+
+        if bytes.is_some_and(|b| b.is_number() && b.as_double().unwrap_or(f64::NAN) != n as f64) {
+            return false; // the file changed since the table was written
+        }
+
+        let docbase = d.tstart + d.tsize;
+        let em = d.table.find(mpath);
+        let ez = d.table.find(zpath);
+
+        let Some(em) = em.filter(|e| e.start != 0) else {
+            return false;
+        };
+
+        let a0 = docbase + (em.start - 1) as usize;
+        let a1 = a0 + em.length as usize;
+
+        if a1 > n || a0 >= a1 || p[a0] != b'{' {
+            return false;
+        }
+
+        if let Some(docend) = replace::data_after(Format::Bjdata, p, docbase, &d.table) {
+            d.docend = docend;
+            d.roots.scan(Format::Bjdata, p, docend, &d.lo);
+        }
+
+        if let Some(ez) = ez.filter(|e| e.start != 0) {
+            d.z0 = docbase + (ez.start - 1) as usize;
+            d.z1 = d.z0 + ez.length as usize;
+        } else {
+            // not located (a member moved by an update): found by walking the
+            // member's keys
+            let mut q = a0 + 1;
+            d.z0 = 0;
+            d.z1 = 0;
+
+            while q < a1 {
+                while q < a1 && p[q] == b'N' {
+                    q += 1;
+                }
+
+                let c = *p.get(q).unwrap_or(&b'}');
+
+                if q >= a1
+                    || c == b'}'
+                    || int_bytes(c) == 0
+                    || c == b'C'
+                    || c == b'd'
+                    || c == b'D'
+                    || c == b'h'
+                {
+                    break;
+                }
+
+                let kb = int_bytes(c);
+
+                if q + 1 + kb > a1 {
+                    return false;
+                }
+
+                let kn = le_uint(&p[q + 1..q + 1 + kb]);
+                let ks = q + 1 + kb;
+                q = ks + kn as usize;
+
+                while q < a1 && p[q] == b'N' {
+                    q += 1;
+                }
+
+                if kn == 14
+                    && q < a1
+                    && &p[ks..(ks + 14).min(a1)] == b"_ArrayZipData_"
+                    && p[q] == b'['
+                {
+                    d.z0 = q;
+                    let mut r = q + 1;
+                    let mut st = 0;
+
+                    while skip_element(p, a1, &mut r, &mut st, &d.lo) {}
+
+                    if r < a1 && p[r] == b']' {
+                        d.z1 = r + 1;
+                    }
+
+                    break;
+                }
+
+                match bjdata::parse_at(&p[q..a1], &d.lo.binary) {
+                    Ok((_, used)) => q += used,
+                    Err(_) => return false,
+                }
+            }
+        }
+
+        if d.z0 < a0 || d.z1 > a1 || d.z0 >= d.z1 || p[d.z0] != b'[' {
+            return false;
+        }
+
+        // the annotation without its chunks: the member's bytes with the
+        // `_ArrayZipData_` list replaced by a null
+        let mut s = p[a0..d.z0].to_vec();
+        s.push(b'Z');
+        s.extend_from_slice(&p[d.z1..a1]);
+        // the annotation as it is stored: the options as given (C++'s `plain`
+        // differs only in the zero-copy view, which Rust does not have yet)
+        let annot = match bjdata::parse_at(&s, &d.lo.binary) {
+            Ok((v, _)) => v,
+            Err(_) => return false,
+        };
+        d.annot = annot;
+
+        let ch = jdata::jdata_field(&d.annot, "_ArrayChunks_");
+        let sz = jdata::jdata_field(&d.annot, "_ArraySize_");
+
+        if !d.annot.is_object()
+            || ch.is_none()
+            || sz.is_none()
+            || jdata::jdata_field(&d.annot, "_ArrayIsSparse_").is_some()
+            || jdata::jdata_field(&d.annot, "_ArrayShape_").is_some()
+        {
+            return false;
+        }
+
+        let mut size = Vec::new();
+        let mut cs = Vec::new();
+        uints(sz.unwrap(), &mut size);
+        uints(ch.unwrap(), &mut cs);
+
+        if size.is_empty() || cs.len() < 2 {
+            return false; // flat chunks: no tiles to pick
+        }
+
+        // the chunks' places: the index when it checks out, else their headers
+        let ix = jdata::jdata_field(&d.annot, "_ArrayChunkIndex_");
+
+        if let Some(ix) = ix.filter(|ix| ix.is_ndarray()) {
+            let ix = ix.as_ndarray().unwrap();
+
+            if ix.dtype == DType::UInt64 && ix.numel() >= 2 {
+                let q: Vec<u64> = ix
+                    .bytes()
+                    .chunks_exact(8)
+                    .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let k = q.len();
+                let last_ok = q[k - 1] < (d.z1 - d.z0) as u64
+                    && p.get(d.z0 + q[k - 1] as usize) == Some(&b']');
+                let ordered = q.windows(2).all(|w| w[0] < w[1]);
+
+                if last_ok && ordered {
+                    d.off = q[..k - 1].to_vec();
+                    d.end = q[k - 1];
+                    d.indexed = true;
+                }
+            }
+        }
+
+        if !d.indexed {
+            let mut q = d.z0 + 1;
+            let mut st = 0;
+
+            while skip_element(p, d.z1, &mut q, &mut st, &d.lo) {
+                d.off.push(st as u64 - d.z0 as u64);
+            }
+
+            q = skip_noops(p, q, d.z1);
+
+            if q >= d.z1 || p[q] != b']' {
+                return false;
+            }
+
+            d.end = q as u64 - d.z0 as u64;
+        }
+
+        let dt = jdata::jdata_field(&d.annot, "_ArrayType_");
+        let Some(dt) = dt.and_then(|t| DType::from_name(&text_of(Some(t)))) else {
+            return false;
+        };
+        d.dt = dt;
+        d.cpx = truthy_of(jdata::jdata_field(&d.annot, "_ArrayIsComplex_"));
+        let ord = text_of(jdata::jdata_field(&d.annot, "_ArrayOrder_"));
+        d.colmajor = !ord.is_empty() && matches!(ord.as_bytes()[0], b'c' | b'C' | b'f' | b'F');
+        d.big = text_of(jdata::jdata_field(&d.annot, "_ArrayZipEndian_")) == "big";
+        // (several codecs, a list: not updated in place; the array is rewritten)
+        let zt = jdata::jdata_field(&d.annot, "_ArrayZipType_");
+        d.method = if zt.is_some_and(|z| z.is_array()) {
+            ",".to_string()
+        } else {
+            text_of(zt)
+        };
+        let lv = jdata::jdata_field(&d.annot, "_ArrayZipLevel_");
+        d.level = lv
+            .filter(|l| l.is_number())
+            .and_then(|l| l.as_double().ok())
+            .map(|l| l as i32)
+            .unwrap_or(0);
+        let sv = jdata::jdata_field(&d.annot, "_ArrayShuffle_");
+        d.shuffle = sv
+            .filter(|s| s.is_number())
+            .and_then(|s| s.as_double().ok())
+            .filter(|s| *s > 0.0)
+            .map(|s| s as usize)
+            .unwrap_or(0);
+        d.cs = cs.clone();
+
+        if let Some(rest) = size.get(cs.len()..) {
+            d.cs.extend_from_slice(rest);
+        }
+
+        for (c, &sz) in d.cs.iter_mut().zip(size.iter()) {
+            *c = (*c).max(1).min(sz);
+        }
+
+        if d.cs.len() != size.len() {
+            return false;
+        }
+
+        d.size = size;
+        true
+    }
+}
+
+/// The unsigned integers of a `_ArraySize_` or `_ArrayChunks_` field: its
+/// decoded value's items, or its one number (C++ `attach`'s `uints`).
+fn uints(w: &Value, out: &mut Vec<u64>) {
+    let dv = match jdata::decode(w, &DecodeOptions::default()) {
+        Ok(dv) => dv,
+        Err(_) => return,
+    };
+
+    if let Ok(a) = dv.as_ndarray() {
+        let cnt = a.numel();
+        let mut v = vec![0u8; cnt * 8];
+        ndops::convert(a.bytes(), a.dtype, &mut v, DType::Double, cnt);
+
+        for c in v.chunks_exact(8) {
+            let x = f64::from_le_bytes(c.try_into().unwrap());
+            out.push(x as u64);
+        }
+    } else if let Ok(items) = dv.as_array() {
+        for x in items {
+            if let Ok(d) = x.as_double() {
+                out.push(d as u64);
+            }
+        }
+    } else if dv.is_number() {
+        if let Ok(d) = dv.as_double() {
+            out.push(d as u64);
+        }
+    }
+}
+
+/// The BJData chunk element of one tile's bytes (planes after one another):
+/// a constant tile as a number when `o.chunk_constants`, else the tiles'
+/// compressed bytes as a typed 1-D array (C++ `api.cpp`'s `chunk_element`).
+fn chunk_element(
+    d: &Impl,
+    tile: &[u8],
+    es: usize,
+    planes: usize,
+    o: &EncodeOptions,
+) -> Result<Vec<u8>> {
+    let n = tile.len();
+    let mut e = Vec::new();
+
+    if o.chunk_constants && n >= es {
+        let pb = n / planes;
+        let mut same = true;
+
+        let mut k = es;
+
+        while same && k < pb {
+            same = tile[k..k + es] == tile[..es];
+            k += es;
+        }
+
+        let mut v = 0.0f64;
+
+        if same {
+            same = tile[pb..].iter().all(|&b| b == 0);
+        }
+
+        if same {
+            let mut one = [0u8; 8];
+            ndops::convert(&tile[..es], d.dt, &mut one, DType::Double, 1);
+            v = f64::from_le_bytes(one);
+            let mut back = [0u8; 16];
+            ndops::convert(&one, DType::Double, &mut back, d.dt, 1);
+            same = back[..es] == tile[..es] || v.is_nan();
+        }
+
+        if same {
+            e.push(b'D');
+            e.extend_from_slice(&v.to_le_bytes());
+            return Ok(e);
+        }
+    }
+
+    let mut src = tile;
+    let sh;
+
+    if d.shuffle > 1 && n.is_multiple_of(d.shuffle) {
+        let mut s = vec![0u8; n];
+        shuffle::shuffle_bytes(&tile[..n], &mut s, n / d.shuffle, d.shuffle);
+        sh = s;
+        src = &sh;
+    }
+
+    let z = zmat::compress(
+        &d.method,
+        src,
+        if o.level > 0 { o.level } else { d.level },
+        &zmat::Options::default(),
+    )?;
+    let len = z.len() as u64;
+    e.extend_from_slice(b"[$U#L");
+
+    for b in 0..8 {
+        e.push(((len >> (8 * b)) & 0xFF) as u8);
+    }
+
+    e.extend_from_slice(&z);
+    Ok(e)
+}
+
+/// The same element with the smallest count it can have (for a slot too small
+/// for `#L`) (C++ `api.cpp`'s `compact_element`).
+fn compact_element(e: &[u8]) -> Vec<u8> {
+    if e.len() < 13 || &e[..5] != b"[$U#L" {
+        return e.to_vec();
+    }
+
+    let len = (e.len() - 13) as u64;
+    let mut h = b"[$U#".to_vec();
+
+    if len <= 255 {
+        h.push(b'U');
+        h.push(len as u8);
+    } else if len <= 65535 {
+        h.push(b'u');
+        h.push((len & 0xFF) as u8);
+        h.push(((len >> 8) & 0xFF) as u8);
+    } else if len <= 4294967295 {
+        h.push(b'm');
+
+        for b in 0..4 {
+            h.push(((len >> (8 * b)) & 0xFF) as u8);
+        }
+    } else {
+        return e.to_vec();
+    }
+
+    h.extend_from_slice(&e[13..]);
+    h
+}
+
+/// Where a tile's new element goes (C++ `write_tiles`'s `Job::where`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Where {
+    /// its slot in the chunk list
+    Slot,
+    /// the record a stub in its slot names
+    Record,
+    /// a new record after the document, a stub in the slot
+    NewRecord,
+}
+
+/// One tile's job (C++ `write_tiles`'s `Job`).
+struct Job {
+    c: u64,
+    e: Vec<u8>,
+    /// the slot's start and size
+    slot_at: usize,
+    slot: usize,
+    /// where `e` is written, and the bytes there
+    at: usize,
+    room: usize,
+    where_: Where,
+    same: bool,
+}
+
+impl ChunkedArray {
+    /// Read the region `[lo, hi)` (0-based, in `_ArraySize_` coordinates): only
+    /// the chunks the region meets are parsed and decompressed, the values an
+    /// update moved after the document read through their records
+    /// (C++ `ChunkedArray::read`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::bad`](crate::error::Error) when the array is not open, the
+    /// region is outside it, or a chunk is damaged; as [`jdata::decode_region`]
+    /// when a chunk does not decode.
+    pub fn read(&self, lo: &[u64], hi: &[u64]) -> Result<Value> {
+        let d = self
+            .d
+            .as_ref()
+            .ok_or_else(|| Error::bad("jdai: the chunked array is not open"))?;
+
+        let fetch = |c: u64| -> Result<Value> {
+            if c as usize >= d.off.len() {
+                return Err(Error::bad(
+                    "jdata: the number of chunks does not match _ArrayChunks_",
+                ));
+            }
+
+            let mut at = d.z0 + d.off[c as usize] as usize;
+
+            while at < d.z1 && d.p[at] == b'N' {
+                at += 1;
+            }
+
+            let (el, _) = bjdata::parse_at(&d.p[at..d.z1], &d.lo.binary)?;
+
+            if let Some(k) = replace::stub_ref(&el)? {
+                let here = mmap::mmap_item(&d.zpath, c);
+                match replace::replacement(Format::Bjdata, &d.p, &d.roots, k, &here, &d.lo) {
+                    Some(r) => Ok(r),
+                    None => Err(Error::bad(format!(
+                        "jdata: the _DataReplace_ at {here} names no record replacing it"
+                    ))),
+                }
+            } else {
+                Ok(el)
+            }
+        };
+
+        jdata::decode_region(&d.annot, lo, hi, &d.lo.jdata, Some(&fetch))?
+            .ok_or_else(|| Error::bad("jdai: not an array stored in N-D tiles"))
+    }
+
+    /// Rewrite the tiles of a box of whole tiles in place: `box` (in
+    /// `_ArraySize_` coordinates, its dimensions the box's) holds the new
+    /// values from `blo`. Each tile is compressed as stored and written into
+    /// its slot (its old chunk and the slack after it), the rest of the slot
+    /// filled with no-ops; tiles whose chunk is unchanged are not written. A
+    /// new chunk that does not fit its slot is appended after the document as a
+    /// replacement record (JData `_DataReplace_`), its slot holding a stub that
+    /// names it; nothing is written, and `false` returned, when not even the
+    /// stub fits a slot. The index does not change, and the table only its
+    /// `ReferenceFileBytes`. The file is written; reopen before reading again.
+    /// `written`: the number of chunks written (C++ `ChunkedArray::write_tiles`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::bad`](crate::error::Error) when the array is not open or the box
+    /// is not made of whole tiles; [`Error::Io`](crate::error::Error) when the
+    /// file cannot be written; as [`zmat::compress`] when a tile does not
+    /// compress.
+    pub fn write_tiles(
+        &mut self,
+        blo: &[u64],
+        box0: &NdArray,
+        o: &EncodeOptions,
+    ) -> Result<(bool, usize)> {
+        let Some(d) = self.d.as_ref() else {
+            return Err(Error::bad("jdai: the chunked array is not open"));
+        };
+
+        let r = tiles_write(d, blo, box0, o)?;
+
+        if r.0 {
+            self.d = None; // the file no longer matches what was read
+        }
+
+        Ok(r)
+    }
+}
+
+/// The body of [`ChunkedArray::write_tiles`] (C++ `ChunkedArray::write_tiles`):
+/// the box's tiles become chunk elements, each written into its slot (or a
+/// record, or a new record behind a stub), the records first, then the chunks
+/// and stubs in their places, then the table.
+fn tiles_write(d: &Impl, blo: &[u64], box0: &NdArray, o: &EncodeOptions) -> Result<(bool, usize)> {
+    if d.big
+        || d.method.is_empty()
+        || d.method.contains(',')
+        || box0.complex != d.cpx
+        || box0.dtype != d.dt
+        || blo.len() != d.size.len()
+        || box0.dims.len() != d.size.len()
+    {
+        return Ok((false, 0));
+    }
+
+    let nd = d.size.len();
+
+    for ((&sz, &bl), (&dim, &cs)) in d
+        .size
+        .iter()
+        .zip(blo.iter())
+        .zip(box0.dims.iter().zip(d.cs.iter()))
+    {
+        let e = sz.min(bl + dim);
+
+        if !bl.is_multiple_of(cs) || bl + dim != e || (e != sz && !dim.is_multiple_of(cs)) {
+            return Err(Error::bad("jdai: write_tiles needs a box of whole tiles"));
+        }
+    }
+
+    // the box in the stored element type and order, its planes one after
+    // another
+    let mut box1 = box0.clone();
+    let want = if d.colmajor {
+        Order::ColMajor
+    } else {
+        Order::RowMajor
+    };
+
+    if !box1.order_free() && box1.order != want {
+        box1 = box1.to_order(want);
+    }
+
+    let es = d.dt.size();
+    let planes = if d.cpx { 2 } else { 1 };
+    let bn = box1.numel();
+    let mut src: &[u8] = box1.bytes();
+    let pl;
+
+    if d.cpx {
+        let mut re = vec![0u8; bn * es];
+        let mut im = vec![0u8; bn * es];
+        ndops::split_complex(box1.bytes(), &mut re, &mut im, bn, es);
+        pl = [re, im].concat();
+        src = &pl;
+    }
+
+    let mut full = d.size.clone();
+    let mut cs = d.cs.clone();
+    let mut bdims = box1.dims.clone();
+    let mut b0 = blo.to_vec();
+
+    if d.colmajor {
+        full.reverse();
+        cs.reverse();
+        bdims.reverse();
+        b0.reverse();
+    }
+
+    let g = Grid::new(&full, &cs, es, planes)?;
+    let gb = Grid::new(&bdims, &cs, es, planes)?;
+
+    if d.off.len() != g.ntiles {
+        return Ok((false, 0));
+    }
+
+    // each tile of the box: its new chunk element, and where it goes: its
+    // slot; or, for a chunk moved by an earlier update, its record; or a new
+    // record after the document, with a stub in the slot
+    let mut jobs: Vec<Job> = Vec::with_capacity(gb.ntiles);
+
+    for t in 0..gb.ntiles {
+        let (o0, _ext) = gb.tile(t as u64);
+        let mut c = 0u64;
+
+        for k in 0..nd {
+            c = c * g.count[k] + (o0[k] + b0[k]) / cs[k];
+        }
+
+        let mut tile = vec![0u8; gb.tile_numel(t as u64) as usize * es * planes];
+        gb.gather(t as u64, src, &mut tile);
+        let e = chunk_element(d, &tile, es, planes, o)?;
+        let slot_at = d.z0 + d.off[c as usize] as usize;
+        let slot = (if c + 1 < d.off.len() as u64 {
+            d.off[(c + 1) as usize]
+        } else {
+            d.end
+        }) as usize
+            - d.off[c as usize] as usize;
+        let mut at = slot_at;
+        let mut room = slot;
+        let mut where_ = Where::Slot;
+
+        // the chunk there now: a stub names the record holding it
+        let q = skip_noops(&d.p, slot_at, slot_at + slot);
+        let mut k = 0u64;
+        let mut stub = false;
+
+        if q < slot_at + slot && *d.p.get(q).unwrap_or(&b'N') == b'{' {
+            if let Ok((v, _)) = bjdata::parse_at(&d.p[q..slot_at + slot], &d.lo.binary) {
+                k = replace::stub_ref(&v)?.unwrap_or(0);
+                stub = true;
+            }
+        }
+
+        if stub {
+            let pre = replace::record_prefix(&mmap::mmap_item(&d.zpath, c), false);
+
+            if k == 0 || k as usize > d.roots.span.len() {
+                return Err(Error::bad(format!(
+                    "jdata: a _DataReplace_ in {} names no record",
+                    d.zpath
+                )));
+            }
+
+            let (rs, re) = d.roots.span[k as usize - 1];
+
+            if re - rs < pre.len() + 1
+                || &d.p[rs..rs + pre.len()] != pre.as_slice()
+                || d.p[re - 1] != b'}'
+            {
+                return Err(Error::bad(format!(
+                    "jdata: the record a _DataReplace_ in {} names does not replace it",
+                    d.zpath
+                )));
+            }
+
+            at = rs + pre.len();
+            room = re - 1 - at;
+            where_ = Where::Record;
+        }
+
+        let mut e = e;
+
+        if e.len() > room {
+            e = compact_element(&e);
+        }
+
+        if e.len() > room {
+            where_ = Where::NewRecord; // moved out: a new record, a stub in the slot
+        }
+
+        let same = where_ != Where::NewRecord
+            && d.p.len() >= at + e.len()
+            && &d.p[at..at + e.len()] == e.as_slice()
+            && (e.len() == room || *d.p.get(at + e.len()).unwrap_or(&b'N') == b'N');
+
+        jobs.push(Job {
+            c,
+            e,
+            slot_at,
+            slot,
+            at,
+            room,
+            where_,
+            same,
+        });
+    }
+
+    // the new records, numbered after the roots there are; their stubs must
+    // fit the slots
+    let mut next = d.roots.span.len() as u64;
+    let mut tail: Vec<u8> = Vec::new();
+    let mut stubs: Vec<(usize, Vec<u8>)> = Vec::new();
+
+    for (t, j) in jobs.iter().enumerate() {
+        if j.where_ != Where::NewRecord {
+            continue;
+        }
+
+        next += 1;
+        let stub = replace::stub_bytes(next, false);
+
+        if stub.len() > j.slot {
+            return Ok((false, 0)); // no room even for a stub: nothing written
+        }
+
+        tail.extend_from_slice(&replace::record_prefix(
+            &mmap::mmap_item(&d.zpath, j.c),
+            false,
+        ));
+        tail.extend_from_slice(&j.e);
+        tail.extend(std::iter::repeat_n(b'N', (64).max(j.e.len() / 16))); // room to grow in its record
+        tail.push(b'}');
+        stubs.push((t, stub));
+    }
+
+    // the table: the file's new size (its numbers are of fixed width, so it
+    // keeps its size)
+    let mut tb: Vec<u8> = Vec::new();
+
+    if !tail.is_empty() {
+        let mut nt = d.table.clone();
+
+        for m in nt.meta.iter_mut() {
+            if m.0 == "ReferenceFileBytes" {
+                m.1 = Value::uinteger(d.p.len() as u64 + tail.len() as u64, DType::UInt64);
+            }
+        }
+
+        tb = mmap::table_bytes(&nt, false)?;
+
+        if tb.len() != d.tsize {
+            return Ok((false, 0));
+        }
+    }
+
+    // the file with the records, the chunks and stubs, and the table in place
+    let mut out = d.p.clone();
+
+    if !tail.is_empty() {
+        out.extend_from_slice(&tail);
+    }
+
+    let mut w = 0;
+
+    for j in jobs.iter() {
+        if j.where_ == Where::NewRecord || j.same {
+            continue;
+        }
+
+        let mut b = j.e.clone();
+        b.extend(std::iter::repeat_n(b'N', j.room - j.e.len()));
+
+        if out.len() < j.at + b.len() {
+            out.resize(j.at + b.len(), b'N');
+        }
+
+        out[j.at..j.at + b.len()].copy_from_slice(&b);
+        w += 1;
+    }
+
+    for (t, stub) in stubs.iter() {
+        let j = &jobs[*t];
+        let mut b = stub.clone();
+        b.extend(std::iter::repeat_n(b'N', j.slot - b.len()));
+
+        if out.len() < j.slot_at + b.len() {
+            out.resize(j.slot_at + b.len(), b'N');
+        }
+
+        out[j.slot_at..j.slot_at + b.len()].copy_from_slice(&b);
+        w += 1;
+    }
+
+    if !tb.is_empty() {
+        if out.len() < d.tstart + tb.len() {
+            out.resize(d.tstart + tb.len(), b'N');
+        }
+
+        out[d.tstart..d.tstart + tb.len()].copy_from_slice(&tb);
+    }
+
+    std::fs::write(&d.path, &out)?;
+    Ok((true, w))
 }
 
 #[cfg(test)]

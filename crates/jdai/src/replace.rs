@@ -219,7 +219,7 @@ fn parse_one(f: Format, p: &[u8], at: usize, o: &LoadOptions) -> Option<(Value, 
 
 /// The value of record `k` when it replaces `path`; `None` when there is none
 /// (C++ `api.cpp`'s `replacement`).
-fn replacement(
+pub(crate) fn replacement(
     f: Format,
     p: &[u8],
     roots: &Roots,

@@ -12,10 +12,12 @@
 // build. Each golden is the exact bytes a save writes: the table (when one
 // is written) and the document together.
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <string>
+#include <vector>
 
 #include "jdai/jdai.hpp"
 
@@ -253,6 +255,108 @@ int main(int argc, char** argv) {
         jdai::update(path, "count", jdai::Value(std::string(100, 'y')));
         write_file(dir + "/upd_too_small" + suffix, read_file(path));
 
+        std::remove(path.c_str());
+    }
+
+    // the tile goldens: the chunked_arrays flow of C++ test_more.cpp (minus
+    // its repack and moved_fraction parts), over a 32x32x16 single volume in
+    // 16x16x8 zlib tiles with an index and slack; the Rust test replays the
+    // steps over the same file bytes
+    {
+        jdai::NDArray a = jdai::NDArray::make(jdai::DType::Single, {32, 32, 16});
+        float* pa = a.mutable_data<float>();
+        const size_t half = a.numel() / 2;
+
+        for (size_t k = 0; k < half; ++k) {
+            pa[k] = static_cast<float>(std::sin(0.01 * static_cast<double>(k)));
+        }
+
+        jdai::Value doc = jdai::Value::object();
+        doc["vol"] = a;
+        doc["note"] = std::string("tiles");
+        jdai::SaveOptions so;
+        so.jdata.compression = "zlib";
+        so.jdata.compress_min = 0;
+        so.jdata.chunks = {16, 16, 8};
+        so.jdata.chunk_index = true;
+        so.binary.chunk_slack = 4;
+        const std::string path = dir + "/t.pmat";
+        jdai::save(path, doc, so);
+        write_file(dir + "/tiles_bj", read_file(path));
+
+        jdai::ChunkedArray ca;
+
+        if (!ca.open(path, "vol")) {
+            std::fprintf(stderr, "the tiles did not open\n");
+            return 1;
+        }
+
+        std::vector<std::uint64_t> blo, bhi;
+        ca.tile_box({3, 20, 9}, {5, 21, 10}, blo, bhi);
+        jdai::Value box = ca.read(blo, bhi);
+        jdai::NDArray nb = box.nd().to_order(jdai::Order::RowMajor);
+        nb.buf = jdai::allocate_bytes(nb.nbytes());
+
+        for (size_t k = 0; k < nb.numel(); ++k) {
+            nb.mutable_data<float>()[k] = 2.5f;
+        }
+
+        jdai::EncodeOptions eo;
+        ca.layout(eo);
+        jdai::EncodeOptions ec = eo;
+        ec.chunk_constants = true;
+        std::size_t written = 0;
+
+        if (!ca.write_tiles(blo, nb, ec, &written)) {
+            std::fprintf(stderr, "the constant tile did not write\n");
+            return 1;
+        }
+
+        write_file(dir + "/tiles_const_bj", read_file(path));
+
+        // noise does not fit the slot of a tile of zeros: the chunk moves
+        // after the document as a replacement record
+        jdai::ChunkedArray third;
+
+        if (!third.open(path, "vol")) {
+            std::fprintf(stderr, "the tiles did not reopen\n");
+            return 1;
+        }
+
+        jdai::NDArray noise = nb;
+        noise.buf = jdai::allocate_bytes(nb.nbytes());
+        std::uint32_t s = 12345;
+
+        for (size_t k = 0; k < noise.numel(); ++k) {
+            s = s * 1664525u + 1013904223u;
+            noise.mutable_data<float>()[k] = static_cast<float>(s) * 1e-9f;
+        }
+
+        const std::vector<std::uint64_t> b2lo = {16, 0, 0};
+
+        if (!third.write_tiles(b2lo, noise, eo, &written)) {
+            std::fprintf(stderr, "the noise tile did not write\n");
+            return 1;
+        }
+
+        write_file(dir + "/tiles_noise_bj", read_file(path));
+
+        // rewritten in its record, which has room to grow
+        jdai::ChunkedArray moved;
+
+        if (!moved.open(path, "vol")) {
+            std::fprintf(stderr, "the tiles did not reopen again\n");
+            return 1;
+        }
+
+        noise.mutable_data<float>()[0] = 1.0f;
+
+        if (!moved.write_tiles(b2lo, noise, eo, &written)) {
+            std::fprintf(stderr, "the record rewrite did not write\n");
+            return 1;
+        }
+
+        write_file(dir + "/tiles_record_bj", read_file(path));
         std::remove(path.c_str());
     }
 

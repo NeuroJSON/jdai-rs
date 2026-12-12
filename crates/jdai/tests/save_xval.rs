@@ -368,3 +368,131 @@ fn the_updates_match_the_bytes_the_cpp_writes() {
         assert!(back.get("img").unwrap().is_ndarray());
     }
 }
+
+#[test]
+fn the_tiles_match_the_bytes_the_cpp_writes() {
+    // the chunked_arrays flow of C++ test_more.cpp (minus its repack and
+    // moved_fraction parts): the file the probe saved, the region read, and
+    // the tile writes — a constant tile that fits its slot, a noise tile that
+    // does not and moves after the document behind a _DataReplace_ stub, and
+    // the rewrite in that record. Every step must be the bytes the C++ wrote.
+    let dir = std::env::temp_dir().join(format!("jdai-tiles-xval-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("t.pmat");
+    let p = p.to_str().unwrap();
+
+    std::fs::write(p, golden("tiles_bj")).unwrap();
+
+    let mut ca = jdai::chunks::ChunkedArray::default();
+    assert!(ca.open(p, "vol", &LoadOptions::default()).unwrap());
+    assert_eq!(ca.size(), &[32, 32, 16]);
+    assert!(ca.indexed());
+    let eo = ca.layout();
+    assert_eq!(eo.compression, "zlib");
+    assert_eq!(eo.chunks, vec![16, 16, 8]);
+    assert!(eo.chunk_index);
+
+    let (blo, bhi) = ca.tile_box(&[3, 20, 9], &[5, 21, 10]);
+    assert_eq!(blo, vec![0, 16, 8]);
+    assert_eq!(bhi, vec![16, 32, 16]);
+
+    // the region read is the whole read's tile
+    let boxv = ca.read(&blo, &bhi).unwrap();
+    assert!(boxv.is_ndarray());
+    let boxv = boxv.as_ndarray().unwrap();
+    assert_eq!(boxv.dims, vec![16, 16, 8]);
+    let whole = jdai::api::load_bytes(&golden("tiles_bj"), &LoadOptions::default()).unwrap();
+    let vol = whole.get("vol").unwrap().as_ndarray().unwrap();
+
+    for i in 0..16u64 {
+        for j in 0..16u64 {
+            for k in 0..8u64 {
+                let at = (((i * 32 + j + 16) * 16 + k + 8) * 4) as usize;
+                let bt = (((i * 16 + j) * 8 + k) * 4) as usize;
+                assert_eq!(
+                    &boxv.bytes()[bt..bt + 4],
+                    &vol.bytes()[at..at + 4],
+                    "the region matches the whole"
+                );
+            }
+        }
+    }
+
+    // a tile of one value: it fits its slot, the file the same size
+    let mut nb = boxv.to_order(Order::RowMajor);
+
+    for chunk in nb.bytes_mut().chunks_exact_mut(4) {
+        chunk.copy_from_slice(&2.5f32.to_le_bytes());
+    }
+
+    let mut ec = eo.clone();
+    ec.chunk_constants = true;
+    let (ok, written) = ca.write_tiles(&blo, &nb, &ec).unwrap();
+    assert!(ok && written == 1);
+    assert_eq!(std::fs::read(p).unwrap(), golden("tiles_const_bj"));
+
+    let mut again = jdai::chunks::ChunkedArray::default();
+    assert!(again.open(p, "vol", &LoadOptions::default()).unwrap());
+    let back = again.read(&blo, &bhi).unwrap();
+    assert_eq!(
+        back.as_ndarray().unwrap().bytes()[400..404],
+        2.5f32.to_le_bytes()
+    );
+    let all = jdai::api::load(p, &LoadOptions::default()).unwrap();
+    let at = 264 * 4; // the volume's element (0, 16, 8)
+    assert_eq!(
+        all.get("vol").unwrap().as_ndarray().unwrap().bytes()[at..at + 4],
+        2.5f32.to_le_bytes()
+    );
+
+    // the same values again: nothing to write
+    let (ok, written) = again.write_tiles(&blo, &nb, &ec).unwrap();
+    assert!(ok && written == 0);
+
+    // noise does not fit the slot of a tile of zeros: the chunk moves after
+    // the document as a replacement record, its slot holding a stub
+    let mut noise = NdArray::make(DType::Single, &[16, 16, 8], Order::RowMajor, false).unwrap();
+    let mut s = 12345u32;
+
+    for chunk in noise.bytes_mut().chunks_exact_mut(4) {
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+        chunk.copy_from_slice(&((s as f32) * 1e-9f32).to_le_bytes());
+    }
+
+    let mut third = jdai::chunks::ChunkedArray::default();
+    assert!(third.open(p, "vol", &LoadOptions::default()).unwrap());
+    let b2lo = [16, 0, 0];
+    let (ok, written) = third.write_tiles(&b2lo, &noise, &eo).unwrap();
+    assert!(ok && written == 1);
+    assert_eq!(std::fs::read(p).unwrap(), golden("tiles_noise_bj"));
+
+    let all = jdai::api::load(p, &LoadOptions::default()).unwrap();
+    let at2 = 8192 * 4; // the volume's element (16, 0, 0)
+    assert_eq!(
+        all.get("vol").unwrap().as_ndarray().unwrap().bytes()[at2..at2 + 4],
+        noise.bytes()[..4]
+    );
+
+    // read through the moved chunk
+    let mut moved = jdai::chunks::ChunkedArray::default();
+    assert!(moved.open(p, "vol", &LoadOptions::default()).unwrap());
+    let back = moved.read(&b2lo, &[32, 16, 8]).unwrap();
+    assert_eq!(
+        back.as_ndarray().unwrap().bytes()[20..24],
+        noise.bytes()[20..24]
+    );
+
+    // rewritten: in its record, which has room to grow
+    let mut noise1 = noise.clone();
+    noise1.bytes_mut()[..4].copy_from_slice(&1.0f32.to_le_bytes());
+    let (ok, written) = moved.write_tiles(&b2lo, &noise1, &eo).unwrap();
+    assert!(ok && written == 1);
+    assert_eq!(std::fs::read(p).unwrap(), golden("tiles_record_bj"));
+    let all = jdai::api::load(p, &LoadOptions::default()).unwrap();
+    assert_eq!(
+        all.get("vol").unwrap().as_ndarray().unwrap().bytes()[at2..at2 + 4],
+        1.0f32.to_le_bytes()
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

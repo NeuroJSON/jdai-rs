@@ -55,3 +55,18 @@ the file bytes after each step, `_bj` for the `.pmat` (BJData) run and
 - `upd_added` — `added` ← 5: not listed, the file written again with it
 - `upd_too_small` — `count` ← 100 `y`: no room even for the stub, written
   again
+
+The tile sequence the probe runs (C++ `test_more.cpp`'s `chunked_arrays`,
+minus its repack and moved_fraction parts) must stay in step with
+`the_tiles_match_the_bytes_the_cpp_writes` in `save_xval.rs`: a 32x32x16
+single volume in 16x16x8 zlib tiles with an index and slack. The goldens are
+the file bytes after each step:
+
+- `tiles_bj` — the saved file: the volume, its chunks' places in the
+  `_ArrayChunkIndex_`, the chunks with their no-op slack
+- `tiles_const_bj` — one tile ← 2.5 (a constant chunk): written in its
+  slot, the file the same size
+- `tiles_noise_bj` — another tile ← noise: does not fit its slot, moves
+  after the document as a replacement record, its slot holding a stub
+- `tiles_record_bj` — the moved tile rewritten with its first value 1.0:
+  in its record, which has room to grow
