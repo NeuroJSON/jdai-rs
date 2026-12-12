@@ -321,6 +321,8 @@ fn save_options(p: *const jdai_save_options) -> SaveOptions {
     };
     o.json.float_digits = c.float_digits;
     o.binary.align = if c.align > 0 { c.align as usize } else { 0 };
+    // as the JData class saves: lists stay lists (a typed array is already an NDArray)
+    o.binary.typed_list_min = 0;
     o
 }
 
@@ -999,6 +1001,7 @@ pub unsafe extern "C" fn jdai_dumps(v: *const jdai_value, indent: c_int) -> *mut
                 } else {
                     " ".repeat(indent as usize)
                 },
+                float_point: true, // 1.0, not 1: a double reads back as a double
                 ..Default::default()
             };
             json::dump(v, &o)
@@ -1019,7 +1022,13 @@ pub unsafe extern "C" fn jdai_dumps(v: *const jdai_value, indent: c_int) -> *mut
 pub unsafe extern "C" fn jdai_to_bjdata(v: *const jdai_value, n: *mut usize) -> *mut u8 {
     let r = guard(Vec::new(), || match borrow(v) {
         Some(v) => {
-            let so = SaveOptions::default();
+            let so = SaveOptions {
+                format: Format::Bjdata,
+                ..Default::default()
+            };
+            // lists stay lists, as the JData class's to_bjdata does
+            let mut so = so;
+            so.binary.typed_list_min = 0;
             api::save_bytes(v, &so)
         }
         None => Err(Error::bad("no value")),
@@ -1039,7 +1048,10 @@ pub unsafe extern "C" fn jdai_from_bjdata(data: *const u8, n: usize) -> *mut jda
     } else {
         slice::from_raw_parts(data, n)
     };
-    let o = LoadOptions::default();
+    let o = LoadOptions {
+        format: Format::Bjdata,
+        ..Default::default()
+    };
     guard(ptr::null_mut(), || api::load_bytes(bytes, &o).map(own))
 }
 
@@ -1195,3 +1207,148 @@ pub extern "C" fn jdai_object_find(v: *const jdai_value, key: *const c_char) -> 
         None => Err(Error::bad("no value")),
     })
 }
+
+// ----------------------------------------------------------------------
+// JData: the C interface as one struct (jdai.h's jdai_api), so calls read like
+// the other languages' (JData.load(path), JData.get(v, "$.a.b"), ...). The field
+// order and signatures match the header exactly; `repr(C)` keeps the layout.
+// ----------------------------------------------------------------------
+
+/// A dtype that is an N-D array's element type, or a number's.
+extern "C" fn value_dtype(v: *const jdai_value) -> c_int {
+    if jdai_kind_of(v) == 6 {
+        jdai_nd_dtype(v)
+    } else {
+        jdai_number_dtype(v)
+    }
+}
+
+/// The C interface as one constant struct. Members are only ever added at the end, so
+/// a program built with an older `jdai.h` keeps working.
+#[repr(C)]
+pub struct jdai_api {
+    pub version: Option<unsafe extern "C" fn() -> *const c_char>,
+    pub error: Option<unsafe extern "C" fn() -> *const c_char>,
+    pub load: Option<unsafe extern "C" fn(*const c_char) -> *mut jdai_value>,
+    pub save: Option<unsafe extern "C" fn(*const c_char, *const jdai_value) -> c_int>,
+    pub save_with: Option<
+        unsafe extern "C" fn(*const c_char, *const jdai_value, *const jdai_save_options) -> c_int,
+    >,
+    pub options: Option<unsafe extern "C" fn() -> jdai_save_options>,
+    pub load_with: Option<unsafe extern "C" fn(*const c_char, c_int, c_int) -> *mut jdai_value>,
+    pub parse: Option<unsafe extern "C" fn(*const c_char) -> *mut jdai_value>,
+    pub dumps: Option<unsafe extern "C" fn(*const jdai_value, c_int) -> *mut c_char>,
+    pub to_bjdata: Option<unsafe extern "C" fn(*const jdai_value, *mut usize) -> *mut u8>,
+    pub from_bjdata: Option<unsafe extern "C" fn(*const u8, usize) -> *mut jdai_value>,
+    pub load_buffer:
+        Option<unsafe extern "C" fn(*const u8, usize, c_int, c_int) -> *mut jdai_value>,
+    pub save_buffer: Option<
+        unsafe extern "C" fn(*const jdai_value, *const jdai_save_options, *mut usize) -> *mut u8,
+    >,
+    pub release_buffer: Option<unsafe extern "C" fn(*mut u8)>,
+    pub release: Option<unsafe extern "C" fn(*mut jdai_value)>,
+    pub copy: Option<unsafe extern "C" fn(*const jdai_value) -> *mut jdai_value>,
+    pub equal: Option<unsafe extern "C" fn(*const jdai_value, *const jdai_value) -> c_int>,
+    pub kind: Option<unsafe extern "C" fn(*const jdai_value) -> c_int>,
+    pub size: Option<unsafe extern "C" fn(*const jdai_value) -> usize>,
+    pub get: Option<unsafe extern "C" fn(*const jdai_value, *const c_char) -> *const jdai_value>,
+    pub item: Option<unsafe extern "C" fn(*const jdai_value, usize) -> *const jdai_value>,
+    pub key: Option<unsafe extern "C" fn(*const jdai_value, usize, *mut usize) -> *const c_char>,
+    pub value: Option<unsafe extern "C" fn(*const jdai_value, usize) -> *const jdai_value>,
+    pub as_number: Option<unsafe extern "C" fn(*const jdai_value) -> f64>,
+    pub as_int64: Option<unsafe extern "C" fn(*const jdai_value) -> i64>,
+    pub as_uint64: Option<unsafe extern "C" fn(*const jdai_value) -> u64>,
+    pub as_bool: Option<unsafe extern "C" fn(*const jdai_value) -> c_int>,
+    pub as_string: Option<unsafe extern "C" fn(*const jdai_value, *mut usize) -> *const c_char>,
+    pub dtype: Option<unsafe extern "C" fn(*const jdai_value) -> c_int>,
+    pub ndim: Option<unsafe extern "C" fn(*const jdai_value) -> usize>,
+    pub dims: Option<unsafe extern "C" fn(*const jdai_value, *mut u64)>,
+    pub order: Option<unsafe extern "C" fn(*const jdai_value) -> c_int>,
+    pub data: Option<unsafe extern "C" fn(*const jdai_value, *mut usize) -> *const u8>,
+    pub null: Option<unsafe extern "C" fn() -> *mut jdai_value>,
+    pub boolean: Option<unsafe extern "C" fn(c_int) -> *mut jdai_value>,
+    pub number: Option<unsafe extern "C" fn(f64) -> *mut jdai_value>,
+    pub integer: Option<unsafe extern "C" fn(i64) -> *mut jdai_value>,
+    pub unsigned_integer: Option<unsafe extern "C" fn(u64) -> *mut jdai_value>,
+    pub typed_number: Option<unsafe extern "C" fn(c_int, f64) -> *mut jdai_value>,
+    pub string: Option<unsafe extern "C" fn(*const c_char) -> *mut jdai_value>,
+    pub object: Option<unsafe extern "C" fn() -> *mut jdai_value>,
+    pub array: Option<unsafe extern "C" fn() -> *mut jdai_value>,
+    pub vector: Option<unsafe extern "C" fn(c_int, usize, *const u8) -> *mut jdai_value>,
+    pub matrix: Option<unsafe extern "C" fn(c_int, usize, usize, *const u8) -> *mut jdai_value>,
+    pub ndarray: Option<
+        unsafe extern "C" fn(c_int, usize, *const u64, c_int, c_int, *const u8) -> *mut jdai_value,
+    >,
+    pub set: Option<unsafe extern "C" fn(*mut jdai_value, *const c_char, *mut jdai_value) -> c_int>,
+    pub append: Option<unsafe extern "C" fn(*mut jdai_value, *mut jdai_value) -> c_int>,
+    pub mutable_data: Option<unsafe extern "C" fn(*mut jdai_value, *mut usize) -> *mut u8>,
+    pub compress: Option<
+        unsafe extern "C" fn(
+            *const c_char,
+            *const u8,
+            usize,
+            c_int,
+            *mut *mut u8,
+            *mut usize,
+        ) -> c_int,
+    >,
+    pub decompress: Option<
+        unsafe extern "C" fn(*const c_char, *const u8, usize, *mut *mut u8, *mut usize) -> c_int,
+    >,
+}
+
+/// `JData.load(path)`, `JData.get(v, "key")`, ... (C only; in C++ `jdai` is a
+/// namespace). A constant, so it lives for the life of the process.
+#[no_mangle]
+pub static JData: jdai_api = jdai_api {
+    version: Some(jdai_version),
+    error: Some(jdai_last_error),
+    load: Some(jdai_load),
+    save: Some(jdai_save),
+    save_with: Some(jdai_save_with),
+    options: Some(jdai_save_options_default),
+    load_with: Some(jdai_load_file),
+    parse: Some(jdai_parse),
+    dumps: Some(jdai_dumps),
+    to_bjdata: Some(jdai_to_bjdata),
+    from_bjdata: Some(jdai_from_bjdata),
+    load_buffer: Some(jdai_load_buffer),
+    save_buffer: Some(jdai_save_buffer),
+    release_buffer: Some(jdai_free_buffer),
+    release: Some(jdai_free),
+    copy: Some(jdai_copy),
+    equal: Some(jdai_equal),
+    kind: Some(jdai_kind_of),
+    size: Some(jdai_size),
+    get: Some(jdai_get),
+    item: Some(jdai_array_get),
+    key: Some(jdai_object_key),
+    value: Some(jdai_object_value),
+    as_number: Some(jdai_get_double),
+    as_int64: Some(jdai_get_int64),
+    as_uint64: Some(jdai_get_uint64),
+    as_bool: Some(jdai_get_bool),
+    as_string: Some(jdai_get_string),
+    dtype: Some(value_dtype),
+    ndim: Some(jdai_nd_ndim),
+    dims: Some(jdai_nd_dims),
+    order: Some(jdai_nd_order),
+    data: Some(jdai_nd_data),
+    null: Some(jdai_new_null),
+    boolean: Some(jdai_new_bool),
+    number: Some(jdai_new_double),
+    integer: Some(jdai_new_int64),
+    unsigned_integer: Some(jdai_new_uint64),
+    typed_number: Some(jdai_new_number),
+    string: Some(jdai_new_text),
+    object: Some(jdai_new_object),
+    array: Some(jdai_new_array),
+    vector: Some(jdai_new_vector),
+    matrix: Some(jdai_new_matrix),
+    ndarray: Some(jdai_new_ndarray),
+    set: Some(jdai_object_set),
+    append: Some(jdai_array_append),
+    mutable_data: Some(jdai_nd_mutable_data),
+    compress: Some(jdai_compress),
+    decompress: Some(jdai_decompress),
+};
