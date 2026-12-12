@@ -337,6 +337,32 @@ pub fn py_to_value(ob: &Bound<'_, PyAny>, py: Python<'_>) -> PyResult<Value> {
     from_py(ob, py, 0)
 }
 
+/// A dict key as jdai's member name, as JSON does and the C++ binding's
+/// `key()`: a str stays, a bool becomes "true"/"false", None "null", and an
+/// int or float Python's `str()` of it.
+fn key_to_string(ob: &Bound<'_, PyAny>) -> PyResult<String> {
+    if let Ok(s) = ob.downcast::<PyString>() {
+        return Ok(s.to_string_lossy().into_owned());
+    }
+
+    if let Ok(b) = ob.downcast::<pyo3::types::PyBool>() {
+        return Ok(if b.is_true() { "true" } else { "false" }.to_string());
+    }
+
+    if ob.is_none() {
+        return Ok("null".to_string());
+    }
+
+    if ob.downcast::<pyo3::types::PyInt>().is_ok() || ob.extract::<f64>().is_ok() {
+        return Ok(ob.str()?.to_str()?.to_string());
+    }
+
+    Err(pyo3::exceptions::PyTypeError::new_err(format!(
+        "dict keys must be str, int, float, bool or None, not {}",
+        ob.get_type().name()?.to_str()?
+    )))
+}
+
 fn from_py(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult<Value> {
     if depth > MAX_DEPTH {
         return Err(pyo3::exceptions::PyValueError::new_err(
@@ -353,9 +379,12 @@ fn from_py(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult<Valu
         return Ok(Value::Bool(b.is_true()));
     }
 
-    // str
+    // str. jdai stores text as UTF-8; a Python str holding a lone surrogate
+    // (bytes that were not UTF-8, which the C++ binding keeps via
+    // surrogateescape) has no UTF-8 form, so it goes in as the replacement
+    // character rather than failing the whole document.
     if let Ok(s) = ob.downcast::<PyString>() {
-        return Ok(Value::string(s.to_str()?));
+        return Ok(Value::string(s.to_string_lossy()));
     }
 
     // an Extension (our own class)
@@ -393,7 +422,7 @@ fn from_py(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult<Valu
     if let Ok(dict) = ob.downcast::<PyDict>() {
         let mut members = Vec::with_capacity(dict.len());
         for (k, val) in dict.iter() {
-            let key: String = k.extract()?;
+            let key = key_to_string(&k)?;
             members.push((key, from_py(&val, py, depth + 1)?));
         }
 

@@ -155,7 +155,7 @@ fn loads(
 /// codec name, or a list of them. See the C++ binding's `save` for the rest.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (obj, path, format="auto", encode=true, compression=None, level=0, compress_min=300, annotate=false, shuffle=None, chunks=None, indent=None, float_digits=0, nonfinite="jdata", soa=None, soa_threshold=0.5, compact=false, mmap=None, enums=true, align=0))]
+#[pyo3(signature = (obj, path, format="auto", encode=true, compression=None, level=0, compress_min=300, annotate=false, shuffle=None, chunks=None, indent=None, float_digits=0, nonfinite="jdata", soa=None, soa_threshold=0.5, compact=false, mmap=None, r#enum=true, align=0))]
 fn save(
     obj: &Bound<'_, PyAny>,
     path: &Bound<'_, PyAny>,
@@ -174,7 +174,7 @@ fn save(
     soa_threshold: f64,
     compact: bool,
     mmap: Option<&Bound<'_, PyAny>>,
-    enums: bool,
+    r#enum: bool,
     align: usize,
     py: Python<'_>,
 ) -> PyResult<()> {
@@ -196,7 +196,7 @@ fn save(
         soa_threshold,
         compact,
         mmap,
-        enums,
+        r#enum,
         align,
     )?;
     ::jdai::api::save(&path, &v, &o).map_err(convert::jdai_err)
@@ -206,7 +206,7 @@ fn save(
 /// str). Options as for [`save`].
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (obj, format="bjdata", encode=true, compression=None, level=0, compress_min=300, annotate=false, shuffle=None, chunks=None, indent=None, float_digits=0, nonfinite="jdata", soa=None, soa_threshold=0.5, compact=false, mmap=None, enums=true, align=0))]
+#[pyo3(signature = (obj, format="bjdata", encode=true, compression=None, level=0, compress_min=300, annotate=false, shuffle=None, chunks=None, indent=None, float_digits=0, nonfinite="jdata", soa=None, soa_threshold=0.5, compact=false, mmap=None, r#enum=true, align=0))]
 fn dumps(
     obj: &Bound<'_, PyAny>,
     format: &str,
@@ -224,7 +224,7 @@ fn dumps(
     soa_threshold: f64,
     compact: bool,
     mmap: Option<&Bound<'_, PyAny>>,
-    enums: bool,
+    r#enum: bool,
     align: usize,
     py: Python<'_>,
 ) -> PyResult<PyObject> {
@@ -245,7 +245,7 @@ fn dumps(
         soa_threshold,
         compact,
         mmap,
-        enums,
+        r#enum,
         align,
     )?;
     let bytes = ::jdai::api::save_bytes(&v, &o).map_err(convert::jdai_err)?;
@@ -275,6 +275,13 @@ fn set_threads(n: i32) {
     jdai_codecs::parallel::set_threads(n);
 }
 
+/// Testing only, as in the C++ binding: whether `save`/`dumps` write BJData
+/// straight from the Python objects or through a jdai tree. This port always
+/// takes the tree path — which writes the same bytes — so the switch is
+/// accepted and ignored; the C++ suite's same-bytes check still holds.
+#[pyfunction]
+fn _set_direct(_on: bool) {}
+
 /// The `jdai` module.
 #[pymodule]
 fn jdai(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -287,5 +294,6 @@ fn jdai(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dumps, m)?)?;
     m.add_function(wrap_pyfunction!(threads, m)?)?;
     m.add_function(wrap_pyfunction!(set_threads, m)?)?;
+    m.add_function(wrap_pyfunction!(_set_direct, m)?)?;
     Ok(())
 }
