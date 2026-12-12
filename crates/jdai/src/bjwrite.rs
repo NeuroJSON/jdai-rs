@@ -296,6 +296,10 @@ struct BjWriter<'a> {
     /// Where the pending `_ArrayChunkIndex_` entries are written (C++
     /// `BjWriter::index_at`).
     index_at: usize,
+    /// Leave a top-level array's payload out of `cur` (see
+    /// [`build_deferred`]): the caller writes it straight from the array's
+    /// memory, so a large array is copied to the file once, not twice.
+    defer_payload: bool,
 }
 
 impl<'a> BjWriter<'a> {
@@ -314,6 +318,7 @@ impl<'a> BjWriter<'a> {
             member,
             loc,
             index_at: 0,
+            defer_payload: false,
         }
     }
 
@@ -363,6 +368,13 @@ impl<'a> BjWriter<'a> {
     /// output is big-endian and an element is more than one byte (UBJSON), else
     /// copied as it lies.
     fn payload(&mut self, p: &[u8], es: usize) {
+        if self.defer_payload {
+            // build_deferred: the caller writes this payload straight from the
+            // array's memory (a large array reaches the file once, not twice),
+            // so it is left out of `cur` here.
+            return;
+        }
+
         if self.big && es > 1 {
             let start = self.cur.len();
             self.put_slice(p);
@@ -1798,6 +1810,35 @@ fn build<'a>(v: &Value, o: &'a WriteOptions) -> Result<BjWriter<'a>> {
     w.pad(w.payload_header(v));
     w.any(v)?;
     Ok(w)
+}
+
+/// Builds the document as [`build`] does, but leaves the top-level array's
+/// payload out of the buffer (the writer's `defer_payload`): what comes back
+/// holds the padding and the header only, and the caller writes the payload
+/// straight from the array's memory to the output (C++ `save_bjdata_prefixed`
+/// does the same, so a large array reaches the file once, not twice). The
+/// caller must have checked the value is a plain top-level array whose payload
+/// [`BjWriter::ndarray`] writes exactly once — any other shape would miss the
+/// deferred payload from the buffer.
+fn build_deferred<'a>(v: &Value, o: &'a WriteOptions) -> Result<BjWriter<'a>> {
+    let mut w = BjWriter::new(o, Vec::new(), None);
+    w.defer_payload = true;
+    w.pad(w.payload_header(v));
+    w.any(v)?;
+    Ok(w)
+}
+
+/// The document's bytes minus a top-level array's payload — the alignment
+/// padding and the header — for a caller that writes the payload straight from
+/// the array's memory to the file (C++ `save_bjdata_prefixed`), so a large
+/// array is copied once, not twice. The value must be a plain top-level array
+/// in the order it is written; see [`build_deferred`].
+///
+/// # Errors
+///
+/// As [`dump`].
+pub fn dump_header_only(v: &Value, o: &WriteOptions) -> Result<Vec<u8>> {
+    Ok(build_deferred(v, o)?.cur)
 }
 
 /// The bytes and the JSON-Mmap locators of a value (C++ `dump_bjdata` with

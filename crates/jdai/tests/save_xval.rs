@@ -577,3 +577,67 @@ fn the_repack_matches_the_bytes_the_cpp_writes() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn streaming_save_matches_bytes_path_for_top_level_arrays() {
+    // save() — whichever path it takes, the streaming one for a plain top-level
+    // array or the bytes one — must write the same bytes as save_bytes()
+    use jdai::api::{save, save_bytes, SaveOptions};
+    use jdai::dtype::DType;
+    use jdai::value::{NdArray, Order, Value};
+
+    let mut a = NdArray::make(DType::Int32, &[40, 50], Order::RowMajor, false).unwrap();
+
+    for (k, c) in a.bytes_mut().chunks_exact_mut(4).enumerate() {
+        c.copy_from_slice(&((k * 7919) as i32).to_le_bytes());
+    }
+
+    let v = Value::nd(a);
+    let dir = std::env::temp_dir().join(format!("jdai-stream-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("t.bjd");
+
+    let mut cases: Vec<(String, SaveOptions)> = Vec::new();
+    cases.push(("plain".into(), SaveOptions::default()));
+
+    let comp = SaveOptions {
+        jdata: jdai::jdata::EncodeOptions {
+            compression: "zstd".to_string(),
+            compress_min: 0,
+            ..jdai::jdata::EncodeOptions::default()
+        },
+        ..SaveOptions::default()
+    };
+    cases.push(("zstd".into(), comp));
+
+    cases.push((
+        "encode=false".into(),
+        SaveOptions {
+            encode: false,
+            ..SaveOptions::default()
+        },
+    ));
+    cases.push((
+        "annotate".into(),
+        SaveOptions {
+            jdata: jdai::jdata::EncodeOptions {
+                annotate: true,
+                ..jdai::jdata::EncodeOptions::default()
+            },
+            ..SaveOptions::default()
+        },
+    ));
+
+    for (name, o) in cases {
+        save(p.to_str().unwrap(), &v, &o).unwrap();
+        let streamed = std::fs::read(&p).unwrap();
+        let plain = save_bytes(&v, &o).unwrap();
+        assert_eq!(
+            streamed, plain,
+            "save() with {name} differs from save_bytes()"
+        );
+        std::fs::remove_file(&p).ok();
+    }
+
+    std::fs::remove_dir(&dir).ok();
+}

@@ -37,7 +37,7 @@ use crate::json::{self, JsonReadOptions, JsonWriteOptions, NonFinite};
 use crate::mmap::{self, MmapEntry, MmapTable};
 use crate::msgpack;
 use crate::replace;
-use crate::value::{Owner, Value};
+use crate::value::{Order, Owner, Value};
 use crate::yaml;
 
 /// The library's version (C++ `jdai::version`).
@@ -971,6 +971,43 @@ pub fn save(path: &str, v: &Value, o: &SaveOptions) -> Result<()> {
     } else {
         MmapMode::Off
     };
+
+    // A top-level native array's payload is written straight from the array's
+    // memory (C++ `save_bjdata_prefixed`): the header, then the payload, so a
+    // large array reaches the file once instead of being copied into a document
+    // buffer and written from there. Only the plain little-endian BJData case
+    // with no table and no JData transformation qualifies — compression or
+    // annotation would encode the array into something else, and the bytes path
+    // below writes that; anything else also takes the bytes path.
+    if so.format == Format::Bjdata
+        && so.mmap == MmapMode::Off
+        && !so.binary.ubjson
+        && !so.binary.compact
+    {
+        if let Ok(a) = v.as_ndarray() {
+            let in_order = a.order == Order::RowMajor
+                || a.order_free()
+                || (a.order == Order::ColMajor && so.binary.keep_order);
+            let j = &so.jdata;
+            // the bytes path runs `jdata::encode`, which leaves a plain array
+            // untouched only when nothing below asks for a transformation
+            let untransformed = !a.complex
+                && a.dtype != DType::Bool
+                && !(so.encode
+                    && (j.annotate
+                        || (j.annotate_nd && a.dims.len() > 2)
+                        || (!j.compression.is_empty() && a.numel() as u64 > j.compress_min)));
+
+            if in_order && untransformed && a.numel() > 0 {
+                let header = bjwrite::dump_header_only(v, &so.binary)?;
+                let mut f = std::fs::File::create(path).map_err(Error::Io)?;
+                std::io::Write::write_all(&mut f, &header).map_err(Error::Io)?;
+                std::io::Write::write_all(&mut f, a.bytes()).map_err(Error::Io)?;
+
+                return Ok(());
+            }
+        }
+    }
 
     std::fs::write(path, save_bytes(v, &so)?)?;
 
