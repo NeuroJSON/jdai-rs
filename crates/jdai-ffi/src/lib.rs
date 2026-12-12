@@ -23,6 +23,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::missing_safety_doc)]
 
+mod dlpack;
+
 use jdai::api::{self, Format, LoadOptions, SaveOptions};
 use jdai::dtype::DType;
 use jdai::error::Error;
@@ -52,7 +54,7 @@ thread_local! {
     static STR_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-fn set_error(msg: &str) {
+pub(crate) fn set_error(msg: &str) {
     let s = CString::new(msg)
         .unwrap_or_else(|_| CString::new("jdai: a string containing a NUL byte").unwrap());
     LAST_ERROR.with(|e| *e.borrow_mut() = s);
@@ -64,7 +66,7 @@ fn clear_error() {
 
 /// Run `f`, turning an `Err` into the thread's error and `failed` as the result — the
 /// C++ `guard`, where no exception may cross the boundary.
-fn guard<T, F>(failed: T, f: F) -> T
+pub(crate) fn guard<T, F>(failed: T, f: F) -> T
 where
     F: FnOnce() -> Result<T, Error>,
 {
@@ -82,7 +84,7 @@ where
 // dereferences it, so the two are ABI-compatible.
 type ValPtr = *mut Value;
 
-fn own(v: Value) -> *mut jdai_value {
+pub(crate) fn own(v: Value) -> *mut jdai_value {
     Box::into_raw(Box::new(v)) as *mut jdai_value
 }
 
@@ -96,7 +98,7 @@ fn take(p: *mut jdai_value) -> Option<Box<Value>> {
 }
 
 /// A borrowed `&Value` from a pointer C holds, or `None` when it is null.
-fn borrow<'a>(p: *const jdai_value) -> Option<&'a Value> {
+pub(crate) fn borrow<'a>(p: *const jdai_value) -> Option<&'a Value> {
     if p.is_null() {
         None
     } else {

@@ -19,15 +19,19 @@ pub enum Order {
 }
 
 /// What keeps a [`Buffer`]'s bytes alive (C++ `Buffer::owner`): an owned
-/// block, or a file mapped read-only — the zero-copy load path, where a
-/// buffer is a view into the mapping and the mapping outlives the file
-/// handle.
+/// block, a file mapped read-only — the zero-copy load path, where a buffer is
+/// a view into the mapping and the mapping outlives the file handle — or bytes
+/// another library owns, as a DLPack tensor's memory does.
 #[derive(Clone)]
 pub enum Owner {
     /// Bytes this process owns.
     Bytes(Arc<Vec<u8>>),
     /// A file mapped read-only; the mapping lives as long as any handle.
     Mmap(Arc<jdai_mmap::MappedFile>),
+    /// Bytes another library owns, shown through a foreign owner that runs its
+    /// callback when the last handle drops (C++ `Buffer::owner`, a
+    /// `shared_ptr<void>` with a custom deleter).
+    Foreign(Arc<jdai_mmap::ForeignOwner>),
 }
 
 impl Owner {
@@ -41,11 +45,17 @@ impl Owner {
         Owner::Mmap(Arc::new(file))
     }
 
+    /// An owner of bytes another library owns.
+    pub fn foreign(file: jdai_mmap::ForeignOwner) -> Owner {
+        Owner::Foreign(Arc::new(file))
+    }
+
     /// The bytes the owner keeps alive.
     pub fn bytes(&self) -> &[u8] {
         match self {
             Owner::Bytes(b) => b,
             Owner::Mmap(m) => m.as_bytes(),
+            Owner::Foreign(f) => f.as_bytes(),
         }
     }
 }
@@ -55,6 +65,7 @@ impl std::fmt::Debug for Owner {
         match self {
             Owner::Bytes(b) => f.debug_tuple("Bytes").field(&b.len()).finish(),
             Owner::Mmap(m) => f.debug_tuple("Mmap").field(&m.len()).finish(),
+            Owner::Foreign(fo) => f.debug_tuple("Foreign").field(&fo.len()).finish(),
         }
     }
 }
@@ -98,6 +109,13 @@ impl Buffer {
     /// A view of `len` bytes at `off` in `owner`, which keeps them alive.
     pub fn view(owner: Arc<Owner>, off: usize, len: usize) -> Buffer {
         Buffer::View { owner, off, len }
+    }
+
+    /// A view of all of `owner`'s bytes — the zero-copy import path, where the
+    /// owner is foreign memory (a DLPack tensor) that outlives the view.
+    pub fn foreign(owner: Arc<Owner>) -> Buffer {
+        let len = owner.bytes().len();
+        Buffer::View { owner, off: 0, len }
     }
 
     /// The bytes.
