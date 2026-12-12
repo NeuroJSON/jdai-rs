@@ -24,6 +24,7 @@ pub mod base64;
 pub mod checksums;
 pub mod labelac;
 pub mod lz4;
+pub mod lzma;
 pub mod parallel;
 pub mod shuffle;
 pub mod streams;
@@ -33,6 +34,7 @@ pub mod zstd;
 mod deflate;
 pub use deflate::{deflate_raw, inflate_raw, inflate_raw_consumed};
 pub use lz4::{lz4_compress, lz4_decompress, lz4_decompress_into};
+pub use lzma::{lzma_compress, lzma_decompress};
 pub use zstd::{zstd_compress, zstd_decompress, zstd_decompress_into};
 
 /// The bytes a codec works on, as jdai's `codec::Bytes`.

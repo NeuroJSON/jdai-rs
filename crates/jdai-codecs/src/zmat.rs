@@ -5,14 +5,15 @@
 //!
 //! The method names, defaults and the empty-input rule follow the holder's
 //! zmat toolbox, so that compressed JData payloads (`_ArrayZipType_`) written
-//! by jsonlab, pyjdata and jdai agree. lzma, lzip and xz are known names this
-//! build does not carry yet; asking for one says so.
+//! by jsonlab, pyjdata and jdai agree. lzip and xz are known names this build
+//! does not carry yet; asking for one says so.
 
 use crate::base64;
 use crate::labelac::{
     labelac_compress, labelac_decompress, slabelac_compress, slabelac_decompress,
 };
 use crate::lz4::{lz4_compress, lz4_decompress};
+use crate::lzma::{lzma_compress, lzma_decompress};
 use crate::streams::{
     gzip_compress, gzip_decompress, zlib_compress, zlib_decompress, ParallelOptions,
 };
@@ -36,10 +37,10 @@ const KNOWN: [&str; 12] = [
     "slabelac",
 ];
 
-/// Whether a known method's code is in this build: lzma, lzip and xz arrive
-/// with the later codec phase.
+/// Whether a known method's code is in this build: lzip and xz arrive with the
+/// later codec phase (they need LZMA's end-marker mode and LZMA2).
 fn built_in(m: &str) -> bool {
-    !matches!(m, "lzma" | "lzip" | "xz")
+    !matches!(m, "lzip" | "xz")
 }
 
 /// Whether `m` is one of the method names zmat knows.
@@ -129,6 +130,7 @@ pub fn compress(method: &str, p: &[u8], level: i32, o: &Options) -> Result<Vec<u
             },
         ),
         "zstd" => Ok(zstd_compress(p, pick(level, 3, 19))),
+        "lzma" => lzma_compress(p, if level > 0 { level } else { 6 }),
         // no shape here: the bytes as one row (JData passes the shape)
         "labelac" => Ok(labelac_compress(p, 1, p.len() as u64, 1)?),
         "slabelac" => Ok(slabelac_compress(p, 1, p.len() as u64, 1)?),
@@ -160,6 +162,7 @@ pub fn decompress(method: &str, p: &[u8], o: &Options) -> Result<Vec<u8>> {
         "identity" => Ok(p.to_vec()),
         "lz4" | "lz4hc" => lz4_decompress(p, o.expected, 0),
         "zstd" => zstd_decompress(p, 0),
+        "lzma" => lzma_decompress(p, o.expected),
         // labelac_decompress also reads slabelac's version-2 streams
         "labelac" => labelac_decompress(p, 0),
         "slabelac" => slabelac_decompress(p, 0),
@@ -180,11 +183,11 @@ mod tests {
         assert!(has_method("identity"));
         assert!(has_method("lz4"));
         assert!(has_method("lz4hc"));
+        assert!(has_method("lzma"));
         assert!(has_method("zstd"));
         assert!(has_method("labelac"));
         assert!(has_method("slabelac"));
         // known names this build does not carry yet
-        assert!(!has_method("lzma"));
         assert!(!has_method("lzip"));
         assert!(!has_method("xz"));
         // and names it has never heard of
@@ -198,7 +201,8 @@ mod tests {
         let o = Options::default();
 
         for m in [
-            "zlib", "gzip", "base64", "identity", "lz4", "lz4hc", "zstd", "labelac", "slabelac",
+            "zlib", "gzip", "base64", "identity", "lz4", "lz4hc", "lzma", "zstd", "labelac",
+            "slabelac",
         ] {
             let c = compress(m, &data, 0, &o).expect("it compresses");
             let back = decompress(m, &c, &o).unwrap_or_else(|e| panic!("{m}: {e}"));
@@ -211,7 +215,8 @@ mod tests {
         let o = Options::default();
 
         for m in [
-            "zlib", "gzip", "base64", "identity", "lz4", "lz4hc", "zstd", "labelac", "slabelac",
+            "zlib", "gzip", "base64", "identity", "lz4", "lz4hc", "lzma", "zstd", "labelac",
+            "slabelac",
         ] {
             assert!(compress(m, &[], 0, &o).expect("it compresses").is_empty());
             assert!(decompress(m, &[], &o).expect("it decompresses").is_empty());
@@ -237,8 +242,8 @@ mod tests {
     #[test]
     fn the_missing_methods_say_so() {
         let o = Options::default();
-        let e = compress("lzma", b"x", 0, &o).expect_err("not in this build");
-        assert_eq!(e.to_string(), "the lzma codec is not in this build of jdai");
+        let e = compress("lzip", b"x", 0, &o).expect_err("not in this build");
+        assert_eq!(e.to_string(), "the lzip codec is not in this build of jdai");
         let e = decompress("xz", b"x", &o).expect_err("not in this build");
         assert_eq!(e.to_string(), "the xz codec is not in this build of jdai");
         let e = compress("blosc2:lz4", b"x", 0, &o).expect_err("not supported");

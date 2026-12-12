@@ -14,7 +14,7 @@ byte-identical output and matching-or-better benchmark numbers.
 | crate | contents |
 |---|---|
 | `crates/jdai` | the library: value model, JSON/BJData/UBJSON/MessagePack, JData, JSON-Mmap |
-| `crates/jdai-codecs` | all codecs in pure Rust, no FFI: deflate/zlib, zstd, lz4, labelac, base64, shuffle |
+| `crates/jdai-codecs` | all codecs in pure Rust, no FFI: deflate/zlib, zstd, lz4, lzma, labelac, base64, shuffle |
 | `crates/jdai-mmap` | read-only file mapping — the workspace's one home for `mmap`'s unsafe, behind a safe `MappedFile` |
 | `crates/jdaiconv` | command-line converter (port of `tools/jdaiconv.cpp`) |
 
