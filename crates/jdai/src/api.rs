@@ -756,41 +756,20 @@ fn json_options(o: &SaveOptions) -> JsonWriteOptions {
 }
 
 /// Read a file: the format from `o.format`, else the path extension, else
-/// [`format_of_bytes`] on its content (C++ `jdai::load`, read with `std::fs`
-/// instead of mapped).
-///
-/// # Errors
-///
-/// [`Error::Io`](crate::error::Error) when the file cannot be read, else as
-/// [`load_bytes`].
-pub fn load(path: &str, o: &LoadOptions) -> Result<Value> {
-    let bytes = std::fs::read(path)?;
-    let mut lo = o.clone();
-
-    if lo.format == Format::Auto {
-        lo.format = format_of_path(path);
-    }
-
-    if lo.format == Format::Auto {
-        lo.format = format_of_bytes(&bytes);
-    }
-
-    load_bytes(&bytes, &lo)
-}
-
-/// Read a file with its typed arrays as views into a read-only mapping of it
-/// (C++ `jdai::load` with `ReadOptions::zero_copy`): no payload is copied,
-/// the arrays' bytes are the file's, and the mapping outlives the file handle
-/// (the [`Owner`](crate::value::Owner) keeps it alive). Writing one of those
-/// arrays copies its bytes out first, so the file and any other view of it are
-/// untouched (as C++'s `MAP_PRIVATE` pages do). Only BJData and UBJSON have
-/// typed arrays; a JSON file's document reads as [`load`] does.
+/// [`format_of_bytes`] on its content. The file is mapped read-only, not read
+/// into a fresh buffer (C++ `jdai::load` maps it), so a keyed read touches
+/// only the members the table locates and a full load parses from the mapping
+/// instead of a copy of the whole file. With [`zero_copy`](crate::bjdata::ReadOptions::zero_copy)
+/// set, the typed arrays are views into the mapping rather than copies (the
+/// [`Owner`](crate::value::Owner) keeps it alive past the file handle);
+/// writing one of those arrays copies its bytes out first, so the file and any
+/// other view of it are untouched (as C++'s `MAP_PRIVATE` pages do).
 ///
 /// # Errors
 ///
 /// [`Error::Io`](crate::error::Error) when the file cannot be opened or
 /// mapped, else as [`load_bytes`].
-pub fn load_zero_copy(path: &str, o: &LoadOptions) -> Result<Value> {
+pub fn load(path: &str, o: &LoadOptions) -> Result<Value> {
     let m = jdai_mmap::MappedFile::map(path).map_err(Error::Io)?;
     let mut lo = o.clone();
 
@@ -811,6 +790,22 @@ pub fn load_zero_copy(path: &str, o: &LoadOptions) -> Result<Value> {
     }
 
     load_bytes(m.as_bytes(), &lo)
+}
+
+/// Read a file with its typed arrays as views into a read-only mapping of it:
+/// [`load`] with [`zero_copy`](crate::bjdata::ReadOptions::zero_copy) forced
+/// on. No payload is copied, the arrays' bytes are the file's, and the mapping
+/// outlives the file handle. Only BJData and UBJSON have typed arrays; a JSON
+/// file's document reads as [`load`] does.
+///
+/// # Errors
+///
+/// [`Error::Io`](crate::error::Error) when the file cannot be opened or
+/// mapped, else as [`load_bytes`].
+pub fn load_zero_copy(path: &str, o: &LoadOptions) -> Result<Value> {
+    let mut lo = o.clone();
+    lo.binary.zero_copy = true;
+    load(path, &lo)
 }
 
 /// Write a value to a file: the format from `o.format`, else the path
