@@ -98,11 +98,12 @@ impl DType {
         TYPES[self as usize].2
     }
 
-    /// The type of a JData name (`float32`, `float64`, `float16` and `bool` are
-    /// accepted as well), or `None` when the name is not an element type.
+    /// The type of a JData name (`float32`, `float64`, `float16`, `bool` and
+    /// `byte` are accepted as well), or `None` when the name is not an element
+    /// type.
     ///
-    /// `Byte` is never returned: its name `uint8` belongs to [`DType::UInt8`],
-    /// as in C++.
+    /// `uint8` is [`DType::UInt8`]'s name, so it never yields [`DType::Byte`];
+    /// a byte array is annotated `byte`, as in C++.
     pub fn from_name(name: &str) -> Option<DType> {
         // "uint8" is UInt8's name, so Byte is skipped here
         if let Some(i) = TYPES
@@ -117,6 +118,7 @@ impl DType {
             "float32" => Some(DType::Single),
             "float16" => Some(DType::Half),
             "bool" => Some(DType::Bool),
+            "byte" => Some(DType::Byte), // the spec's alias for 8-bit byte arrays
             _ => None,
         }
     }
@@ -304,6 +306,7 @@ mod tests {
         assert_eq!(DType::from_name("float32"), Some(DType::Single));
         assert_eq!(DType::from_name("float16"), Some(DType::Half));
         assert_eq!(DType::from_name("bool"), Some(DType::Bool));
+        assert_eq!(DType::from_name("byte"), Some(DType::Byte));
         assert_eq!(DType::from_name("nonesuch"), None);
         assert_eq!(DType::from_marker('Z'), None);
         assert!(DType::parse_name("int32").is_ok());

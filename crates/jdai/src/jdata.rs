@@ -2210,9 +2210,12 @@ impl Encoder<'_> {
         let es = a.dtype.size();
         let mut m = vec![
             (
+                // a byte array's name is "byte", not uint8: it reads back as
+                // bytes, where a uint8 array reads back as a uint8 array (as
+                // the C++ annotates it)
                 "_ArrayType_".to_string(),
                 Value::string(if a.dtype == DType::Byte {
-                    "uint8"
+                    "byte"
                 } else {
                     a.dtype.name()
                 }),
