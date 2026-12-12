@@ -392,6 +392,25 @@ fn from_py(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult<Valu
         return Ok(Value::extension(e.type_id, e.data));
     }
 
+    // a numpy array, before the int/float below: a numpy scalar (np.int16(-3),
+    // np.uint64(...), np.bool_(...)) extracts as an f64, which would lose its
+    // type, so the array path — which keeps the dtype — comes first. A numpy
+    // scalar is no ndarray, so anything with __array__ (a numpy scalar, a
+    // PyTorch/JAX/CuPy tensor on the host, ...) goes through asarray here too.
+    if let Ok(arr) = ob.downcast::<numpy::PyUntypedArray>() {
+        return ndarray_to_value(arr);
+    }
+
+    if ob.hasattr("__array__")? {
+        let np = py.import_bound("numpy")?;
+        let asarray = np.getattr("asarray")?;
+        let arr = asarray.call1((ob,))?;
+
+        if let Ok(arr) = arr.downcast::<numpy::PyUntypedArray>() {
+            return ndarray_to_value(arr);
+        }
+    }
+
     // int / float (a bool was handled above; PyInt covers int and its subclasses)
     if let Ok(i) = ob.downcast::<pyo3::types::PyInt>() {
         return int_to_value(i);
@@ -429,11 +448,6 @@ fn from_py(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult<Valu
         return Ok(Value::map(members));
     }
 
-    // a numpy array (or anything extractable as one)
-    if let Ok(arr) = ob.downcast::<numpy::PyUntypedArray>() {
-        return ndarray_to_value(arr);
-    }
-
     // bytes / bytearray: a 1-D uint8 array, as jdai reads binary
     if let Ok(b) = ob.downcast::<pyo3::types::PyBytes>() {
         return bytes_to_value(b.as_bytes());
@@ -451,17 +465,6 @@ fn from_py(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult<Valu
         if ob.is_instance(&decimal)? {
             let s = ob.str()?;
             return Ok(Value::bignum(s.to_str()?));
-        }
-    }
-
-    // anything with __array__ (a PyTorch/JAX/CuPy tensor on the host, ...): a
-    // numpy view of it
-    if ob.hasattr("__array__")? {
-        let np = py.import_bound("numpy")?;
-        let asarray = np.getattr("asarray")?;
-        let arr = asarray.call1((ob,))?;
-        if let Ok(arr) = arr.downcast::<numpy::PyUntypedArray>() {
-            return ndarray_to_value(arr);
         }
     }
 
