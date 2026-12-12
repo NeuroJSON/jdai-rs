@@ -286,6 +286,9 @@ pub unsafe extern "C" fn jdai_load_buffer(
 /// ignored, so an older caller's struct still works.
 fn save_options(p: *const jdai_save_options) -> SaveOptions {
     let mut o = SaveOptions::default();
+    // as the JData class saves: lists stay lists (a list of numbers would
+    // otherwise collapse to a typed array and read back as an N-D array)
+    o.binary.typed_list_min = 0;
     if p.is_null() {
         return o;
     }
@@ -679,10 +682,14 @@ pub extern "C" fn jdai_get(v: *const jdai_value, key_or_path: *const c_char) -> 
     let key = unsafe { c_str(key_or_path) };
     guard(ptr::null(), || match borrow(v) {
         Some(v) => {
+            // a JSON-Mmap path (`$...`) or a JSON Pointer (`/...`) walks the tree;
+            // a bare name is a member of this value. C++ `Value::at_path` takes a
+            // bare name as the member path `$.name`, so route it there (a name
+            // with `.`, `[`, `'` or `\` is quoted into `['name']` by `mmap_member`).
             let found = if key.starts_with('$') || key.starts_with('/') {
-                jdai::mmap::mmap_lookup(v, &key)
+                v.at_path(&key).ok()
             } else {
-                v.get(&key)
+                v.at_path(&jdai::mmap::mmap_member("$", &key)).ok()
             };
             match found {
                 Some(x) => Ok(x as *const Value as *const jdai_value),
@@ -771,19 +778,17 @@ pub extern "C" fn jdai_nd_data(v: *const jdai_value, nbytes: *mut usize) -> *con
     })
 }
 
-/// Writable memory of an N-D array this caller owns; the size in `*nbytes`.
+/// Writable memory of an N-D array this caller owns (the size is the array's
+/// own: `jdai_nd_data`'s `nbytes`, or the dims and element type). As C++
+/// `jdai_nd_mutable_data`, which takes no size out-param.
 #[no_mangle]
-pub unsafe extern "C" fn jdai_nd_mutable_data(v: *mut jdai_value, nbytes: *mut usize) -> *mut u8 {
+pub unsafe extern "C" fn jdai_nd_mutable_data(v: *mut jdai_value) -> *mut u8 {
     guard(ptr::null_mut(), || match borrow_mut(v) {
         Some(Value::Nd(a)) => {
             // copy-on-write: a shared array is cloned before it is written, as the
             // Rust Value does everywhere else
             let arr = std::sync::Arc::make_mut(a);
-            let b = arr.bytes_mut();
-            if !nbytes.is_null() {
-                *nbytes = b.len();
-            }
-            Ok(b.as_mut_ptr())
+            Ok(arr.bytes_mut().as_mut_ptr())
         }
         _ => Err(Error::bad("jdai_nd_mutable_data: not an N-D array")),
     })
@@ -1195,6 +1200,37 @@ pub unsafe extern "C" fn jdai_sparse_get(
     })
 }
 
+// ----------------------------------------------------------------------
+// Extensions
+// ----------------------------------------------------------------------
+
+/// A BJData extension's type id; 0 when `v` is not an extension (with
+/// [`jdai_last_error`] when the call fails).
+#[no_mangle]
+pub extern "C" fn jdai_ext_type(v: *const jdai_value) -> u64 {
+    guard(0, || match borrow(v).and_then(|v| v.as_extension().ok()) {
+        Some(e) => Ok(e.type_id),
+        None => Err(Error::bad("jdai_ext_type: not an extension")),
+    })
+}
+
+/// A BJData extension's payload bytes (borrowed: valid until the value is freed
+/// or changed); the size in `*n` when not null.
+#[no_mangle]
+pub extern "C" fn jdai_ext_data(v: *const jdai_value, n: *mut usize) -> *const u8 {
+    guard(ptr::null(), || {
+        match borrow(v).and_then(|v| v.as_extension().ok()) {
+            Some(e) => {
+                if !n.is_null() {
+                    unsafe { *n = e.bytes.len() };
+                }
+                Ok(e.bytes.as_ptr())
+            }
+            None => Err(Error::bad("jdai_ext_data: not an extension")),
+        }
+    })
+}
+
 /// A member by key; borrowed; `NULL` (with [`jdai_last_error`]) when there is none.
 #[no_mangle]
 pub extern "C" fn jdai_object_find(v: *const jdai_value, key: *const c_char) -> *const jdai_value {
@@ -1281,7 +1317,7 @@ pub struct jdai_api {
     >,
     pub set: Option<unsafe extern "C" fn(*mut jdai_value, *const c_char, *mut jdai_value) -> c_int>,
     pub append: Option<unsafe extern "C" fn(*mut jdai_value, *mut jdai_value) -> c_int>,
-    pub mutable_data: Option<unsafe extern "C" fn(*mut jdai_value, *mut usize) -> *mut u8>,
+    pub mutable_data: Option<unsafe extern "C" fn(*mut jdai_value) -> *mut u8>,
     pub compress: Option<
         unsafe extern "C" fn(
             *const c_char,
