@@ -885,10 +885,6 @@ pub fn update_bytes(p: &[u8], target: &str, v: &Value, o: &SaveOptions) -> Resul
     let mut eidx = t.find(&kp).cloned();
     let mut nv = Vec::new();
 
-    // TODO(ChunkedArray): C++ `update` rewrites the tiles of a BJData array
-    // stored in N-D tiles in place (api.cpp's `update_tiles`, when the shape
-    // and layout are unchanged); the tile writer comes with ChunkedArray.
-
     // the new value, encoded as save() would
     let mut so = o.clone();
     so.format = f;
@@ -1161,13 +1157,72 @@ fn set_at(v: &mut Value, steps: &[crate::mmap::MmapStep], val: Value) -> Result<
 /// [`Error::Io`](crate::error::Error) when the file cannot be read or written,
 /// else as [`update_bytes`].
 pub fn update(path: &str, target: &str, v: &Value, o: &SaveOptions) -> Result<()> {
-    let bytes = std::fs::read(path)?;
     let mut uo = o.clone();
 
     if uo.format == Format::Auto {
         uo.format = format_of_path(path);
     }
 
+    // the key must name a member or a path in the document, as C++ validates
+    // before the tile path below (the root names neither)
+    let kp = key_path(target);
+    mmap::mmap_steps(&kp)
+        .filter(|(r, s)| *r == 0 && !s.is_empty())
+        .ok_or_else(|| {
+            Error::bad(format!(
+                "update: '{target}' is not a member or a path in the document"
+            ))
+        })?;
+
+    // an array given for a listed member, in the form an array stored in tiles
+    // takes: only its tiles whose chunks changed are rewritten when it is one
+    // (C++ `api.cpp`'s `update_tiles`); otherwise, or when a chunk does not
+    // fit, updated below
+    if uo.format != Format::Json {
+        if let Ok(a) = v.as_ndarray() {
+            let mut ca = crate::chunks::ChunkedArray::default();
+
+            if ca
+                .open(path, target, &LoadOptions::default())
+                .unwrap_or(false)
+            {
+                let st = ca.layout();
+                let same = a.dims == ca.size()
+                    && (uo.jdata.compression.is_empty() || uo.jdata.compression == st.compression);
+                let same = if same && uo.jdata.chunk_auto {
+                    // the stored tiles must be the ones auto_chunks would choose now
+                    crate::jdata::auto_chunks(
+                        &a.dims,
+                        a.dtype.size() * if a.complex { 2 } else { 1 },
+                    ) == st.chunks
+                } else if same && !uo.jdata.chunks.is_empty() {
+                    let mut c = uo.jdata.chunks.clone();
+
+                    for k in c.len()..a.dims.len() {
+                        c.push(a.dims[k]);
+                    }
+
+                    for k in 0..c.len().min(a.dims.len()) {
+                        c[k] = c[k].max(1).min(a.dims[k]);
+                    }
+
+                    c == st.chunks
+                } else {
+                    same
+                };
+
+                if same {
+                    let zero = vec![0u64; a.dims.len()];
+
+                    if let Ok((true, _)) = ca.write_tiles(&zero, a, &uo.jdata) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    let bytes = std::fs::read(path)?;
     std::fs::write(path, update_bytes(&bytes, target, v, &uo)?)?;
 
     Ok(())
@@ -2195,6 +2250,65 @@ mod tests {
         assert_eq!(
             all.get("vol").unwrap().as_ndarray().unwrap().bytes()[at2..at2 + 4],
             0.0f32.to_le_bytes() // nothing written
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_update_of_a_tiled_array_rewrites_its_tiles() {
+        // C++ `update`'s tile path: an array given for a member stored in
+        // tiles, with its shape and layout unchanged, is rewritten tile by
+        // tile in place; a different shape falls back to the whole rewrite
+        let dir = std::env::temp_dir().join(format!("jdai-tiles-update-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("vol.pmat");
+        let p = p.to_str().unwrap();
+
+        let mut a = NdArray::make(DType::Single, &[32, 32, 16], Order::RowMajor, false).unwrap();
+
+        for (k, chunk) in a.bytes_mut().chunks_exact_mut(4).enumerate() {
+            chunk.copy_from_slice(&((k % 97) as f32).to_le_bytes());
+        }
+
+        let mut so = SaveOptions::default();
+        so.jdata.compression = "zlib".to_string();
+        so.jdata.compress_min = 0;
+        so.jdata.chunks = vec![16, 16, 8];
+        so.jdata.chunk_index = true;
+        so.binary.chunk_slack = 4;
+
+        let v = Value::map(vec![
+            ("vol".to_string(), Value::nd(a.clone())),
+            ("note".to_string(), Value::string("tiles")),
+        ]);
+        save(p, &v, &so).unwrap();
+
+        // new values for the same member, same layout: the tiles are rewritten
+        let mut b = a.clone();
+
+        for chunk in b.bytes_mut().chunks_exact_mut(4) {
+            chunk.copy_from_slice(&7.0f32.to_le_bytes());
+        }
+
+        update(p, "vol", &Value::nd(b), &so).unwrap();
+        let back = load(p, &LoadOptions::default()).unwrap();
+        assert_eq!(
+            back.get("vol").unwrap().as_ndarray().unwrap().bytes()[..4],
+            7.0f32.to_le_bytes()
+        );
+        assert_eq!(back.get("note").unwrap().as_str().unwrap(), "tiles");
+
+        // a different shape: not the tile path — the member is rewritten whole
+        // (with the layout options that fit it)
+        let c = NdArray::make(DType::Single, &[8, 8], Order::RowMajor, false).unwrap();
+        let mut po = SaveOptions::default();
+        po.jdata.compression = "zlib".to_string();
+        update(p, "vol", &Value::nd(c), &po).unwrap();
+        let back = load(p, &LoadOptions::default()).unwrap();
+        assert_eq!(
+            back.get("vol").unwrap().as_ndarray().unwrap().dims,
+            vec![8, 8]
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
