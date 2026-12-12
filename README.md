@@ -17,6 +17,9 @@ byte-identical output and matching-or-better benchmark numbers.
 | `crates/jdai-codecs` | the codecs: deflate/zlib, zstd, lz4, lzma, xz, labelac, base64, shuffle |
 | `crates/jdai-mmap` | read-only file mapping — the workspace's one home for `mmap`'s unsafe, behind a safe `MappedFile` |
 | `crates/jdaiconv` | command-line converter (port of `tools/jdaiconv.cpp`) |
+| `crates/jdai-ffi` | the C ABI (port of `include/jdai/jdai.h`), for C, Fortran and MATLAB callers |
+| `crates/jdai-python` | the PyO3 module (port of `bindings/python`), with numpy arrays for the N-D arrays |
+| `crates/jdai-wasm` | the wasm-bindgen module (port of `bindings/wasm`), for browsers and Node.js |
 
 `jdai` is `#![forbid(unsafe_code)]`, and `jdai-codecs` writes no `unsafe` of its
 own. The codecs are pure Rust except `.xz`, whose LZMA2 and xz framing come from
@@ -31,6 +34,34 @@ cargo fmt --all
 cargo clippy --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+## Bindings
+
+The three bindings mirror `jdi`'s `bindings/` directory and carry the same
+option names and semantics, so a caller written against the C++ library meets
+the same API:
+
+- **C ABI** (`crates/jdai-ffi`) — a `cdylib`/`staticlib` over `jdai.h`'s
+  interface, built with `cargo build -p jdai-ffi`.
+- **Python** (`crates/jdai-python`) — a PyO3 extension module, built with
+  `maturin build -p jdai-python` (or `cargo build` and the `.so` renamed), with
+  numpy arrays for the typed N-D arrays.
+- **WebAssembly** (`crates/jdai-wasm`) — a wasm-bindgen module:
+
+  ```sh
+  rustup target add wasm32-unknown-unknown
+  cargo build -p jdai-wasm --target wasm32-unknown-unknown --release
+  wasm-bindgen target/wasm32-unknown-unknown/release/jdai_wasm.wasm \
+      --out-dir pkg --target nodejs        # or --target web for a browser
+  ```
+
+  `load`, `loads`, `save`, `dumps`, `convert`, `encode`, `decode`,
+  `compress`, `decompress`, `version`, `threads` and `set_threads` are the
+  entry points; values cross as JavaScript values, an N-D array being
+  `{ data, shape, dtype, order, complex }`. The generated module needs a
+  current runtime — Node.js 18 or later, or a current browser, as the C++
+  build's does. The `.xz` container is left out where liblzma's C cannot
+  build, as the C++ build's `JDAI_NO_LZMA` leaves it out.
 
 ## License
 
