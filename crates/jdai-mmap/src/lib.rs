@@ -15,32 +15,77 @@
 //!
 //! Both are confined here so `jdai` and `jdai-codecs` stay
 //! `#![forbid(unsafe_code)]` and reach such memory only through this safe API.
-//! jdai never writes to a file it maps (updates write through a temporary file
-//! and rename), so the mapping's soundness condition holds for its whole
-//! lifetime; foreign bytes carry their own contract (see [`ForeignOwner`]).
+//!
+//! A mapping is only sound while the file it maps is not truncated, so jdai's
+//! in-place writes ([`save`](https://docs.rs/jdai)'s and `update`'s truncate
+//! and rewrite) **refuse a path that has a live mapping in this process** —
+//! [`is_mapped`] is what they check. A mapping that replaces its file through
+//! a temporary file and rename (`repack`) leaves the mapped inode intact, so
+//! it stays sound and is not refused. Foreign bytes carry their own contract
+//! (see [`ForeignOwner`]).
 //!
 //! The mapping is read-only, like C++ jdai's `MAP_PRIVATE` mapping of a file
 //! opened `O_RDONLY`: a caller that needs to change mapped bytes copies them
 //! out first (jdai's [`Buffer`](https://docs.rs/jdai) views materialize on
 //! mutation, the same observable behaviour as C++'s private pages).
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+/// The live mappings of this process, by canonical file path: how many
+/// [`MappedFile`]s map it right now. An entry lives from the first mapping's
+/// [`MappedFile::map`] until its last one drops, so a path is in here exactly
+/// while some handle (or a jdai `Buffer` view keeping one alive) shows its
+/// bytes. jdai's in-place writes check [`is_mapped`] and refuse such a path:
+/// truncating a mapped file would fault the mapping's pages past the new end,
+/// and rewriting it in place would silently change what the mapping shows.
+fn live() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static LIVE: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The registry key for a path: its canonical form when it resolves (so a
+/// symlink and its target, or two spellings of one file, are one entry), the
+/// path as given when it does not.
+fn registry_key(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether `path` has a live mapping in this process: some [`MappedFile`]
+/// maps it, or a jdai value still holds a view into one. jdai's `save` and
+/// `update` refuse it, because they write in place (truncate and rewrite) and
+/// a mapping's soundness needs the file not to be truncated underneath it.
+///
+/// A path that cannot be canonicalized is matched as given; the mapping and
+/// the check resolve the same way, so they agree.
+pub fn is_mapped(path: &Path) -> bool {
+    let key = registry_key(path);
+    match live().lock() {
+        Ok(m) => m.contains_key(&key),
+        // a panic while the registry was held must not wedge the check
+        Err(e) => e.into_inner().contains_key(&key),
+    }
+}
 
 /// A file mapped read-only into memory.
 ///
 /// The mapping lives as long as the `MappedFile` does; jdai shares one behind
 /// an `Arc` (its [`Owner`](https://docs.rs/jdai) `Owner::Mmap`), as C++ jdai's
 /// `MappedFile::owner` (`shared_ptr`) does, so views into it outlive the file
-/// handle.
+/// handle. While any handle lives, the path is in the live-mapping registry
+/// ([`is_mapped`]); the entry goes when the last one drops.
 #[derive(Debug)]
 pub struct MappedFile {
     inner: memmap2::Mmap,
+    /// The registry entry this mapping added, removed when it drops.
+    registered: Option<PathBuf>,
 }
 
 impl MappedFile {
-    /// Maps `path` read-only.
+    /// Maps `path` read-only, registering it in the live-mapping registry.
     ///
     /// # Errors
     ///
@@ -49,13 +94,24 @@ impl MappedFile {
     /// empty, and a caller that maps one for reading gets the error rather
     /// than a fallback copy.
     pub fn map(path: impl AsRef<Path>) -> io::Result<MappedFile> {
+        let path = path.as_ref();
         let file = File::open(path)?;
-        // SAFETY: the file is opened read-only and jdai never truncates or
-        // writes a file it maps: updates write through a temporary file and
-        // rename over the target, which leaves this mapping on the old
-        // (still valid) inode. The mapping lives as long as the last handle.
+        // SAFETY: the file is opened read-only. jdai's in-place writes refuse
+        // a path with a live mapping (is_mapped), and the write that replaces
+        // a file through a temporary file and rename leaves this mapping on
+        // the old, still-valid inode, so the file under a mapping is never
+        // truncated. The mapping lives as long as the last handle.
         let inner = unsafe { memmap2::MmapOptions::new().map(&file) }?;
-        Ok(MappedFile { inner })
+        let key = registry_key(path);
+
+        if let Ok(mut m) = live().lock() {
+            *m.entry(key.clone()).or_insert(0) += 1;
+        }
+
+        Ok(MappedFile {
+            inner,
+            registered: Some(key),
+        })
     }
 
     /// The mapped bytes.
@@ -71,6 +127,27 @@ impl MappedFile {
     /// Whether the mapping holds no bytes.
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
+    }
+}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        // the last handle to this mapping is gone: take it out of the registry
+        // (the key was resolved at map time, so a file that has since moved
+        // or been removed still frees its entry)
+        let Some(key) = self.registered.take() else {
+            return;
+        };
+
+        if let Ok(mut m) = live().lock() {
+            if let Some(n) = m.get_mut(&key) {
+                *n -= 1;
+
+                if *n == 0 {
+                    m.remove(&key);
+                }
+            }
+        }
     }
 }
 
@@ -186,6 +263,39 @@ mod tests {
     fn a_missing_file_is_an_error() {
         let err = MappedFile::map("/nonexistent/jdai-mmap/no-such-file").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_live_mapping_is_registered_until_the_last_handle_drops() {
+        let dir = std::env::temp_dir().join(format!("jdai-mmap-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.bin");
+        std::fs::write(&path, b"mapped bytes").unwrap();
+
+        assert!(!is_mapped(&path), "not mapped yet");
+
+        let a = MappedFile::map(&path).unwrap();
+        assert!(is_mapped(&path), "the mapping registers the path");
+
+        let b = MappedFile::map(&path).unwrap();
+        drop(a);
+        assert!(is_mapped(&path), "the second mapping still holds it");
+        drop(b);
+        assert!(!is_mapped(&path), "the last handle gone: unregistered");
+
+        // the same file through another spelling is the same entry
+        let link = dir.join("link.bin");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let m = MappedFile::map(&link).unwrap();
+        assert!(is_mapped(&path), "the symlink's target is the entry");
+        assert!(is_mapped(&link));
+        drop(m);
+        assert!(!is_mapped(&path));
+
+        std::fs::remove_file(&link).ok();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

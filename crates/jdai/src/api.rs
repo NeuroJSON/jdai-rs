@@ -903,15 +903,20 @@ pub fn load(path: &str, o: &LoadOptions) -> Result<Value> {
 ///
 /// # The views alias the file
 ///
-/// As C++'s zero-copy load does, the returned arrays are views into the mapped
-/// file, so they mirror it: if the file changes while a view is alive — an
-/// [`update`] or [`save`] to the same path, or another process writing it — the
-/// array's bytes change with it, and truncating or removing the file under a
-/// live mapping can fault on access. The caller must not modify the file while
-/// a zero-copy view of it is alive. This is the contract C++'s mapping carries;
-/// the port keeps it rather than adding a lock, a copy or a refusal to hide it,
-/// so the behaviour matches the C++ jdai library exactly. Use [`load`] (which
-/// copies) when the file may change underneath.
+/// The returned arrays are views into the mapped file, so they mirror it: if
+/// the file changes while a view is alive, the arrays' bytes change with it.
+/// jdai's own writes do not do that silently — [`save`] and [`update`] refuse a
+/// path with a live zero-copy mapping in this process (truncating a mapped file
+/// would fault the mapping's pages past the new end, and rewriting it in place
+/// would change what it shows), so within jdai a view is stable for its whole
+/// life, and [`repack`] replaces the file through a temporary file and rename,
+/// which leaves the mapping on the old, still-valid inode.
+///
+/// What jdai cannot govern is everything else: another process writing the
+/// file, or a direct file operation by the caller, can still change or truncate
+/// it under a live mapping — and truncating can fault on access. Do not do that
+/// while a view of the file is alive; use [`load`] (which copies) when the file
+/// may change underneath.
 ///
 /// # Errors
 ///
@@ -935,6 +940,16 @@ pub fn load_zero_copy(path: &str, o: &LoadOptions) -> Result<Value> {
 /// [`Error::Io`](crate::error::Error) when the file cannot be written, else as
 /// [`save_bytes`].
 pub fn save(path: &str, v: &Value, o: &SaveOptions) -> Result<()> {
+    // An in-place write (truncate and rewrite) on a file this process has
+    // mapped is refused: the mapping's pages past the new end would fault, and
+    // rewriting it in place would silently change what the mapping shows. The
+    // zero-copy view must be dropped first (or `load`, which copies, used).
+    if jdai_mmap::is_mapped(std::path::Path::new(path)) {
+        return Err(Error::bad(format!(
+            "save: '{path}' has a live zero-copy mapping in this process; drop it (or load with a copy) before writing"
+        )));
+    }
+
     let mut so = o.clone();
 
     if so.format == Format::Auto {
@@ -1310,6 +1325,16 @@ fn set_at(v: &mut Value, steps: &[crate::mmap::MmapStep], val: Value) -> Result<
 /// [`Error::Io`](crate::error::Error) when the file cannot be read or written,
 /// else as [`update_bytes`].
 pub fn update(path: &str, target: &str, v: &Value, o: &SaveOptions) -> Result<()> {
+    // As `save`: an in-place write (the tile path rewrites chunks in the file,
+    // the other truncates and rewrites it) on a file this process has mapped
+    // is refused, so a live zero-copy view is never truncated or silently
+    // changed underneath.
+    if jdai_mmap::is_mapped(std::path::Path::new(path)) {
+        return Err(Error::bad(format!(
+            "update: '{path}' has a live zero-copy mapping in this process; drop it (or load with a copy) before writing"
+        )));
+    }
+
     let mut uo = o.clone();
 
     if uo.format == Format::Auto {
@@ -1907,6 +1932,48 @@ mod tests {
             &load(plain.to_str().unwrap(), &LoadOptions::default()).unwrap(),
             &owned
         ));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_live_zero_copy_view_refuses_in_place_writes() {
+        let dir = std::env::temp_dir().join(format!("jdai-zc-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = sample();
+        let p = dir.join("g.pmat");
+        save(p.to_str().unwrap(), &v, &SaveOptions::default()).unwrap();
+
+        let mut lo = LoadOptions::default();
+        lo.binary.zero_copy = true;
+        let zc = load_zero_copy(p.to_str().unwrap(), &lo).unwrap();
+        assert!(matches!(
+            zc.get("matrix").unwrap().as_ndarray().unwrap().buf,
+            Buffer::View { .. }
+        ));
+
+        // an in-place write to the mapped file is refused while the view is
+        // alive: truncating it would fault the mapping, rewriting it in place
+        // would silently change what the view shows
+        let w = sample();
+        let e = save(p.to_str().unwrap(), &w, &SaveOptions::default()).unwrap_err();
+        assert!(e.to_string().contains("live zero-copy mapping"), "{e}");
+        let e = update(p.to_str().unwrap(), "matrix", &w, &SaveOptions::default()).unwrap_err();
+        assert!(e.to_string().contains("live zero-copy mapping"), "{e}");
+
+        // a plain load copies its arrays: its mapping is gone by the time it
+        // returns, so it does not block a later write (a separate file)
+        let q = dir.join("h.pmat");
+        save(q.to_str().unwrap(), &v, &SaveOptions::default()).unwrap();
+        let owned = load(q.to_str().unwrap(), &LoadOptions::default()).unwrap();
+        assert!(same_doc(&owned, &v));
+        save(q.to_str().unwrap(), &w, &SaveOptions::default()).unwrap();
+
+        // once the view is dropped, the file is writable again
+        drop(zc);
+        save(p.to_str().unwrap(), &w, &SaveOptions::default()).unwrap();
+        let back = load(p.to_str().unwrap(), &LoadOptions::default()).unwrap();
+        assert!(same_doc(&back, &w));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
