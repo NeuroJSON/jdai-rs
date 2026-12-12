@@ -8,6 +8,7 @@ members = [
     "crates/jdai-bench",
     "crates/jdai-ffi",
     "crates/jdai-python",
+    "crates/jdai-wasm",
 ]
 
 [workspace.package]
