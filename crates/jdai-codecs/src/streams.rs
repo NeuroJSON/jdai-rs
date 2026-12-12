@@ -279,23 +279,12 @@ pub fn inflate_pieces(p: &[u8], limit: usize, expected: usize) -> Result<Pieces>
     }
 
     let segs = run_segments(p, &starts, limit, expected);
-    eprintln!(
-        "DBG n={n} ns={ns} starts={starts:?} ok={:?}",
-        segs.iter().map(|x| x.ok).collect::<Vec<_>>()
-    );
 
     // chain the proven segments in order; where the chain breaks (a chance
     // mark, a segment that failed), inflate serially from there, with history,
     // only up to the first block boundary at or past the next segment that
     // decoded, and go on chaining from there
     let mut at = 0usize;
-    eprintln!(
-        "DBG starts={:?} ok={:?} n={} pmin={}",
-        starts,
-        segs.iter().map(|x| x.ok).collect::<Vec<_>>(),
-        n,
-        pmin
-    );
     loop {
         // a proven segment that starts where the output so far ends
         let j = starts.partition_point(|&s| s < at);
@@ -314,13 +303,6 @@ pub fn inflate_pieces(p: &[u8], limit: usize, expected: usize) -> Result<Pieces>
         }
 
         // serially to the first boundary at or past the next segment that decoded
-        eprintln!(
-            "DBG fallback: at={} j={} starts={:?} ok={:?}",
-            at,
-            j,
-            starts,
-            segs.iter().map(|x| x.ok).collect::<Vec<_>>()
-        );
         let mut next = if j < starts.len() && starts[j] == at {
             j + 1
         } else {
