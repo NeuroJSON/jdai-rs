@@ -220,12 +220,15 @@ pub struct LoadOptions {
     pub json: JsonReadOptions,
     /// JData annotation settings (used when `decode`).
     pub jdata: DecodeOptions,
-    /// The paths to read through a JSON-Mmap table (C++ `LoadOptions::keys`):
-    /// `$` for the document, `$k` for the root `k` after it, `.key`/`['key']`
-    /// for a member, `[i]` for an item — a bare name (`a`) or index (`[0]`)
-    /// names a member or item of the first root. Empty (the default) reads the
-    /// whole document; with a table present, only the values the paths name
-    /// are parsed, and a payload the table locates is read through it.
+    /// The members to read of the top-level object (C++ `LoadOptions::keys`):
+    /// a bare name (`a`) is a member, a name holding `.`, `[`, `]`, `'` or `\`
+    /// is that one member quoted (`a.b` names the member "a.b", not a path),
+    /// and a key starting with `$` is a path into the document (`$.a.b[2]`,
+    /// `$` the document itself). Empty (the default) reads the whole
+    /// document; with a table present, only the values the paths name are
+    /// parsed, and a payload the table locates is read through it. The result
+    /// is an object of the keys that were found, in the order asked and keyed
+    /// by the original key strings; absent members are left out.
     pub keys: Vec<String>,
     /// Read through a JSON-Mmap table when one leads the document, even with
     /// no `keys` (C++ `LoadOptions::mmap`, default true): the table's locators
@@ -313,7 +316,10 @@ fn finish(v: Value, o: &LoadOptions) -> Result<Value> {
 /// [`LoadOptions::mmap`](crate::api::LoadOptions::mmap) is set (the default):
 /// with [`LoadOptions::keys`](crate::api::LoadOptions::keys), only the values
 /// the table locates for those paths are read; without, the document after the
-/// table is read whole. A document with no table reads as it did before.
+/// table is read whole. A document with no table reads whole, and `keys`
+/// selects from it just the same. Either way a keyed read returns an object of
+/// the keys that were found, in the order asked and keyed by the original key
+/// strings; absent ones are left out.
 ///
 /// # Errors
 ///
@@ -348,7 +354,15 @@ pub fn load_bytes(p: &[u8], o: &LoadOptions) -> Result<Value> {
         }
     }
 
-    finish(parse_as(f, p, o)?, o)
+    // no table: the document reads whole, and the keys select from it (C++
+    // `api.cpp`'s no-table path: `finish(o.keys.empty() ? v : select_keys(v, o.keys), o)`)
+    let v = parse_as(f, p, o)?;
+    let v = if o.keys.is_empty() {
+        v
+    } else {
+        select_keys(&v, &o.keys)
+    };
+    finish(v, o)
 }
 
 /// Whether a format reads its document as JSON text.
@@ -411,14 +425,15 @@ fn encoded(v: &Value, o: &SaveOptions, f: Format) -> Result<Value> {
     jdata::encode(v, &e)
 }
 
-/// Read one value the table locates at `e`: its bytes, or a null when the
-/// locator has no bytes. C++ `api.cpp`'s table read path.
-fn read_located(p: &[u8], docbase: usize, e: &MmapEntry, o: &LoadOptions) -> Value {
+/// Read one value the table locates at `e`, or `None` when the locator has no
+/// bytes or the value it holds does not end where the locator says (C++
+/// `api.cpp`'s `located_value`).
+fn read_located(p: &[u8], docbase: usize, e: &MmapEntry, o: &LoadOptions) -> Option<Value> {
     let f = o.format;
     let base = docbase;
 
     if e.length == 0 || e.start as usize > p.len().saturating_sub(base) {
-        return Value::Null;
+        return None;
     }
 
     let a = base + (e.start - 1) as usize;
@@ -429,19 +444,72 @@ fn read_located(p: &[u8], docbase: usize, e: &MmapEntry, o: &LoadOptions) -> Val
             let mut j = o.json.clone();
             j.numeric_arrays = false; // the shape comes from the annotation
             match json::parse_one_at(p, b, a, &j) {
-                Ok((v, _)) => v,
-                Err(_) => Value::Null,
+                Ok((v, end)) if end == b => Some(v),
+                _ => None,
             }
         }
         Format::MessagePack => match msgpack::parse_at(&p[a..b], &o.binary) {
-            Ok((v, _)) => v,
-            Err(_) => Value::Null,
+            Ok((v, end)) if a + end == b => Some(v),
+            _ => None,
         },
         _ => match bjdata::parse_at(&p[a..b], &o.binary) {
-            Ok((v, _)) => v,
-            Err(_) => Value::Null,
+            Ok((v, end)) if a + end == b => Some(v),
+            _ => None,
         },
     }
+}
+
+/// The document after the table, read whole.
+fn parse_document(p: &[u8], docbase: usize, o: &LoadOptions) -> Result<Value> {
+    let v = match o.format {
+        Format::Json | Format::Yaml => json::parse_bytes(&p[docbase..], &o.json)?,
+        Format::MessagePack => msgpack::parse(&p[docbase..], &o.binary)?,
+        _ => bjdata::parse(&p[docbase..], &o.binary)?,
+    };
+
+    Ok(v)
+}
+
+/// The path of a key: itself when it is a path (`$...`), else the name of a
+/// top-level member — dotted when the name holds no `.`, `[`, `]`, `'` or `\`,
+/// and quoted otherwise, so the name is one member however it looks (C++
+/// `api.cpp`'s `key_path`, with `mmap.cpp`'s `mmap_member` for the name).
+fn key_path(key: &str) -> String {
+    if key.starts_with('$') {
+        return key.to_string();
+    }
+
+    if !key.is_empty() && !key.contains(['.', '[', ']', '\'', '\\']) {
+        return format!("$.{key}");
+    }
+
+    let mut s = String::from("$['");
+
+    for c in key.chars() {
+        if c == '\'' || c == '\\' {
+            s.push('\\');
+        }
+
+        s.push(c);
+    }
+
+    s.push_str("']");
+    s
+}
+
+/// The members the keys name of a document, in the order asked and keyed by
+/// the original key strings; absent ones are left out (C++ `api.cpp`'s
+/// `select_keys`).
+fn select_keys(v: &Value, keys: &[String]) -> Value {
+    let mut m = Vec::new();
+
+    for k in keys {
+        if let Some(x) = mmap::mmap_lookup(v, &key_path(k)) {
+            m.push((k.clone(), x.clone()));
+        }
+    }
+
+    Value::map(m)
 }
 
 /// Read through the JSON-Mmap table `t` of a document starting at `docbase`.
@@ -449,85 +517,85 @@ fn read_located(p: &[u8], docbase: usize, e: &MmapEntry, o: &LoadOptions) -> Val
 /// With no `keys`, the document after the table is read whole. With `keys`,
 /// each wanted path is read through the locator that names it; a path with no
 /// locator of its own is walked inside the value of the locator that holds it
-/// (its ancestor), or inside the document when no locator holds it. C++
-/// `api.cpp`'s keyed load.
+/// (its ancestor), or inside the document when no locator holds it. The result
+/// is an object of the keys that were found, in the order asked, keyed by the
+/// original key strings; absent ones are left out. A table that no longer
+/// matches the file, or a key the table cannot locate, falls back to reading
+/// the document whole and selecting the keys from it (C++ `api.cpp`'s
+/// `keys_by_table` and its fallback in `load_bytes`).
 fn load_table(p: &[u8], t: &MmapTable, docbase: usize, o: &LoadOptions) -> Result<Value> {
-    let want = mmap::load_keys(&o.keys);
-
     // the document itself: read whole (the default with no keys)
-    if o.keys.is_empty() || want.iter().any(|q| q == "$") {
-        let v = match o.format {
-            Format::Json | Format::Yaml => json::parse_bytes(&p[docbase..], &o.json)?,
-            Format::MessagePack => msgpack::parse(&p[docbase..], &o.binary)?,
-            _ => bjdata::parse(&p[docbase..], &o.binary)?,
-        };
-
-        return finish(v, o);
+    if o.keys.is_empty() {
+        return finish(parse_document(p, docbase, o)?, o);
     }
 
-    // a keyed read: one value per wanted path, or the list of them when more
-    // than one is asked for (C++ `load(keys=...)` returns one value per key)
-    let mut out = Vec::new();
-
-    for q in &want {
-        if let Some(e) = t.find(q) {
-            let v = read_located(p, docbase, e, o);
-            out.push(finish(v, o)?);
-            continue;
-        }
-
-        // no locator of its own: walk the wanted path inside a value the
-        // table locates that holds it (its ancestor), or inside the document
-        let host = t
-            .entries
-            .iter()
-            .find(|e| e.path != "$" && q.starts_with(&e.path) && holds(e, q));
-
-        match host {
-            Some(e) => {
-                // the host's value is read; the wanted path continues inside it
-                // by the part after the host's path (`.key` or `[i]` steps)
-                let hv = finish(read_located(p, docbase, e, o), o)?;
-                let rest = format!("${}", &q[e.path.len()..]);
-                out.push(
-                    mmap::mmap_lookup(&hv, &rest)
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                );
-            }
-            None => {
-                // no locator holds it: read the document and walk it there
-                let v = match o.format {
-                    Format::Json | Format::Yaml => json::parse_bytes(&p[docbase..], &o.json)?,
-                    Format::MessagePack => msgpack::parse(&p[docbase..], &o.binary)?,
-                    _ => bjdata::parse(&p[docbase..], &o.binary)?,
-                };
-
-                let v = finish(v, o)?;
-                out.push(mmap::mmap_lookup(&v, q).cloned().unwrap_or(Value::Null));
-            }
-        }
-    }
-
-    if out.is_empty() {
-        return Ok(Value::Null);
-    }
-
-    Ok(if out.len() == 1 {
-        out.pop().unwrap()
-    } else {
-        Value::list(out)
-    })
-}
-
-/// Whether a locator's path is a proper prefix of a wanted path (the wanted
-/// value lives inside the located one).
-fn holds(e: &MmapEntry, q: &str) -> bool {
-    let Some(rest) = q.strip_prefix(&e.path) else {
-        return false;
+    // a table that no longer matches the file is not trusted: the keys come
+    // from a full parse (C++ `keys_by_table`'s ReferenceFileBytes check)
+    let stale = match t.meta_value("ReferenceFileBytes") {
+        Some(b) if b.is_number() => b.as_double().unwrap_or(f64::NAN) != p.len() as f64,
+        _ => false,
     };
 
-    matches!(rest.as_bytes().first(), Some(b'.' | b'['))
+    if !stale {
+        let mut m = Vec::new();
+        let mut ok = true;
+
+        for key in &o.keys {
+            let path = key_path(key);
+
+            // the locator: the path itself, else the longest listed path that
+            // is a proper prefix of it (a `.` or `[` step continues it)
+            let mut e: Option<&MmapEntry> = t.find(&path);
+
+            for e2 in &t.entries {
+                let prefix = e2.path.len() < path.len()
+                    && path.starts_with(&e2.path)
+                    && matches!(path.as_bytes().get(e2.path.len()), Some(b'.' | b'['));
+
+                if prefix && e.is_none_or(|cur| e2.path.len() > cur.path.len()) {
+                    e = Some(e2);
+                }
+            }
+
+            let Some(e) = e else {
+                ok = false; // not listed: the full parse tells whether it exists
+                break;
+            };
+
+            // the value: the locator's bytes, ending where the locator says;
+            // the rest of the path, inside it, when the locator holds a part
+            let hv = match read_located(p, docbase, e, o) {
+                Some(v) => v,
+                None => {
+                    ok = false;
+                    break;
+                }
+            };
+
+            let v = if e.path.len() < path.len() {
+                let rest = format!("${}", &path[e.path.len()..]);
+
+                match mmap::mmap_lookup(&hv, &rest) {
+                    Some(x) => x.clone(),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            } else {
+                hv
+            };
+
+            m.push((key.clone(), finish(v, o)?));
+        }
+
+        if ok {
+            return Ok(Value::map(m));
+        }
+    }
+
+    // the fallback: the document whole, the keys selected from it
+    finish(select_keys(&parse_document(p, docbase, o)?, &o.keys), o)
 }
 
 /// The JSON text options of a save (C++ `api.cpp`'s `json_options`).
@@ -592,20 +660,6 @@ pub fn save(path: &str, v: &Value, o: &SaveOptions) -> Result<()> {
     std::fs::write(path, save_bytes(v, &so)?)?;
 
     Ok(())
-}
-
-/// The canonical table path a key names, as [`mmap::load_keys`] does for one
-/// key: `$` for the document, `$k` the root `k` after it, `.key`/`['key']` a
-/// member, `[i]` an item; a bare name (`a`) or index (`[0]`) names a member or
-/// item of the first root.
-fn normalize_path(k: &str) -> String {
-    if k.starts_with('$') {
-        k.to_string()
-    } else if k.is_empty() || k.starts_with(['.', '[']) {
-        format!("${k}")
-    } else {
-        format!("$.{k}")
-    }
 }
 
 /// One value's bytes in the document format `f`: JSON text or BJData, written
@@ -713,6 +767,10 @@ fn set_path(v: &mut Value, steps: &[crate::mmap::MmapStep], val: Value) -> Resul
 /// Replace the value at `target` in a JSON-Mmap document with `v`, returning
 /// the rewritten bytes.
 ///
+/// `target` is a key as [`LoadOptions::keys`](crate::api::LoadOptions::keys)
+/// names one: a bare name is a top-level member (quoted when it holds `.`,
+/// `[`, `]`, `'` or `\`), a key starting with `$` is a path into the document.
+///
 /// When a JSON-Mmap table leads the document and locates `target`, the new
 /// value's bytes are spliced into the located range and the locators after it
 /// shift to match, so the rest of the document is not touched (C++ `jdai::update`
@@ -752,7 +810,7 @@ pub fn update_bytes(p: &[u8], target: &str, v: &Value, o: &SaveOptions) -> Resul
     };
     let dfmt = if dj { Format::Json } else { Format::Bjdata };
 
-    let q = normalize_path(target);
+    let q = key_path(target);
     let nb = dump_value(v, dfmt, o)?;
 
     // the in-place path: a direct table that locates the target splices the new
@@ -1309,23 +1367,25 @@ mod tests {
             ..Default::default()
         };
         let v = load_bytes(&bytes, &lo).unwrap();
-        assert_eq!(v.as_i64().unwrap(), 1);
+        assert_eq!(v.get("a").unwrap().as_i64().unwrap(), 1);
 
-        // a path with no locator of its own is walked inside the document
+        // a path with no locator of its own is walked inside the document; the
+        // key is the path as asked (a bare `b[1]` would name the member
+        // "b[1]", which is not there)
         let lo = LoadOptions {
-            keys: vec!["b[1]".to_string()],
+            keys: vec!["$.b[1]".to_string()],
             ..Default::default()
         };
         let v = load_bytes(&bytes, &lo).unwrap();
-        assert_eq!(v.as_i64().unwrap(), 3);
+        assert_eq!(v.get("$.b[1]").unwrap().as_i64().unwrap(), 3);
 
-        // a path that is nowhere: null
+        // a path that is nowhere: left out, an empty object
         let lo = LoadOptions {
             keys: vec!["zz".to_string()],
             ..Default::default()
         };
         let v = load_bytes(&bytes, &lo).unwrap();
-        assert!(v.is_null());
+        assert!(v.as_object().unwrap().is_empty());
     }
 
     #[test]
@@ -1359,7 +1419,7 @@ mod tests {
             ..Default::default()
         };
         let v = load_bytes(&bytes, &lo).unwrap();
-        assert_eq!(v.as_i64().unwrap(), 7);
+        assert_eq!(v.get("a").unwrap().as_i64().unwrap(), 7);
 
         // no keys: the whole document
         let lo = LoadOptions {
@@ -1378,14 +1438,60 @@ mod tests {
     }
 
     #[test]
-    fn keys_without_a_table_read_the_whole_document() {
-        // no table: keys cannot prune the read, the document comes whole
+    fn keys_without_a_table_select_the_found_keys() {
+        // no table: the document reads whole, and the keys select from it —
+        // an object of the found keys, absent ones left out (C++ select_keys)
         let lo = LoadOptions {
             keys: vec!["a".to_string()],
             ..Default::default()
         };
         let v = load_bytes(br#"{"a":[1,2,3]}"#, &lo).unwrap();
         assert_eq!(v.get("a").unwrap().as_array().unwrap().len(), 3);
+
+        // a name with a dot is the one member "a.b", not a path into it
+        let lo = LoadOptions {
+            keys: vec!["a.b".to_string()],
+            ..Default::default()
+        };
+        let v = load_bytes(br#"{"a":{"b":1},"a.b":"dotted"}"#, &lo).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), 1);
+        assert_eq!(v.get("a.b").unwrap().as_str().unwrap(), "dotted");
+
+        // a name that is nowhere: an empty object
+        let lo = LoadOptions {
+            keys: vec!["zz".to_string()],
+            ..Default::default()
+        };
+        let v = load_bytes(br#"{"a":1}"#, &lo).unwrap();
+        assert!(v.as_object().unwrap().is_empty());
+
+        // the order asked, and the original key strings as the keys
+        let lo = LoadOptions {
+            keys: vec!["n".to_string(), "a".to_string()],
+            ..Default::default()
+        };
+        let v = load_bytes(br#"{"a":1,"n":2}"#, &lo).unwrap();
+        let m = v.as_object().unwrap();
+        assert_eq!(m[0].0, "n");
+        assert_eq!(m[1].0, "a");
+    }
+
+    #[test]
+    fn keys_name_members_and_paths() {
+        // a bare name is a member; a name with a dot, bracket, quote or
+        // backslash is quoted, so it names the one member however it looks;
+        // a $ key is a path (C++ key_path and mmap_member)
+        assert_eq!(key_path("a"), "$.a");
+        assert_eq!(key_path("a.b"), "$['a.b']");
+        assert_eq!(key_path("b[1]"), "$['b[1]']");
+        // a double quote is no business of a path: the name goes dotted (as
+        // C++'s moved_values test asks for the member `q"uote`)
+        assert_eq!(key_path("q\"uote"), "$.q\"uote");
+        // a single quote or a backslash is quoted, and escaped within
+        assert_eq!(key_path("q'uote"), "$['q\\'uote']");
+        assert_eq!(key_path("back\\slash"), "$['back\\\\slash']");
+        assert_eq!(key_path(""), "$['']");
+        assert_eq!(key_path("$.a[0]"), "$.a[0]");
     }
 
     /// A JSON-Mmap document of `doc` with a `$` locator, the locator `path` at
@@ -1432,19 +1538,20 @@ mod tests {
         // the locator of "a" was rewritten in place; the one of "b" moved by the
         // two bytes the value grew, so a keyed read of it still lands on `[2,3]`
         let lo = LoadOptions {
-            keys: vec!["b[1]".to_string()],
+            keys: vec!["$.b[1]".to_string()],
             ..Default::default()
         };
         let v = load_bytes(&out, &lo).unwrap();
-        assert_eq!(v.as_i64().unwrap(), 3);
+        assert_eq!(v.get("$.b[1]").unwrap().as_i64().unwrap(), 3);
 
-        // and the whole document still parses through the table
+        // and the whole document still parses through the table: the `$` key
+        // names the document itself, and the result is an object keyed by it
         let lo = LoadOptions {
             keys: vec!["$".to_string()],
             ..Default::default()
         };
         let v = load_bytes(&out, &lo).unwrap();
-        assert_eq!(v.get("a").unwrap().as_i64().unwrap(), 100);
+        assert_eq!(v.get("$").unwrap().get("a").unwrap().as_i64().unwrap(), 100);
     }
 
     #[test]
