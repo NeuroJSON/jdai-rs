@@ -1776,9 +1776,9 @@ pub fn soa_eligible(v: &Value, o: &WriteOptions) -> bool {
 /// [`Error::Malformed`] for a value with no plain binary form: a complex N-D
 /// array, or an extension written as UBJSON.
 pub fn dump(v: &Value, o: &WriteOptions) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    dump_to(v, &mut out, o)?;
-    Ok(out)
+    // the writer's own buffer, returned as it is: a second copy into a fresh
+    // Vec would double the work for a large payload
+    Ok(build(v, o)?.cur)
 }
 
 /// Append a value's BJData or UBJSON encoding to `out`.
@@ -1787,11 +1787,17 @@ pub fn dump(v: &Value, o: &WriteOptions) -> Result<Vec<u8>> {
 ///
 /// As [`dump`]; `out` is left unchanged when the write fails.
 pub fn dump_to(v: &Value, out: &mut Vec<u8>, o: &WriteOptions) -> Result<()> {
+    out.extend_from_slice(&build(v, o)?.cur);
+    Ok(())
+}
+
+/// Encode `v` into a fresh writer buffer, the padding and the value both in
+/// place (C++ `dump_bjdata`'s body).
+fn build<'a>(v: &Value, o: &'a WriteOptions) -> Result<BjWriter<'a>> {
     let mut w = BjWriter::new(o, Vec::new(), None);
     w.pad(w.payload_header(v));
     w.any(v)?;
-    out.extend_from_slice(&w.cur);
-    Ok(())
+    Ok(w)
 }
 
 /// The bytes and the JSON-Mmap locators of a value (C++ `dump_bjdata` with

@@ -370,7 +370,16 @@ pub fn load_bytes(p: &[u8], o: &LoadOptions) -> Result<Value> {
         let mut docbase = 0;
         let mut embedded = false;
 
-        if mmap::inline_table(p, json_of(f), &mut t, &mut docbase, Some(&mut embedded)).is_ok() {
+        if mmap::inline_table(
+            p,
+            json_of(f),
+            &mut t,
+            &mut docbase,
+            Some(&mut embedded),
+            o.binary.input_owner.clone(),
+        )
+        .is_ok()
+        {
             let dj = if o.format != Format::Auto {
                 json_of(f)
             } else {
@@ -781,15 +790,14 @@ pub fn load(path: &str, o: &LoadOptions) -> Result<Value> {
         lo.format = format_of_bytes(m.as_bytes());
     }
 
-    if lo.binary.zero_copy {
-        // the views point into the mapping, which the owner keeps alive (C++
-        // api.cpp's load: `lo.binary.input_owner = m.owner`)
-        let owner = Arc::new(Owner::mapped(m));
-        lo.binary.input_owner = Some(Arc::clone(&owner));
-        return load_bytes(owner.bytes(), &lo);
-    }
-
-    load_bytes(m.as_bytes(), &lo)
+    // the owner keeps the mapping alive: for the zero-copy views when they are
+    // asked for (C++ api.cpp's load: `lo.binary.input_owner = m.owner`), and
+    // for the JSON-Mmap table sniff in load_bytes, whose slow-format fallback
+    // parse then reads a document's typed arrays as views it drops rather than
+    // copying the whole document to find there is no table
+    let owner = Arc::new(Owner::mapped(m));
+    lo.binary.input_owner = Some(Arc::clone(&owner));
+    load_bytes(owner.bytes(), &lo)
 }
 
 /// Read a file with its typed arrays as views into a read-only mapping of it:
@@ -887,7 +895,7 @@ pub fn update_bytes(p: &[u8], target: &str, v: &Value, o: &SaveOptions) -> Resul
     let mut t = MmapTable::default();
     let mut docbase = 0;
 
-    if mmap::inline_table(p, json, &mut t, &mut docbase, None).is_err() {
+    if mmap::inline_table(p, json, &mut t, &mut docbase, None, None).is_err() {
         return Err(Error::bad("update: the file has no JSON-Mmap table"));
     }
 
@@ -1288,7 +1296,7 @@ pub fn moved_fraction(path: &str) -> Result<f64> {
     let mut t = MmapTable::default();
     let mut docbase = 0;
 
-    if mmap::inline_table(&bytes, json_of(f), &mut t, &mut docbase, None).is_err() {
+    if mmap::inline_table(&bytes, json_of(f), &mut t, &mut docbase, None, None).is_err() {
         return Ok(0.0);
     }
 
@@ -1336,7 +1344,7 @@ pub fn repack(path: &str, out: &str, slack: usize) -> Result<(u64, u64)> {
     let mut t = MmapTable::default();
     let mut docbase = 0;
 
-    if mmap::inline_table(m.as_bytes(), json_of(f), &mut t, &mut docbase, None).is_err() {
+    if mmap::inline_table(m.as_bytes(), json_of(f), &mut t, &mut docbase, None, None).is_err() {
         return Ok((before, before)); // no table: nothing was moved
     }
 
@@ -2226,7 +2234,7 @@ mod tests {
             let bytes = std::fs::read(p).unwrap();
             let mut t = MmapTable::default();
             let mut docbase = 0;
-            mmap::inline_table(&bytes, json, &mut t, &mut docbase, None).unwrap();
+            mmap::inline_table(&bytes, json, &mut t, &mut docbase, None, None).unwrap();
             assert_eq!(
                 t.meta_value("ReferenceFileBytes")
                     .unwrap()
@@ -2673,7 +2681,7 @@ mod tests {
             let bytes = std::fs::read(p).unwrap();
             let mut t = MmapTable::default();
             let mut docbase = 0;
-            mmap::inline_table(&bytes, json, &mut t, &mut docbase, None).is_ok()
+            mmap::inline_table(&bytes, json, &mut t, &mut docbase, None, None).is_ok()
         };
 
         // the mmap extensions get the table by default, in their own format:
@@ -2761,7 +2769,7 @@ mod tests {
 
             let mut t = MmapTable::default();
             let mut docbase = 0;
-            assert!(mmap::inline_table(&bytes, json, &mut t, &mut docbase, None).is_ok());
+            assert!(mmap::inline_table(&bytes, json, &mut t, &mut docbase, None, None).is_ok());
             assert!(t.find("$").is_some(), "the document is located");
             assert!(t.find("$.name").is_some(), "the member is located");
             // the dotted name is one member, quoted

@@ -31,3 +31,4 @@ pub mod value;
 
 pub use dtype::DType;
 pub use error::{Error, Result};
+pub use value::Owner;

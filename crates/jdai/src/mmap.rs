@@ -29,7 +29,9 @@ use crate::bjwrite;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::json;
-use crate::value::Value;
+use std::sync::Arc;
+
+use crate::value::{Owner, Value};
 
 /// One locator of a [`MmapTable`]: the bytes of one value of a document.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -899,6 +901,11 @@ pub fn embedded_table(v: &Value, depth: i32, t: &mut MmapTable) -> bool {
 /// white space that may follow). `embedded` (optional): set to whether it was
 /// embedded. C++ `mmapi::inline_table`.
 ///
+/// `owner` (optional): what keeps `p` alive, passed to a slow-format table's
+/// parse so its typed arrays are views into `p` rather than copies (C++
+/// `inline_table`'s zero-copy fallback parse). Without it the fallback copies,
+/// which is fine for the few callers that do not hold an owner.
+///
 /// # Errors
 ///
 /// [`Error::Malformed`] when the first root is not a table, or the bytes after
@@ -909,6 +916,7 @@ pub fn inline_table(
     t: &mut MmapTable,
     docbase: &mut usize,
     embedded: Option<&mut bool>,
+    owner: Option<Arc<Owner>>,
 ) -> Result<()> {
     let mut at = 0;
 
@@ -946,8 +954,28 @@ pub fn inline_table(
         first = v;
         at = end;
     } else {
-        // the table is the only thing kept; the document after it is not parsed
-        let o = bjdata::ReadOptions::default();
+        // the table is the only thing kept; the document after it is not parsed.
+        // With an owner the parse is zero-copy (C++ `inline_table`'s fallback):
+        // a typed-array first root becomes a view that is dropped with `first`,
+        // not a copy of the payload - so a file that is a document and not a
+        // table is rejected without its bytes ever being copied
+        let mut o = bjdata::ReadOptions::default();
+
+        // a zero-copy view is only sound when the bytes being parsed lie inside
+        // the owner's; otherwise the fallback copies, as before
+        let viewable = owner.as_ref().is_some_and(|own| {
+            let ob = own.bytes();
+            let base = ob.as_ptr() as usize;
+            let start = p.as_ptr() as usize;
+            start >= base && p.len() <= ob.len() && start - base <= ob.len() - p.len()
+        });
+
+        if viewable {
+            // safe: the check above proved p lies inside the owner's bytes
+            o.zero_copy = true;
+            o.input_owner = owner;
+        }
+
         let (v, n) = bjdata::parse_at(&p[q..], &o)?;
         first = v;
         at = q + n;
@@ -1591,7 +1619,15 @@ mod tests {
         let mut got = MmapTable::default();
         let mut docbase = 0;
         let mut embedded = None;
-        inline_table(&bytes, true, &mut got, &mut docbase, embedded.as_mut()).unwrap();
+        inline_table(
+            &bytes,
+            true,
+            &mut got,
+            &mut docbase,
+            embedded.as_mut(),
+            None,
+        )
+        .unwrap();
         assert_eq!(docbase, bytes.len() - doc.len());
         assert_eq!(got.entries.len(), 2);
 
@@ -1600,14 +1636,14 @@ mod tests {
         bom.extend_from_slice(&bytes);
         let mut got = MmapTable::default();
         let mut docbase = 0;
-        inline_table(&bom, true, &mut got, &mut docbase, None).unwrap();
+        inline_table(&bom, true, &mut got, &mut docbase, None, None).unwrap();
         assert_eq!(docbase, bom.len() - doc.len());
 
         // nothing after the table: no document to describe
         let only = table_bytes(&t, true).unwrap();
         let mut got = MmapTable::default();
         let mut docbase = 0;
-        assert!(inline_table(&only, true, &mut got, &mut docbase, None).is_err());
+        assert!(inline_table(&only, true, &mut got, &mut docbase, None, None).is_err());
     }
 
     #[test]
@@ -1624,14 +1660,22 @@ mod tests {
         let mut got = MmapTable::default();
         let mut docbase = 0;
         let mut embedded = false;
-        inline_table(&bytes, true, &mut got, &mut docbase, Some(&mut embedded)).unwrap();
+        inline_table(
+            &bytes,
+            true,
+            &mut got,
+            &mut docbase,
+            Some(&mut embedded),
+            None,
+        )
+        .unwrap();
         assert!(embedded);
         assert_eq!(docbase, hdr_end);
         assert_eq!(got.entries.len(), 2);
 
         // a table alone describes nothing (C++ test_mmap's "alone.json")
         let alone = table_bytes(&t, true).unwrap();
-        assert!(inline_table(&alone, true, &mut got, &mut docbase, None).is_err());
+        assert!(inline_table(&alone, true, &mut got, &mut docbase, None, None).is_err());
     }
 
     #[test]
@@ -1640,10 +1684,10 @@ mod tests {
         let bytes = br#"{"a":1} {"b":2}"#.to_vec();
         let mut got = MmapTable::default();
         let mut docbase = 0;
-        assert!(inline_table(&bytes, true, &mut got, &mut docbase, None).is_err());
+        assert!(inline_table(&bytes, true, &mut got, &mut docbase, None, None).is_err());
 
         // an empty buffer
-        assert!(inline_table(b"", true, &mut got, &mut docbase, None).is_err());
+        assert!(inline_table(b"", true, &mut got, &mut docbase, None, None).is_err());
 
         // BJData: a list of records, then a document
         let t = sample_table();
@@ -1652,7 +1696,7 @@ mod tests {
         let doc_at = bytes.len() - 4;
         let mut got = MmapTable::default();
         let mut docbase = 0;
-        inline_table(&bytes, false, &mut got, &mut docbase, None).unwrap();
+        inline_table(&bytes, false, &mut got, &mut docbase, None, None).unwrap();
         assert_eq!(docbase, doc_at);
     }
 
@@ -1791,7 +1835,7 @@ mod tests {
         bytes.extend_from_slice(b"\n  {\"a\":1}");
         let mut got = MmapTable::default();
         let mut docbase = 0;
-        inline_table(&bytes, true, &mut got, &mut docbase, None).unwrap();
+        inline_table(&bytes, true, &mut got, &mut docbase, None, None).unwrap();
         assert_eq!(docbase, tab);
         assert_eq!(got.entries.len(), 2);
 
@@ -1802,7 +1846,7 @@ mod tests {
         bytes.extend_from_slice(b"\n[1, 2, 3]");
         let mut got = MmapTable::default();
         let mut docbase = 0;
-        inline_table(&bytes, true, &mut got, &mut docbase, None).unwrap();
+        inline_table(&bytes, true, &mut got, &mut docbase, None, None).unwrap();
         assert_eq!(docbase, tab);
         assert_eq!(got.entries.len(), 2);
     }
