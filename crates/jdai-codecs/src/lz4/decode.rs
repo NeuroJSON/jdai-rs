@@ -44,26 +44,52 @@ fn read_variable_length(
 }
 
 /// Copy a match of `len` bytes to `out[op..]` from `out[match_at..]`, in
-/// place, the way the safe loop does: for offsets under eight, byte at a
-/// time (`LZ4_memcpy_using_offset`); otherwise eight bytes at a time, the
-/// source chasing the destination so overlapping matches stay correct. The
-/// C original may overwrite up to seven bytes past the end with the same
-/// bytes; that overshoot is invisible here because the caller truncates.
+/// place. The C original (`LZ4_memcpy_using_offset`) copies eight bytes at a
+/// time, overshooting the end by up to seven into the buffer's slack; here the
+/// buffer may be exactly the decoded size (the reader decodes straight into
+/// it), so the eight-byte copies stay in bounds and the odd tail goes a byte
+/// at a time. An offset of one, two or four repeats a short pattern: the
+/// pattern is built once into a local and copied eight bytes at a time, which
+/// is what makes a long run of one byte (a field of zeros, say) decode fast
+/// instead of a byte at a time.
 #[inline]
 fn copy_match_inplace(out: &mut [u8], op: usize, match_at: usize, len: usize, offset: usize) {
     let cpy = op + len;
+
+    // A pattern of one, two or four bytes, repeated to sixteen. Sixteen (not
+    // eight) so a long run of one byte — a field of zeros — copies in half the
+    // iterations. The C original's `LZ4_memcpy_using_offset` switches on
+    // exactly these three offsets (three falls through to the base copy below,
+    // which does not need a period that divides the chunk).
+    if offset == 1 || offset == 2 || offset == 4 {
+        let mut v = [0u8; 16];
+
+        for k in 0..16 {
+            v[k] = out[match_at + (k % offset)];
+        }
+
+        let mut d = op;
+
+        while d + 16 <= cpy {
+            out[d..d + 16].copy_from_slice(&v);
+            d += 16;
+        }
+
+        while d < cpy {
+            out[d] = v[(d - op) % offset];
+            d += 1;
+        }
+
+        return;
+    }
+
+    // An offset under eight that is not one of the pattern offsets above
+    // (three, five, six, seven): the match overlaps itself within any word, so
+    // copy a byte at a time — the source chases the destination by the offset
+    // and each byte sees the one the match needs. Rare, and correctness first.
     if offset < 8 {
-        // `LZ4_memcpy_using_offset`: place the first four bytes, then step
-        // the source by one per byte (the offset is at least one, and a zero
-        // offset was rejected before the call).
         let mut d = op;
         let mut s = match_at;
-        let n = len.min(4);
-        for k in 0..n {
-            out[d + k] = out[s + k];
-        }
-        d += n;
-        s += n;
         while d < cpy {
             out[d] = out[s];
             d += 1;
@@ -71,11 +97,13 @@ fn copy_match_inplace(out: &mut [u8], op: usize, match_at: usize, len: usize, of
         }
         return;
     }
-    // Eight bytes at a time, reading each chunk into a local array first so
-    // the copy stays well-defined when the match overlaps itself (the
-    // source lags the destination by the offset).
+
+    // Eight bytes at a time, reading each chunk into a local first so the copy
+    // stays well-defined; the offset is at least eight, so the source never
+    // overlaps the chunk being written and the local is a formality.
     let mut d = op;
     let mut s = match_at;
+
     while d + 8 <= cpy {
         let mut chunk = [0u8; 8];
         chunk.copy_from_slice(&out[s..s + 8]);
@@ -83,9 +111,9 @@ fn copy_match_inplace(out: &mut [u8], op: usize, match_at: usize, len: usize, of
         d += 8;
         s += 8;
     }
+
     while d < cpy {
-        let b = out[s];
-        out[d] = b;
+        out[d] = out[s];
         d += 1;
         s += 1;
     }

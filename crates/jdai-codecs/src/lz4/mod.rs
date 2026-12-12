@@ -298,6 +298,18 @@ mod tests {
         }
         v.push(("runs", runs));
 
+        // A long run of a single byte: the shape a field of zeros takes, and
+        // the one the offset-1 pattern path exists for.
+        v.push(("zeros", vec![0u8; 1024 * 1024]));
+
+        // A short-period pattern over a long stretch, so matches overlap by
+        // more than one word (offsets 2 and 4).
+        let mut period = Vec::new();
+        for i in 0..200_000u32 {
+            period.push((i % 4) as u8);
+        }
+        v.push(("period4", period));
+
         // A repeating pattern with long matches and overlaps.
         let pat = b"abcdefgh".to_vec();
         let mut overlap = Vec::new();
