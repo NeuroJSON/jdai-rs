@@ -196,6 +196,42 @@ pub fn decompress(method: &str, bytes: &[u8], size: usize) -> Result<Vec<u8>, Js
         .map_err(|e| convert::js_error(&format!("jdai: {method}: {e}")))
 }
 
+/// The JSON-Mmap table that leads `bytes` — the first bytes of a file, for
+/// reading one value of a large document without reading it whole, as the C++
+/// build's `jw_mmap_table` does.
+///
+/// It returns `{ table, docbase }`, or null when `bytes` hold no table or too
+/// few bytes to hold all of it (read more bytes and ask again). `table` is
+/// `[[name, value], ..., [path, [start, length, ...]], ...]` — the metadata
+/// records, then one locator per value the table places — and the locators'
+/// positions count from `docbase`, the byte after the table's last one. A
+/// caller reads the bytes a locator names (a `File.slice` or an HTTP Range) and
+/// hands them to [`load`] to read that value alone.
+#[wasm_bindgen]
+pub fn mmap_table(bytes: &[u8], json: bool) -> Result<JsValue, JsValue> {
+    let mut t = ::jdai::mmap::MmapTable::default();
+    let mut docbase = 0usize;
+
+    if ::jdai::mmap::inline_table(bytes, json, &mut t, &mut docbase, None, None).is_err() {
+        return Ok(JsValue::NULL); // no table, or too few bytes: read more
+    }
+
+    let o = js_sys::Object::new();
+    js_sys::Reflect::set(
+        &o,
+        &JsValue::from_str("table"),
+        &convert::to_js(&t.to_value()),
+    )
+    .map_err(|e| convert::js_error(&format!("{e:?}")))?;
+    js_sys::Reflect::set(
+        &o,
+        &JsValue::from_str("docbase"),
+        &JsValue::from_f64(docbase as f64),
+    )
+    .map_err(|e| convert::js_error(&format!("{e:?}")))?;
+    Ok(o.into())
+}
+
 #[cfg(all(test, target_family = "wasm"))]
 mod tests {
     use js_sys::{Array, Float64Array, Object, Reflect, Uint8Array};
@@ -401,5 +437,31 @@ mod tests {
     fn malformed_bytes_are_a_thrown_error() {
         let e = super::load(&bytes_js(&[0x5b, 0x24]), JsValue::NULL).unwrap_err();
         assert!(e.as_string().unwrap_or_default().contains("jdai"));
+    }
+
+    #[wasm_bindgen_test]
+    fn the_mmap_table_is_found_in_the_first_bytes() {
+        let v = obj(&[("a", JsValue::from(1)), ("b", JsValue::from_str("x"))]);
+        let bytes = super::save(
+            &v,
+            obj(&[
+                ("format", JsValue::from_str("bjdata")),
+                ("mmap", JsValue::from_bool(true)),
+            ]),
+        )
+        .unwrap();
+
+        // a document saved with a table: the table is found in its first bytes
+        let t = super::mmap_table(&bytes, false).unwrap();
+        assert!(!t.is_null(), "a document saved with mmap has a table");
+        let table = Reflect::get(&t, &JsValue::from_str("table")).unwrap();
+        let arr: Array = table.unchecked_into();
+        assert!(arr.length() >= 2, "the table locates the members");
+        let docbase = Reflect::get(&t, &JsValue::from_str("docbase")).unwrap();
+        assert!(docbase.as_f64().unwrap() > 0.0);
+
+        // a document with no table reads as null
+        let plain = super::save(&v, obj(&[("format", JsValue::from_str("bjdata"))])).unwrap();
+        assert!(super::mmap_table(&plain, false).unwrap().is_null());
     }
 }
