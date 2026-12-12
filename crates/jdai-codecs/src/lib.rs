@@ -23,7 +23,10 @@
 //! library for allocation and threads, as jdai does.
 
 #![deny(missing_docs)]
-#![forbid(unsafe_op_in_unsafe_fn)]
+// The codecs are pure Rust: the one C dependency (`.xz`'s liblzma, via `xz2`)
+// is behind this crate's safe API, so no `unsafe` lives here and none may be
+// added. (The weaker `unsafe_op_in_unsafe_fn` is subsumed by this.)
+#![forbid(unsafe_code)]
 
 pub mod base64;
 pub mod checksums;

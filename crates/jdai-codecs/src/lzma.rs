@@ -27,6 +27,20 @@ use crate::{BadData, Result};
 /// ask for more than this.
 const MAX_AUTO: usize = 1 << 30;
 
+/// Decode a raw LZMA stream, turning any panic the SDK's decoder raises on
+/// corrupt data (an out-of-range state, a malformed match, a props byte it will
+/// not accept) into a [`BadData`], as every other codec here does. `decode_raw`
+/// is infallible — it returns a `Vec`, not a `Result` — so a malformed stream
+/// would otherwise take the process down; the C++ side throws `BadData` instead.
+fn decode_raw_checked(body: &[u8], props: &[u8; 5], out_len: usize) -> Result<Vec<u8>> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decode_raw(body, props, out_len)
+    })) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(BadData("corrupt .lzma data".into())),
+    }
+}
+
 /// The level capped into the SDK's 0..9, as jdai's `clamp_level`.
 fn clamp_level(level: i32) -> u32 {
     if level < 0 {
@@ -73,6 +87,15 @@ pub fn lzma_decompress(p: &[u8], expected: usize) -> Result<Vec<u8>> {
     let size = u64::from_le_bytes(p[5..13].try_into().expect("twelve bytes"));
     let body = &p[13..];
 
+    // the dictionary size the props bytes ask for: a corrupt header can claim an
+    // absurd one, and the decoder would allocate it up front (an abort, not a
+    // catchable error), so it is capped as the output is
+    let dict = u32::from_le_bytes([props[1], props[2], props[3], props[4]]) as usize;
+
+    if dict > MAX_AUTO {
+        return Err(BadData("the .lzma dictionary is beyond the limit".into()));
+    }
+
     // xz-utils writes an unknown size (all ones) when it does not store one; the
     // LZMA stream then ends with the end marker, and decode_raw stops there, so an
     // upper bound generous enough to reach the marker decodes it exactly. The
@@ -80,7 +103,7 @@ pub fn lzma_decompress(p: &[u8], expected: usize) -> Result<Vec<u8>> {
     // one on real data) plus a floor for a tiny body.
     if size == u64::MAX {
         let bound = body.len().saturating_mul(4096).clamp(1 << 16, MAX_AUTO);
-        return Ok(decode_raw(body, &props, bound));
+        return decode_raw_checked(body, &props, bound);
     }
 
     // a known size: the header's, or the caller's when the header holds none
@@ -98,7 +121,7 @@ pub fn lzma_decompress(p: &[u8], expected: usize) -> Result<Vec<u8>> {
         return Err(BadData("the .lzma size is beyond the limit".into()));
     }
 
-    Ok(decode_raw(body, &props, out_len))
+    decode_raw_checked(body, &props, out_len)
 }
 
 #[cfg(test)]
@@ -133,6 +156,30 @@ mod tests {
         bad.extend_from_slice(&(1u64 << 40).to_le_bytes()); // a size beyond the cap
         bad.extend_from_slice(&[0u8; 8]);
         assert!(lzma_decompress(&bad, 0).is_err());
+    }
+
+    #[test]
+    fn corrupt_data_is_an_error_not_a_panic() {
+        // The SDK's decoder panics on data it cannot make sense of; the container
+        // turns that into a BadData, so a corrupt file cannot take the process
+        // down (as every other codec here does not).
+        let mut bad = vec![0x5Du8; 5];
+        bad.extend_from_slice(&1000u64.to_le_bytes());
+        bad.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x42]); // not an LZMA body
+        let _ = lzma_decompress(&bad, 0); // must not panic
+
+        // props claiming an absurd dictionary: rejected by the cap, never allocated
+        let mut huge_dict = vec![0x5Du8]; // props[0]: lc=3, lp=0, pb=2
+        huge_dict.extend_from_slice(&u32::MAX.to_le_bytes()); // props[1..5]: a 4 GiB dictionary
+        huge_dict.extend_from_slice(&0u64.to_le_bytes());
+        assert!(lzma_decompress(&huge_dict, 0).is_err());
+
+        // a corrupt body of a real stream: no panic, whatever it decodes to
+        let mut real = lzma_compress(&b"the quick brown fox".repeat(20), 6).expect("compress");
+        let n = real.len();
+        real[n - 1] ^= 0xFF;
+        real[n / 2] ^= 0xFF;
+        let _ = lzma_decompress(&real, 0); // must not panic
     }
 
     #[test]
