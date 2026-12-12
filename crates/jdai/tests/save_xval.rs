@@ -10,6 +10,7 @@
 
 use jdai::api::{save, save_bytes, Format, LoadOptions, MmapMode, SaveOptions};
 use jdai::dtype::DType;
+use jdai::json::{JsonWriteOptions, NonFinite};
 use jdai::value::{NdArray, Order, Value};
 use std::path::Path;
 
@@ -103,6 +104,126 @@ fn the_saves_are_the_bytes_the_cpp_writes() {
     }
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The probe's `numbers()`: the same battery — the awkward doubles and
+/// floats in arrays of their element type, and the integer scalars.
+fn numbers() -> Value {
+    let ds: [f64; 25] = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.5,
+        7.0,
+        0.1,
+        1e-4,
+        1e-5,
+        1.23456789012345e-7,
+        1e15,
+        1e16,
+        1e30,
+        -1e30,
+        9007199254740991.0,
+        9007199254740992.0,
+        1234567890123456789.0,
+        0.30000000000000004,
+        5e-324,
+        1.7976931348623157e308,
+        -4.67441e-123,
+        1.0 / 3.0,
+        2.0 / 3.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+
+    // The f32 entries keep the exact digits of the C++ battery, including the
+    // shortest round-trip spellings of FLT_MAX and the smallest denormal.
+    #[allow(clippy::excessive_precision)]
+    let fs: [f32; 11] = [
+        1.5,
+        0.1,
+        1e-5,
+        1e-7,
+        3.4028235e38,
+        1.1754944e-38,
+        1.4012985e-45,
+        -0.0,
+        16777216.0,
+        0.3,
+        1.0 / 3.0,
+    ];
+
+    let mut d = NdArray::make(DType::Double, &[ds.len() as u64], Order::RowMajor, false).unwrap();
+
+    for (k, chunk) in d.bytes_mut().chunks_mut(8).enumerate() {
+        chunk.copy_from_slice(&ds[k].to_le_bytes());
+    }
+
+    let mut s = NdArray::make(DType::Single, &[fs.len() as u64], Order::RowMajor, false).unwrap();
+
+    for (k, chunk) in s.bytes_mut().chunks_mut(4).enumerate() {
+        chunk.copy_from_slice(&fs[k].to_le_bytes());
+    }
+
+    Value::map(vec![
+        ("i8".to_string(), Value::integer(-128, DType::Int8)),
+        ("i16".to_string(), Value::integer(-32768, DType::Int16)),
+        ("i32".to_string(), Value::integer(-2147483648, DType::Int32)),
+        ("i64".to_string(), Value::integer(i64::MIN, DType::Int64)),
+        ("u8".to_string(), Value::uinteger(255, DType::UInt8)),
+        ("u16".to_string(), Value::uinteger(65535, DType::UInt16)),
+        (
+            "u32".to_string(),
+            Value::uinteger(4294967295, DType::UInt32),
+        ),
+        ("u64".to_string(), Value::uinteger(u64::MAX, DType::UInt64)),
+        ("d".to_string(), Value::nd(d)),
+        ("s".to_string(), Value::nd(s)),
+    ])
+}
+
+#[test]
+fn the_number_formats_match_the_cpp() {
+    let n = numbers();
+
+    // JSON text: the %.Pg layout of the shortest round trip, NaN and Inf as
+    // the nonfinite mode says (the default keeps them out)
+    let got = save_bytes(
+        &n,
+        &SaveOptions {
+            format: Format::Json,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(got, golden("numbers_json"));
+
+    // BJData: the numbers' bits
+    let got = save_bytes(
+        &n,
+        &SaveOptions {
+            format: Format::Bjdata,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(got, golden("numbers_bj"));
+
+    // JSON with the literal non-finite forms
+    let got = save_bytes(
+        &n,
+        &SaveOptions {
+            format: Format::Json,
+            json: JsonWriteOptions {
+                nonfinite: NonFinite::Literal,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(got, golden("numbers_json_literal"));
 }
 
 #[test]

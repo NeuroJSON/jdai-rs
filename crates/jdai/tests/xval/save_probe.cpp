@@ -14,6 +14,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 
 #include "jdai/jdai.hpp"
@@ -54,6 +55,81 @@ std::string read_file(const std::string& path) {
 
     std::fclose(f);
     return s;
+}
+
+/// The number battery: the awkward doubles and floats — whole numbers and
+/// those past 2^53, the exponent thresholds of the %.Pg layout, the classic
+/// rounding cases, the extremes and the non-finite ones — in arrays of their
+/// element type, and the integer scalars of every width.
+jdai::Value numbers() {
+    const double ds[] = {
+        0.0,
+        -0.0,
+        1.0,
+        -1.5,
+        7.0,
+        0.1,
+        1e-4,
+        1e-5,
+        1.23456789012345e-7,
+        1e15,
+        1e16,
+        1e30,
+        -1e30,
+        9007199254740991.0,
+        9007199254740992.0,
+        1234567890123456789.0,
+        0.30000000000000004,
+        5e-324,
+        1.7976931348623157e308,
+        -4.67441e-123,
+        1.0 / 3.0,
+        2.0 / 3.0,
+        std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(),
+    };
+
+    jdai::NDArray d = jdai::NDArray::make(jdai::DType::Double, {sizeof(ds) / sizeof(ds[0])});
+    double* pd = d.mutable_data<double>();
+
+    for (size_t k = 0; k < d.numel(); ++k) {
+        pd[k] = ds[k];
+    }
+
+    const float fs[] = {
+        1.5f,
+        0.1f,
+        1e-5f,
+        1e-7f,
+        3.4028235e38f,
+        1.1754944e-38f,
+        1.4012985e-45f,
+        -0.0f,
+        16777216.0f,
+        0.3f,
+        1.0f / 3.0f,
+    };
+
+    jdai::NDArray s = jdai::NDArray::make(jdai::DType::Single, {sizeof(fs) / sizeof(fs[0])});
+    float* ps = s.mutable_data<float>();
+
+    for (size_t k = 0; k < s.numel(); ++k) {
+        ps[k] = fs[k];
+    }
+
+    jdai::Value v = jdai::Value::object();
+    v["i8"] = static_cast<signed char>(-128);
+    v["i16"] = static_cast<short>(-32768);
+    v["i32"] = static_cast<int>(-2147483648LL);
+    v["i64"] = static_cast<long long>(-9223372036854775807LL - 1);
+    v["u8"] = static_cast<unsigned char>(255);
+    v["u16"] = static_cast<unsigned short>(65535);
+    v["u32"] = static_cast<unsigned int>(4294967295U);
+    v["u64"] = static_cast<unsigned long long>(18446744073709551615ULL);
+    v["d"] = d;
+    v["s"] = s;
+    return v;
 }
 
 /// The sample document: a plain member, one with a dot in its name (the one
@@ -107,6 +183,25 @@ int main(int argc, char** argv) {
         jdai::SaveOptions o;
         o.format = jdai::Format::JSON;
         write_file(dir + "/json_plain", jdai::save_bytes(v, o));
+    }
+
+    // the number battery: JSON text (NaN and Inf as the nonfinite mode says)
+    // and BJData (their bits), and JSON with the literal non-finite forms
+    {
+        const jdai::Value n = numbers();
+
+        jdai::SaveOptions o;
+        o.format = jdai::Format::JSON;
+        write_file(dir + "/numbers_json", jdai::save_bytes(n, o));
+
+        jdai::SaveOptions b;
+        b.format = jdai::Format::BJData;
+        write_file(dir + "/numbers_bj", jdai::save_bytes(n, b));
+
+        jdai::SaveOptions lit;
+        lit.format = jdai::Format::JSON;
+        lit.json.nonfinite = jdai::JsonWriteOptions::NonFiniteLiteral;
+        write_file(dir + "/numbers_json_literal", jdai::save_bytes(n, lit));
     }
 
     {

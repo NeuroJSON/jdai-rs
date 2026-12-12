@@ -24,3 +24,17 @@ a 1000-element double array. The goldens are:
 - `file_pmat`, `file_jmat`, `file_plain` — `save` to a file: the default
   (`MmapMode::Auto`) writes the table for the `.pmat` (BJData) and `.jmat`
   (JSON) names and not for a plain `.json`
+
+The number battery the probe saves (`numbers()`) must stay in step with
+`numbers()` in `save_xval.rs`: 25 doubles (including `-0`, `±1`, `±0.1`,
+`1e-5`, `1e-7`, `1e16`, `1e30`, `±(2^53±1)`, `1.23456789012345e18`,
+`0.30000000000000004`, the denormal `5e-324`, `DBL_MAX`, `-4.67441e-123`,
+`1/3`, `2/3`, `NaN`, `±Inf`), 11 floats (including the denormal
+`1.4012985e-45` and `FLT_MAX`) and the eight integer scalars i8/i16/i32/i64
+and u8/u16/u32/u64. The goldens are:
+
+- `numbers_json` — plain JSON, default non-finite mode (`NaN`/`±Inf` write
+  as `null`)
+- `numbers_bj` — plain BJData: the exact bits of every double and float
+- `numbers_json_literal` — plain JSON with `NonFinite::Literal`, so the
+  goldens show `NaN`, `Infinity` and `-Infinity` as written
