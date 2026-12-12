@@ -1,0 +1,1 @@
+bjd2json from mycode/led packages/ledcore/vendor/bjdata.pas 29450c6 2026-09-13, sha256 f3ff2d56d0fe45ad; Apache-2.0 (the holder's)

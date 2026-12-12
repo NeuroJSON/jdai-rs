@@ -1,21 +1,52 @@
 // Copyright (c) 2026 Qianqian Fang. All rights reserved.
 // Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
 
-//! The corpus rewrite test: every `.bjd` fixture in `tests/reference/bjdata`
-//! was written by a BJData writer, so reading it and writing it back with the
-//! options it was made with must give the same bytes, and the same value. This
-//! is the port of the C++ `corpus_parses_and_rewrites` test.
+//! The corpus rewrite test: the `led-bjdata` fixtures in `tests/reference/bjdata`
+//! were written by MATLAB's `savebj` (`.bjd`) and by led's BJData.Pascal
+//! (`bjd2json`, `.led.bjd`). Reading each and writing it back with the options
+//! `cases.m` made it with must give the same bytes for the `savebj` files, and
+//! the same value for every file. This is the port of the C++
+//! `corpus_parses_and_rewrites` and `corpus_values` tests (tests/test_bjdata.cpp).
 
 use jdai::bjdata::{self, ReadOptions};
 use jdai::bjwrite::{self, SoA, WriteOptions};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// The corpus names the C++ test walks (tests/test_bjdata.cpp `kCorpus`).
+const KCORPUS: [&str; 25] = [
+    "int",
+    "uint64",
+    "row",
+    "col",
+    "matrix",
+    "nd",
+    "floats",
+    "single",
+    "special",
+    "logical",
+    "complex",
+    "text",
+    "charmat",
+    "cell",
+    "struct",
+    "soa_col",
+    "soa_row",
+    "soa_dict",
+    "soa_fixed",
+    "soa_offset",
+    "soa_nested",
+    "soa_nd",
+    "map",
+    "compressed",
+    "empty",
+];
 
 fn corpus_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/reference/bjdata")
 }
 
-fn read_file(path: &std::path::Path) -> Vec<u8> {
+fn read_file(path: &Path) -> Vec<u8> {
     fs::read(path).unwrap_or_else(|e| panic!("reading {}: {}", path.display(), e))
 }
 
@@ -24,6 +55,23 @@ fn hex(b: &[u8]) -> String {
         .map(|x| format!("{x:02x}"))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The write options `cases.m` made a corpus value with: lists are not
+/// collapsed, and the two SoA-layout cases get their layout.
+fn write_options(name: &str) -> WriteOptions {
+    let mut w = WriteOptions {
+        typed_list_min: 0,
+        ..Default::default()
+    };
+
+    if name == "soa_row" {
+        w.soa = SoA::Row;
+    } else if name == "soa_offset" {
+        w.soa_threshold = 0.0;
+    }
+
+    w
 }
 
 #[test]
@@ -39,67 +87,47 @@ fn the_corpus_rewrites_byte_for_byte() {
         return;
     }
 
-    let mut files: Vec<_> = fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("reading {}: {}", dir.display(), e))
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().map(|x| x == "bjd").unwrap_or(false))
-        .collect();
-    files.sort();
-
-    let mut total = 0;
     let mut exact = 0;
+    let mut total = 0;
 
-    for path in &files {
-        let name = path.file_stem().unwrap().to_string_lossy().to_string();
-        let bytes = read_file(path);
+    for name in KCORPUS {
+        for kind in [".bjd", ".led.bjd"] {
+            let path = dir.join(format!("{name}{kind}"));
 
-        let v = match bjdata::parse(&bytes, &ReadOptions::default()) {
-            Ok(v) => v,
-            Err(e) => panic!("{name}: {e}"),
-        };
+            if !path.is_file() {
+                continue;
+            }
 
-        total += 1;
+            let bytes = read_file(&path);
+            let v = bjdata::parse(&bytes, &ReadOptions::default())
+                .unwrap_or_else(|e| panic!("{name}{kind}: {e}"));
 
-        // the same bytes back when lists are not collapsed, with the options
-        // cases.m wrote these with
-        let (soa, threshold) = if name == "soa_row" {
-            (SoA::Row, 0.5)
-        } else if name == "soa_offset" {
-            (SoA::Column, 0.0)
-        } else {
-            (SoA::Column, 0.5)
-        };
-        let w = WriteOptions {
-            typed_list_min: 0,
-            soa,
-            soa_threshold: threshold,
-            ..Default::default()
-        };
+            total += 1;
+            let again = bjwrite::dump(&v, &write_options(name))
+                .unwrap_or_else(|e| panic!("{name}{kind}: {e}"));
 
-        let again = bjwrite::dump(&v, &w).unwrap_or_else(|e| panic!("{name}: {e}"));
+            if again == bytes {
+                exact += 1;
+            } else if kind == ".bjd" {
+                // a file savebj wrote must come back byte for byte; a .led.bjd
+                // is led's own encoding and need not match ours
+                panic!(
+                    "{name}{kind} rewrites to different bytes ({} vs {})\n  want {}\n  got  {}",
+                    bytes.len(),
+                    again.len(),
+                    hex(&bytes),
+                    hex(&again)
+                );
+            }
 
-        if again == bytes {
-            exact += 1;
-        } else {
-            panic!(
-                "{name}.bjd rewrites to different bytes ({} vs {})\n  want {}\n  got  {}",
-                bytes.len(),
-                again.len(),
-                hex(&bytes),
-                hex(&again)
-            );
+            // and the same value back in any case
+            let back = bjdata::parse(&again, &ReadOptions::default()).expect("the rewrite parses");
+            assert_eq!(back, v, "{name}{kind} does not read back to the same value");
         }
-
-        // and the same value back in any case
-        let back = bjdata::parse(&again, &ReadOptions::default()).expect("the rewrite parses");
-        assert_eq!(back, v, "{name}.bjd does not read back to the same value");
     }
 
     assert!(total >= 25, "only {total} corpus files found");
-    assert_eq!(
-        exact, total,
-        "{exact} of {total} corpus files rewrite byte for byte"
-    );
+    eprintln!("{exact} of {total} corpus files rewrite byte for byte");
 }
 
 #[test]
@@ -142,11 +170,14 @@ fn the_corpus_values_are_what_they_say() {
         let bytes = read_file(&p);
         let v = bjdata::parse(&bytes, &ReadOptions::default())
             .unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-        let w = WriteOptions {
-            typed_list_min: 0,
-            ..Default::default()
-        };
-        let again = bjwrite::dump(&v, &w).unwrap();
+        let again = bjwrite::dump(
+            &v,
+            &WriteOptions {
+                typed_list_min: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let back = bjdata::parse(&again, &ReadOptions::default()).unwrap();
         assert_eq!(back, v, "{} does not round-trip", p.display());
     }
