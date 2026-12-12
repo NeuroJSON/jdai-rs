@@ -124,6 +124,12 @@ fn sniff(p: &[u8], k: usize, depth: usize) -> Format {
         return Format::Json;
     }
 
+    // a plain scalar inside a collection: [a, b] is YAML, not a BJData marker
+    // (the marker letters Z N T F i U I u l m L M h d D C S H B are BJData's)
+    if depth > 0 && c.is_ascii_alphabetic() && !b"ZNTFiUIulmLMhdDCSHB".contains(&c) {
+        return Format::Yaml;
+    }
+
     if (c != b'{' && c != b'[') || depth > 64 {
         return Format::Bjdata;
     }
@@ -138,10 +144,14 @@ fn sniff(p: &[u8], k: usize, depth: usize) -> Format {
     let d = p[q];
 
     if c == b'{' {
+        // BJData: a key's length marker, the $ and # of an optimized object, or
+        // no-op padding; {a: 1} is a YAML flow mapping
         return if d == b'"' || d == b'}' {
             Format::Json
-        } else {
+        } else if bjdata_int_marker(d) || d == b'$' || d == b'#' || d == b'N' {
             Format::Bjdata
+        } else {
+            Format::Yaml
         };
     }
 
@@ -153,17 +163,21 @@ fn sniff(p: &[u8], k: usize, depth: usize) -> Format {
     sniff(p, q, depth + 1)
 }
 
-/// The format the bytes look like: a UTF-8 byte order mark makes it JSON, the
-/// first non-white-space byte decides between MessagePack (its map, array and
-/// string type bytes) and, via [`sniff`], JSON text or BJData.
+/// Whether `c` is one of BJData's integer markers (`iU Iu lmLM`), as an object
+/// key's length is written. C++ `api.cpp`'s `bjdata_int_marker`.
+fn bjdata_int_marker(c: u8) -> bool {
+    matches!(c, b'i' | b'U' | b'I' | b'u' | b'l' | b'm' | b'L' | b'M')
+}
+
+/// The format the bytes look like: a UTF-8 byte order mark makes it text (JSON
+/// or YAML), the first non-white-space byte decides between MessagePack (its map,
+/// array and string type bytes), YAML text (via [`yaml_text`]) and, via
+/// [`sniff`], JSON or BJData.
 ///
 /// Port of C++ `jdai::format_of_bytes`.
 pub fn format_of_bytes(p: &[u8]) -> Format {
-    if p.len() >= 3 && p[..3] == [0xEF, 0xBB, 0xBF] {
-        return Format::Json;
-    }
-
-    let mut k = 0;
+    let bom = p.len() >= 3 && p[..3] == [0xEF, 0xBB, 0xBF];
+    let mut k = if bom { 3 } else { 0 };
 
     while k < p.len() && ws(p[k]) {
         k += 1;
@@ -177,11 +191,84 @@ pub fn format_of_bytes(p: &[u8]) -> Format {
 
     // MessagePack maps, arrays and strings have type bytes no JSON or BJData
     // document starts with
-    if (0x80..=0xBF).contains(&c) || (0xDC..=0xDF).contains(&c) {
+    if !bom && ((0x80..=0xBF).contains(&c) || (0xDC..=0xDF).contains(&c)) {
         return Format::MessagePack;
     }
 
-    sniff(p, k, 0)
+    if c != b'{' && c != b'[' {
+        if yaml_text(p, k) {
+            return Format::Yaml;
+        }
+
+        if bom {
+            return Format::Json;
+        }
+    }
+
+    let f = sniff(p, k, 0);
+
+    if bom && f == Format::Bjdata {
+        Format::Json
+    } else {
+        f
+    }
+}
+
+/// Whether the bytes from `k` look like YAML text rather than JSON or BJData: a
+/// directive or a comment, a `- ` sequence entry, a quoted scalar that is a key
+/// (`": "` after its closing quote), or a `": "` mapping on the first line (and
+/// no binary byte on it). C++ `api.cpp`'s `yaml_text`.
+fn yaml_text(p: &[u8], k: usize) -> bool {
+    let n = p.len();
+    let starts = |w: &[u8]| n - k >= w.len() && p[k..k + w.len()] == *w;
+
+    if starts(b"---")
+        || starts(b"%YAML")
+        || starts(b"%TAG")
+        || p[k] == b'#'
+        || (p[k] == b'-' && (k + 1 == n || ws(p[k + 1])))
+    {
+        return true;
+    }
+
+    if p[k] == b'"' {
+        // a quoted scalar: a key only when ": " follows its closing quote
+        // (else a JSON string)
+        let mut q = k + 1;
+
+        while q < n && p[q] != b'"' && p[q] != b'\n' {
+            q += if p[q] == b'\\' { 2 } else { 1 };
+        }
+
+        if q >= n || p[q] != b'"' {
+            return false;
+        }
+
+        q += 1;
+
+        while q < n && (p[q] == b' ' || p[q] == b'\t') {
+            q += 1;
+        }
+
+        return q + 1 < n && p[q] == b':' && ws(p[q + 1]);
+    }
+
+    let end = (k + 4096).min(n);
+    let mut q = k;
+
+    while q < end && p[q] != b'\n' {
+        if p[q] < 0x20 && p[q] != b'\t' && p[q] != b'\r' {
+            return false; // binary, not text
+        }
+
+        if p[q] == b':' && q + 1 < n && ws(p[q + 1]) {
+            return true;
+        }
+
+        q += 1;
+    }
+
+    false
 }
 
 /// The name of a format (`"json"`, `"bjdata"`, `"ubjson"`, `"msgpack"`,
