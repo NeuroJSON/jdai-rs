@@ -113,6 +113,37 @@ fn load(
     view: bool,
     py: Python<'_>,
 ) -> PyResult<PyObject> {
+    // a file object (anything with read() that is not a path): read it and
+    // load the bytes; a text-mode file is JSON, a binary one is sniffed
+    if path.hasattr("read")? && path.downcast::<pyo3::types::PyString>().is_err() {
+        let data = path.call_method0("read")?;
+
+        if let Ok(s) = data.downcast::<pyo3::types::PyString>() {
+            let fmt = if format.is_empty() || format == "auto" {
+                "json"
+            } else {
+                format
+            };
+
+            let o = options::load_options(fmt, decode, order, soa, false, keys, mmap)?;
+            let v =
+                ::jdai::api::load_bytes(s.to_str()?.as_bytes(), &o).map_err(convert::jdai_err)?;
+
+            return convert::value_to_py(&v, py);
+        }
+
+        if let Ok(b) = data.downcast::<pyo3::types::PyBytes>() {
+            let o = options::load_options(format, decode, order, soa, false, keys, mmap)?;
+            let v = ::jdai::api::load_bytes(b.as_bytes(), &o).map_err(convert::jdai_err)?;
+
+            return convert::value_to_py(&v, py);
+        }
+
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "jdai.load: a file object's read() must return bytes or str",
+        ));
+    }
+
     let path = options::path_arg(path)?;
     let o = options::load_options(format, decode, order, soa, view, keys, mmap)?;
     let v = ::jdai::api::load(&path, &o).map_err(convert::jdai_err)?;
@@ -178,6 +209,45 @@ fn save(
     align: usize,
     py: Python<'_>,
 ) -> PyResult<()> {
+    // a file object (anything with write() that is not a path): a text-mode one
+    // takes JSON, a binary one BJData, as the C++ binding does
+    if path.hasattr("write")? && path.downcast::<pyo3::types::PyString>().is_err() {
+        let fmt = if format.is_empty() || format == "auto" {
+            if path.hasattr("encoding")? {
+                "json"
+            } else {
+                "bjdata"
+            }
+        } else {
+            format
+        };
+
+        let o = options::save_options(
+            fmt,
+            encode,
+            compression,
+            level,
+            compress_min,
+            annotate,
+            shuffle,
+            chunks,
+            indent,
+            float_digits,
+            nonfinite,
+            soa,
+            soa_threshold,
+            compact,
+            mmap,
+            r#enum,
+            align,
+        )?;
+        let v = convert::py_to_value(obj, py)?;
+        let data = save_to_py(&v, &o, py)?;
+        path.call_method1("write", (data,))?;
+
+        return Ok(());
+    }
+
     let path = options::path_arg(path)?;
     let v = convert::py_to_value(obj, py)?;
     let o = options::save_options(
@@ -248,7 +318,17 @@ fn dumps(
         r#enum,
         align,
     )?;
-    let bytes = ::jdai::api::save_bytes(&v, &o).map_err(convert::jdai_err)?;
+    save_to_py(&v, &o, py)
+}
+
+/// The serialized document as a Python object: a `str` for JSON and YAML, bytes
+/// for the rest, as `dumps` returns and `save` writes to a file object.
+fn save_to_py(
+    v: &::jdai::value::Value,
+    o: &::jdai::api::SaveOptions,
+    py: Python<'_>,
+) -> PyResult<PyObject> {
+    let bytes = ::jdai::api::save_bytes(v, o).map_err(convert::jdai_err)?;
 
     // JSON and YAML are text; the rest are bytes
     if matches!(
