@@ -113,13 +113,17 @@ fn int_width(t: u8) -> Option<(usize, bool)> {
     Some((nb, sign))
 }
 
-/// The width of a dictionary index: 1, 2, 4 or 8 bytes.
+/// The width of a dictionary index: 1, 2, 4 or 8 bytes. The width follows the
+/// index's bit count, so this is the same on a 32-bit target — where a `usize`
+/// never exceeds 4 bytes and the 8-byte width is unreachable — and on a 64-bit
+/// one.
 fn dict_width(k: usize) -> usize {
-    if k <= 255 {
+    let bits = usize::BITS - k.leading_zeros();
+    if bits <= 8 {
         1
-    } else if k <= 65535 {
+    } else if bits <= 16 {
         2
-    } else if k <= 4294967295 {
+    } else if bits <= 32 {
         4
     } else {
         8
