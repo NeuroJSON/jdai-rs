@@ -1,20 +1,34 @@
 // Copyright (c) 2026 Qianqian Fang. All rights reserved.
 // Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
 
-//! Cross-validation against the C++ jdai: golden files produced by the
-//! prebuilt library (see the `crossval` probe) live in the directory named by
-//! `JDAI_XVAL_DIR`; the test inflates every C++ stream with the Rust inflater
-//! and writes the Rust streams back for the C++ side to check. Skipped when
-//! the directory is not set.
+//! Cross-validation against the C++ jdai: the golden files the probe in
+//! `xval/xval_probe.cpp` writes from a libjdai build live in
+//! `tests/reference/xval`, or in the directory named by `JDAI_XVAL_DIR` when
+//! that is set. The test inflates every C++ stream with the Rust inflater,
+//! checks the Rust streams are byte-identical to the C++ ones, and — only
+//! when `JDAI_XVAL_DIR` names the directory — writes the Rust streams back
+//! out for the C++ side to check.
 
 use jdai_codecs::{base64, deflate_raw, inflate_raw, shuffle, streams};
 use std::fs;
 use std::path::Path;
 
 fn xval_dir() -> Option<std::path::PathBuf> {
-    std::env::var("JDAI_XVAL_DIR")
-        .ok()
-        .map(std::path::PathBuf::from)
+    if let Ok(d) = std::env::var("JDAI_XVAL_DIR") {
+        return Some(std::path::PathBuf::from(d));
+    }
+
+    // the goldens committed with the crate: the cross-validation runs without
+    // a C++ build
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/reference/xval");
+    dir.exists().then_some(dir)
+}
+
+/// Whether the Rust streams are written back out for the C++ side: only when
+/// `JDAI_XVAL_DIR` names the directory, so the committed goldens stay as they
+/// are.
+fn xval_export() -> bool {
+    std::env::var("JDAI_XVAL_DIR").is_ok()
 }
 
 fn read_file(path: &Path) -> Vec<u8> {
@@ -27,14 +41,13 @@ fn write_file(path: &Path, data: &[u8]) {
 
 #[test]
 fn cpp_streams_inflate_and_rust_streams_are_written() {
-    let dir = match std::env::var("JDAI_XVAL_DIR") {
-        Ok(d) => d,
-        Err(_) => {
-            eprintln!("JDAI_XVAL_DIR not set; skipping the C++ cross-validation");
+    let dir = match xval_dir() {
+        Some(d) => d,
+        None => {
+            eprintln!("no cross-validation goldens; skipping the C++ cross-validation");
             return;
         }
     };
-    let dir = Path::new(&dir);
     let cases = [
         "empty", "aaa", "ramp", "text", "rand", "zeros", "mod251", "huge",
     ];
@@ -57,7 +70,9 @@ fn cpp_streams_inflate_and_rust_streams_are_written() {
             // own round trip must hold here too
             let mut mine = Vec::new();
             deflate_raw(&input, level, true, &mut mine, 3);
-            write_file(&dir.join(format!("{}.L{}.rs", name, level)), &mine);
+            if xval_export() {
+                write_file(&dir.join(format!("{}.L{}.rs", name, level)), &mine);
+            }
             let back2 = inflate_raw(&mine, 0)
                 .unwrap_or_else(|e| panic!("rust round trip {} L{}: {}", name, level, e));
             assert_eq!(back2, input, "{} L{}: rust round trip", name, level);
@@ -118,7 +133,9 @@ fn zlib_gzip_match_cpp_goldens() {
         );
         let mine = streams::zlib_compress(&input, &o);
         assert_eq!(mine, cpp, "{}: Rust zlib stream differs from C++", name);
-        write_file(&dir.join(format!("{}.zlib.rs", name)), &mine);
+        if xval_export() {
+            write_file(&dir.join(format!("{}.zlib.rs", name)), &mine);
+        }
         assert_eq!(
             streams::zlib_decompress(&mine, 0).unwrap(),
             input,
@@ -137,7 +154,9 @@ fn zlib_gzip_match_cpp_goldens() {
         );
         let mine = streams::gzip_compress(&input, &o);
         assert_eq!(mine, cpp, "{}: Rust gzip stream differs from C++", name);
-        write_file(&dir.join(format!("{}.gzip.rs", name)), &mine);
+        if xval_export() {
+            write_file(&dir.join(format!("{}.gzip.rs", name)), &mine);
+        }
         assert_eq!(
             streams::gzip_decompress(&mine, 0).unwrap(),
             input,
@@ -176,7 +195,9 @@ fn zstd_matches_cpp_goldens() {
             // (the split and the encoder are deterministic in the size and
             // level alone)
             let mine = jdai_codecs::zstd_compress(&input, level);
-            write_file(&dir.join(format!("{}.zL{}.rs", name, level)), &mine);
+            if xval_export() {
+                write_file(&dir.join(format!("{}.zL{}.rs", name, level)), &mine);
+            }
             let back2 = jdai_codecs::zstd_decompress(&mine, 0)
                 .unwrap_or_else(|e| panic!("rust zstd round trip {} L{}: {}", name, level, e));
             assert_eq!(back2, input, "{} L{}: rust round trip", name, level);
@@ -227,6 +248,13 @@ fn lz4_matches_cpp_goldens() {
     for name in cases {
         let input = read_file(&dir.join(format!("{}.in", name)));
         for level in levels {
+            // the C++ side has no golden for the empty input at the HC levels:
+            // the bundled LZ4HC segfaults there (the zmat toolbox refuses the
+            // empty input for every method as well); the Rust coder handles it
+            if input.is_empty() && level > 0 {
+                continue;
+            }
+
             let tag = format!("{}.lzL{}", name, level);
 
             // the C++ block must decode to the input with the Rust decoder
@@ -240,7 +268,9 @@ fn lz4_matches_cpp_goldens() {
             // deterministic in the input and the level alone
             let mine = jdai_codecs::lz4_compress(&input, level)
                 .unwrap_or_else(|e| panic!("{}: {}", tag, e));
-            write_file(&dir.join(format!("{}.rs", tag)), &mine);
+            if xval_export() {
+                write_file(&dir.join(format!("{}.rs", tag)), &mine);
+            }
             let back2 = jdai_codecs::lz4_decompress(&mine, input.len(), 0)
                 .unwrap_or_else(|e| panic!("rust lz4 round trip {}: {}", tag, e));
             assert_eq!(back2, input, "{}: rust round trip", tag);
@@ -255,5 +285,6 @@ fn lz4_matches_cpp_goldens() {
             checked += 1;
         }
     }
-    assert!(checked >= cases.len() * levels.len());
+    // the empty input has no HC goldens: 8 cases * 6 levels - 5
+    assert!(checked >= cases.len() * levels.len() - 5);
 }
