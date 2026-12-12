@@ -56,12 +56,29 @@ the same API:
   ```
 
   `load`, `loads`, `save`, `dumps`, `convert`, `encode`, `decode`,
-  `compress`, `decompress`, `version`, `threads` and `set_threads` are the
-  entry points; values cross as JavaScript values, an N-D array being
-  `{ data, shape, dtype, order, complex }`. The generated module needs a
-  current runtime — Node.js 18 or later, or a current browser, as the C++
-  build's does. The `.xz` container is left out where liblzma's C cannot
-  build, as the C++ build's `JDAI_NO_LZMA` leaves it out.
+  `compress`, `decompress`, `mmap_table`, `chunk_decode`, `version`,
+  `threads` and `set_threads` are the entry points; values cross as
+  JavaScript values, an N-D array being `{ data, shape, dtype, order,
+  complex }`. The generated module needs a current runtime — Node.js 18 or
+  later, or a current browser, as the C++ build's does. The `.xz` container
+  is left out where liblzma's C cannot build, as the C++ build's
+  `JDAI_NO_LZMA` leaves it out.
+
+  `js/jdai-api.js` is the JavaScript layer over the module, the counterpart
+  of the C++ `bindings/wasm/jdai-api.js`: it adds `open()` for partial reads
+  through a JSON-Mmap table — `f.get(path)` reads one member's bytes through a
+  `File.slice` or an HTTP Range, and `f.chunked(path).region(lo, hi)` reads a
+  chunked array tile by tile with `chunk_decode` — so a gigabyte-sized file is
+  never read whole:
+
+  ```js
+  import init, * as wasm from './pkg/jdai_wasm.js';
+  import { api } from './pkg/jdai-api.js';
+  await init();
+  const jd = api(wasm);
+  const f = await jd.open(file);          // a File, Blob, URL or reader
+  const vol = await f.get('vol');         // only that member's bytes
+  ```
 
 ## License
 
