@@ -17,6 +17,7 @@
 
 mod convert;
 mod options;
+mod regions;
 
 use pyo3::prelude::*;
 
@@ -93,6 +94,42 @@ impl Extension {
     }
 }
 
+/// Whether the `keys` argument is a single string (rather than a list of keys):
+/// a single key comes back as its value, not as a one-member object. The C++
+/// binding's `key_list`'s `single`.
+fn keys_single(keys: Option<&Bound<'_, PyAny>>) -> bool {
+    keys.is_some_and(|k| k.downcast::<pyo3::types::PyString>().is_ok())
+}
+
+/// The C++ binding's `keyed`: when keys were asked for, the loaded object must
+/// hold every one of them (else a `KeyError` naming the missing), and a single
+/// string key comes back as its value rather than a one-member object.
+fn keyed(v: ::jdai::value::Value, keys: &[String], single: bool) -> PyResult<::jdai::value::Value> {
+    if keys.is_empty() {
+        return Ok(v);
+    }
+
+    let mut missing = Vec::new();
+
+    for k in keys {
+        if v.get(k).is_none() {
+            missing.push(k.clone());
+        }
+    }
+
+    if !missing.is_empty() {
+        return Err(pyo3::exceptions::PyKeyError::new_err(missing.join(", ")));
+    }
+
+    if single {
+        Ok(v.get(&keys[0])
+            .cloned()
+            .unwrap_or(::jdai::value::Value::Null))
+    } else {
+        Ok(v)
+    }
+}
+
 /// Read a document. `format`: 'auto' (from the file name or the bytes), 'json',
 /// 'bjdata', 'ubjson', 'msgpack', 'yaml'. `decode`: turn JData annotations into
 /// numpy arrays. `order`: 'keep' (the file's memory order), 'C' or 'F'. `soa`:
@@ -113,6 +150,7 @@ fn load(
     view: bool,
     py: Python<'_>,
 ) -> PyResult<PyObject> {
+    let single = keys_single(keys);
     // a file object (anything with read() that is not a path): read it and
     // load the bytes; a text-mode file is JSON, a binary one is sniffed
     if path.hasattr("read")? && path.downcast::<pyo3::types::PyString>().is_err() {
@@ -128,6 +166,7 @@ fn load(
             let o = options::load_options(fmt, decode, order, soa, false, keys, mmap)?;
             let v =
                 ::jdai::api::load_bytes(s.to_str()?.as_bytes(), &o).map_err(convert::jdai_err)?;
+            let v = keyed(v, &o.keys, single)?;
 
             return convert::value_to_py(&v, py);
         }
@@ -135,6 +174,7 @@ fn load(
         if let Ok(b) = data.downcast::<pyo3::types::PyBytes>() {
             let o = options::load_options(format, decode, order, soa, false, keys, mmap)?;
             let v = ::jdai::api::load_bytes(b.as_bytes(), &o).map_err(convert::jdai_err)?;
+            let v = keyed(v, &o.keys, single)?;
 
             return convert::value_to_py(&v, py);
         }
@@ -147,6 +187,7 @@ fn load(
     let path = options::path_arg(path)?;
     let o = options::load_options(format, decode, order, soa, view, keys, mmap)?;
     let v = ::jdai::api::load(&path, &o).map_err(convert::jdai_err)?;
+    let v = keyed(v, &o.keys, single)?;
     convert::value_to_py(&v, py)
 }
 
@@ -165,6 +206,7 @@ fn loads(
     mmap: bool,
     py: Python<'_>,
 ) -> PyResult<PyObject> {
+    let single = keys_single(keys);
     let bytes = if let Ok(s) = data.downcast::<pyo3::types::PyString>() {
         s.to_str()?.as_bytes().to_vec()
     } else if let Ok(b) = data.downcast::<pyo3::types::PyBytes>() {
@@ -177,6 +219,7 @@ fn loads(
 
     let o = options::load_options(format, decode, order, soa, false, keys, mmap)?;
     let v = ::jdai::api::load_bytes(&bytes, &o).map_err(convert::jdai_err)?;
+    let v = keyed(v, &o.keys, single)?;
     convert::value_to_py(&v, py)
 }
 
@@ -521,6 +564,9 @@ fn jdai(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(update, m)?)?;
     m.add_function(wrap_pyfunction!(moved_fraction, m)?)?;
     m.add_function(wrap_pyfunction!(repack, m)?)?;
+    m.add_function(wrap_pyfunction!(regions::mmap, m)?)?;
+    m.add_function(wrap_pyfunction!(regions::load_region, m)?)?;
+    m.add_function(wrap_pyfunction!(regions::update_region, m)?)?;
     m.add_function(wrap_pyfunction!(threads, m)?)?;
     m.add_function(wrap_pyfunction!(set_threads, m)?)?;
     m.add_function(wrap_pyfunction!(_set_direct, m)?)?;
