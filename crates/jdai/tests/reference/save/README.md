@@ -38,3 +38,20 @@ and u8/u16/u32/u64. The goldens are:
 - `numbers_bj` — plain BJData: the exact bits of every double and float
 - `numbers_json_literal` — plain JSON with `NonFinite::Literal`, so the
   goldens show `NaN`, `Infinity` and `-Infinity` as written
+
+The update sequence the probe runs over the saved sample (C++
+`test_mmap.cpp`'s `update_in_place`) must stay in step with
+`the_updates_match_the_bytes_the_cpp_writes` in `save_xval.rs`: a value
+that fits is written where it was, one that does not moves after the
+document behind a `_DataReplace_` stub, a member the table does not list
+(or a place too small for the stub) rewrites the file. The goldens are
+the file bytes after each step, `_bj` for the `.pmat` (BJData) run and
+`_json` for the `.jmat` (JSON) run:
+
+- `upd_fits` — `name` ← `"ok"`: written in place, the file the same size
+- `upd_moved` — `name` ← 300 `x`: appended as a replacement record, the
+  old place holds the stub
+- `upd_moved_again` — `name` ← `"short"`: fits where it moved to
+- `upd_added` — `added` ← 5: not listed, the file written again with it
+- `upd_too_small` — `count` ← 100 `y`: no room even for the stub, written
+  again

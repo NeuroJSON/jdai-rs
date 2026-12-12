@@ -269,3 +269,102 @@ fn the_cpp_files_read_back() {
         assert_eq!(img.as_ndarray().unwrap().numel(), 1000);
     }
 }
+
+#[test]
+fn the_updates_match_the_bytes_the_cpp_writes() {
+    // the update sequence of C++ test_mmap.cpp's update_in_place, run by the
+    // probe over the same starting file: every step's bytes must be the bytes
+    // the C++ update writes — a value that fits stays where it was, one that
+    // does not moves after the document behind a _DataReplace_ stub, and a
+    // member the table does not list (or a place too small for the stub)
+    // rewrites the file
+    for (start, suffix) in [("file_pmat", "_bj"), ("file_jmat", "_json")] {
+        let mut bytes = golden(start);
+
+        // fits: written where the old value was
+        bytes = jdai::api::update_bytes(
+            &bytes,
+            "name",
+            &Value::string("ok"),
+            &SaveOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(bytes, golden(&format!("upd_fits{suffix}")), "{suffix} fits");
+
+        // too long: appended as a replacement record, the place holds a stub
+        bytes = jdai::api::update_bytes(
+            &bytes,
+            "name",
+            &Value::string("x".repeat(300)),
+            &SaveOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            bytes,
+            golden(&format!("upd_moved{suffix}")),
+            "{suffix} moved"
+        );
+
+        // moved again: it fits where it went
+        bytes = jdai::api::update_bytes(
+            &bytes,
+            "name",
+            &Value::string("short"),
+            &SaveOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            bytes,
+            golden(&format!("upd_moved_again{suffix}")),
+            "{suffix} moved again"
+        );
+
+        // a member the table does not list: the file is written again, with it
+        bytes = jdai::api::update_bytes(
+            &bytes,
+            "added",
+            &Value::integer(5, DType::Int64),
+            &SaveOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            bytes,
+            golden(&format!("upd_added{suffix}")),
+            "{suffix} added"
+        );
+
+        // too small for a reference: written again too
+        bytes = jdai::api::update_bytes(
+            &bytes,
+            "count",
+            &Value::string("y".repeat(100)),
+            &SaveOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            bytes,
+            golden(&format!("upd_too_small{suffix}")),
+            "{suffix} too small"
+        );
+
+        // and what the C++ wrote reads back, moved values and all
+        let format = if suffix == "_bj" {
+            Format::Bjdata
+        } else {
+            Format::Json
+        };
+        let lo = LoadOptions {
+            format,
+            ..Default::default()
+        };
+        let back = jdai::api::load_bytes(&bytes, &lo).unwrap();
+        assert_eq!(back.get("name").unwrap().as_str().unwrap(), "short");
+        assert_eq!(back.get("a.b").unwrap().as_str().unwrap(), "dotted");
+        assert_eq!(
+            back.get("count").unwrap().as_str().unwrap(),
+            "y".repeat(100)
+        );
+        assert_eq!(back.get("added").unwrap().as_i64().unwrap(), 5);
+        assert!(back.get("img").unwrap().is_ndarray());
+    }
+}

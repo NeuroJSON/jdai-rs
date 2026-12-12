@@ -32,6 +32,7 @@ use crate::jdata::{self, DecodeOptions, EncodeOptions};
 use crate::json::{self, JsonReadOptions, JsonWriteOptions, NonFinite};
 use crate::mmap::{self, MmapEntry, MmapTable};
 use crate::msgpack;
+use crate::replace;
 use crate::value::Value;
 
 /// The stream format a document is in (C++ `jdai::Format`).
@@ -358,8 +359,9 @@ pub fn load_bytes(p: &[u8], o: &LoadOptions) -> Result<Value> {
     if o.mmap && matches!(f, Format::Json | Format::Bjdata | Format::Yaml) {
         let mut t = MmapTable::default();
         let mut docbase = 0;
+        let mut embedded = false;
 
-        if mmap::inline_table(p, json_of(f), &mut t, &mut docbase, None).is_ok() {
+        if mmap::inline_table(p, json_of(f), &mut t, &mut docbase, Some(&mut embedded)).is_ok() {
             let dj = if o.format != Format::Auto {
                 json_of(f)
             } else {
@@ -368,7 +370,7 @@ pub fn load_bytes(p: &[u8], o: &LoadOptions) -> Result<Value> {
 
             let mut lo = o.clone();
             lo.format = if dj { Format::Json } else { Format::Bjdata };
-            return load_table(p, &t, docbase, &lo);
+            return load_table(p, &t, docbase, &lo, embedded);
         }
     }
 
@@ -487,7 +489,12 @@ fn encoded(v: &Value, o: &SaveOptions, f: Format) -> Result<Value> {
 /// Read one value the table locates at `e`, or `None` when the locator has no
 /// bytes or the value it holds does not end where the locator says (C++
 /// `api.cpp`'s `located_value`).
-fn read_located(p: &[u8], docbase: usize, e: &MmapEntry, o: &LoadOptions) -> Option<Value> {
+pub(crate) fn read_located(
+    p: &[u8],
+    docbase: usize,
+    e: &MmapEntry,
+    o: &LoadOptions,
+) -> Option<Value> {
     let f = o.format;
     let base = docbase;
 
@@ -557,19 +564,54 @@ fn select_keys(v: &Value, keys: &[String]) -> Value {
 
 /// Read through the JSON-Mmap table `t` of a document starting at `docbase`.
 ///
-/// With no `keys`, the document after the table is read whole. With `keys`,
-/// each wanted path is read through the locator that names it; a path with no
-/// locator of its own is walked inside the value of the locator that holds it
-/// (its ancestor), or inside the document when no locator holds it. The result
-/// is an object of the keys that were found, in the order asked, keyed by the
-/// original key strings; absent ones are left out. A table that no longer
-/// matches the file, or a key the table cannot locate, falls back to reading
-/// the document whole and selecting the keys from it (C++ `api.cpp`'s
+/// With no `keys`, the document after the table is read whole, the values an
+/// in-place update moved after the document put back in their places. With
+/// `keys`, each wanted path is read through the locator that names it; a path
+/// with no locator of its own is walked inside the value of the locator that
+/// holds it (its ancestor), or inside the document when no locator holds it.
+/// The result is an object of the keys that were found, in the order asked,
+/// keyed by the original key strings; absent ones are left out. A table that
+/// no longer matches the file, or a key the table cannot locate, falls back to
+/// reading the document whole and selecting the keys from it (C++ `api.cpp`'s
 /// `keys_by_table` and its fallback in `load_bytes`).
-fn load_table(p: &[u8], t: &MmapTable, docbase: usize, o: &LoadOptions) -> Result<Value> {
-    // the document itself: read whole (the default with no keys)
+fn load_table(
+    p: &[u8],
+    t: &MmapTable,
+    docbase: usize,
+    o: &LoadOptions,
+    embedded: bool,
+) -> Result<Value> {
+    // where the document itself starts: past the white space or no-op bytes
+    // that follow the table (the locators count from `docbase`, C++ `load_bytes`
+    // parses from the byte after that white space)
+    let docstart = {
+        let json = matches!(o.format, Format::Json | Format::Yaml);
+        let mut s = docbase;
+
+        while s < p.len()
+            && (if json {
+                matches!(p[s], b' ' | b'\t' | b'\n' | b'\r')
+            } else {
+                p[s] == b'N'
+            })
+        {
+            s += 1;
+        }
+
+        s
+    };
+
+    // the document itself: read whole, with the values an update moved put
+    // back (C++ `load_bytes`'s `resolve_moved` on the document after the
+    // table; an embedded table describes a header, not a moved document)
     if o.keys.is_empty() {
-        return finish(parse_document(p, docbase, o)?, o);
+        let mut doc = parse_document(p, docstart, o)?;
+
+        if !embedded {
+            replace::resolve_moved(o.format, p, docbase, t, o, &mut doc)?;
+        }
+
+        return finish(doc, o);
     }
 
     // a table that no longer matches the file is not trusted: the keys come
@@ -605,6 +647,35 @@ fn load_table(p: &[u8], t: &MmapTable, docbase: usize, o: &LoadOptions) -> Resul
                 break;
             };
 
+            // a member's value follows its name (a value moved by an update
+            // stands after the document): the bytes before it must be the
+            // member's `:` or name, or the locator does not check out
+            // (C++ `keys_by_table`)
+            let docend = t
+                .find("$")
+                .map(|d| (d.start - 1 + d.length) as usize)
+                .unwrap_or(0);
+            let steps = mmap::mmap_steps(&e.path);
+
+            if let Some((_, st)) = &steps {
+                if let Some(last) = st.last().filter(|_| e.start >= 1) {
+                    if !last.index && (t.find("$").is_none() || (e.start - 1) < docend as u64) {
+                        let at = docbase + (e.start - 1 - e.before.min(e.start - 1)) as usize;
+                        let good = if o.format == Format::Json || o.format == Format::Yaml {
+                            at > 0 && p[at - 1] == b':'
+                        } else {
+                            at >= last.name.len()
+                                && &p[at - last.name.len()..at] == last.name.as_bytes()
+                        };
+
+                        if !good {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
             // the value: the locator's bytes, ending where the locator says;
             // the rest of the path, inside it, when the locator holds a part
             let hv = match read_located(p, docbase, e, o) {
@@ -615,7 +686,7 @@ fn load_table(p: &[u8], t: &MmapTable, docbase: usize, o: &LoadOptions) -> Resul
                 }
             };
 
-            let v = if e.path.len() < path.len() {
+            let mut v = if e.path.len() < path.len() {
                 let rest = format!("${}", &path[e.path.len()..]);
 
                 match mmap::mmap_lookup(&hv, &rest) {
@@ -629,6 +700,14 @@ fn load_table(p: &[u8], t: &MmapTable, docbase: usize, o: &LoadOptions) -> Resul
                 hv
             };
 
+            // a value an update moved after the document: its stubs read
+            // through the records there (C++ `keys_by_table`)
+            if let Some(docend) = replace::data_after(o.format, p, docbase, t) {
+                let mut roots = replace::Roots::new();
+                roots.scan(o.format, p, docend, o);
+                replace::resolve_stubs(o.format, p, docend, &mut roots, o, &mut v, &path)?;
+            }
+
             m.push((key.clone(), finish(v, o)?));
         }
 
@@ -637,8 +716,15 @@ fn load_table(p: &[u8], t: &MmapTable, docbase: usize, o: &LoadOptions) -> Resul
         }
     }
 
-    // the fallback: the document whole, the keys selected from it
-    finish(select_keys(&parse_document(p, docbase, o)?, &o.keys), o)
+    // the fallback: the document whole, the values it moved put back, the keys
+    // selected from it
+    let mut doc = parse_document(p, docstart, o)?;
+
+    if !embedded {
+        replace::resolve_moved(o.format, p, docbase, t, o, &mut doc)?;
+    }
+
+    finish(select_keys(&doc, &o.keys), o)
 }
 
 /// The JSON text options of a save (C++ `api.cpp`'s `json_options`).
@@ -720,128 +806,29 @@ pub fn save(path: &str, v: &Value, o: &SaveOptions) -> Result<()> {
     Ok(())
 }
 
-/// One value's bytes in the document format `f`: JSON text or BJData, written
-/// as [`save_bytes`] writes that format (the JData `encode` step is left to the
-/// caller, which updates a value of an already-encoded document).
-fn dump_value(v: &Value, f: Format, o: &SaveOptions) -> Result<Vec<u8>> {
-    match f {
-        Format::Json | Format::Yaml => Ok(json::dump(v, &json_options(o))?.into_bytes()),
-        _ => {
-            let mut w = o.binary.clone();
-            w.ubjson = f == Format::Ubjson;
-            bjwrite::dump(v, &w)
-        }
-    }
-}
-
-/// The steps of a path with the first root's members and items, for applying an
-/// update to a parsed document (root `0` only).
-fn path_steps(path: &str) -> Option<Vec<crate::mmap::MmapStep>> {
-    let (root, steps) = mmap::mmap_steps(path)?;
-
-    if root == 0 {
-        Some(steps)
-    } else {
-        None
-    }
-}
-
-/// Set `val` at the steps of a parsed document, in place: an empty step list
-/// replaces the whole value, a member step sets or adds a member, an item step
-/// sets or grows an item.
-fn set_path(v: &mut Value, steps: &[crate::mmap::MmapStep], val: Value) -> Result<()> {
-    let Some(s) = steps.first() else {
-        *v = val;
-        return Ok(());
-    };
-
-    if s.index {
-        if !v.is_array() && !v.is_null() {
-            return Err(Error::Type(format!(
-                "the value is not a list (it is {})",
-                v.type_name()
-            )));
-        }
-
-        if v.is_null() {
-            *v = Value::array();
-        }
-
-        if let Value::Array(a) = v {
-            let a = std::sync::Arc::make_mut(a);
-
-            if a.len() <= s.i as usize {
-                a.resize(s.i as usize + 1, Value::Null);
-            }
-
-            if steps.len() == 1 {
-                a[s.i as usize] = val;
-            } else {
-                set_path(&mut a[s.i as usize], &steps[1..], val)?;
-            }
-        }
-
-        return Ok(());
-    }
-
-    if !v.is_object() && !v.is_null() {
-        return Err(Error::Type(format!(
-            "the value is not an object (it is {})",
-            v.type_name()
-        )));
-    }
-
-    if v.is_null() {
-        *v = Value::object();
-    }
-
-    if let Value::Object(o) = v {
-        let o = std::sync::Arc::make_mut(o);
-
-        match o.iter().position(|(k, _)| k == &s.name) {
-            Some(i) => {
-                if steps.len() == 1 {
-                    o[i].1 = val;
-                } else {
-                    set_path(&mut o[i].1, &steps[1..], val)?;
-                }
-            }
-            None => {
-                if steps.len() != 1 {
-                    return Err(Error::OutOfRange(format!(
-                        "no member '{}' to update",
-                        s.name
-                    )));
-                }
-
-                o.push((s.name.clone(), val));
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Replace the value at `target` in a JSON-Mmap document with `v`, returning
-/// the rewritten bytes.
+/// Replace the value at `target` in a JSON-Mmap file with `v`, returning the
+/// rewritten bytes (C++ `jdai::update`, which writes the file in place; here
+/// the same bytes come back for the caller to write).
 ///
 /// `target` is a key as [`LoadOptions::keys`](crate::api::LoadOptions::keys)
 /// names one: a bare name is a top-level member (quoted when it holds `.`,
 /// `[`, `]`, `'` or `\`), a key starting with `$` is a path into the document.
+/// The file must lead with a JSON-Mmap table.
 ///
-/// When a JSON-Mmap table leads the document and locates `target`, the new
-/// value's bytes are spliced into the located range and the locators after it
-/// shift to match, so the rest of the document is not touched (C++ `jdai::update`
-/// in place). Otherwise the whole document is parsed, `target` is set to `v` in
-/// it, and it is written back. A document with no table is rewritten without
-/// one. The format is the document's own; [`SaveOptions::format`] only breaks a
-/// tie when it is not [`Format::Auto`](crate::api::Format::Auto).
+/// The new value goes where the old one was when it fits there (with its white
+/// space or no-op bytes; the rest padded), else it is appended after the
+/// document as a replacement record (JData `_DataReplace_`) and the old place
+/// holds a stub that names it, as long as the stub fits. A stale table, a
+/// member the table does not list, or a value with no room even for the stub
+/// rewrites the whole file, with its table. The locators inside the old value
+/// are dropped, and the table's `ReferenceFileBytes` follows the new size.
 ///
 /// # Errors
 ///
-/// [`Error::Malformed`](crate::error::Error) when the bytes are not a document
-/// of its format, [`Error::OutOfRange`] when `target` names nothing to set in a
-/// document that must be walked, and as [`dump_value`] and the writers.
+/// [`Error::Malformed`](crate::error::Error) when the file has no JSON-Mmap
+/// table, when `target` is not a member or a path in the document, when the
+/// table cannot be rewritten in place (its numbers are not of fixed width),
+/// and as [`save_bytes`] and the writers.
 pub fn update_bytes(p: &[u8], target: &str, v: &Value, o: &SaveOptions) -> Result<Vec<u8>> {
     let f = if o.format != Format::Auto {
         o.format
@@ -849,132 +836,317 @@ pub fn update_bytes(p: &[u8], target: &str, v: &Value, o: &SaveOptions) -> Resul
         format_of_bytes(p)
     };
 
-    // a JSON-Mmap table may lead the document
+    if !matches!(f, Format::Json | Format::Bjdata) {
+        return Err(Error::bad(
+            "update: only JSON and BJData files have JSON-Mmap tables",
+        ));
+    }
+
+    let json = f == Format::Json;
     let mut t = MmapTable::default();
     let mut docbase = 0;
-    let mut embedded = false;
-    let direct = matches!(f, Format::Json | Format::Bjdata | Format::Yaml)
-        && mmap::inline_table(p, json_of(f), &mut t, &mut docbase, Some(&mut embedded)).is_ok()
-        && !embedded;
 
-    // the document's format, re-sniffed from the byte after the table when the
-    // format was Auto (as load_bytes does)
-    let dj = if o.format != Format::Auto {
-        json_of(f)
-    } else if direct {
-        format_of_bytes(&p[docbase..]) == Format::Json
+    if mmap::inline_table(p, json, &mut t, &mut docbase, None).is_err() {
+        return Err(Error::bad("update: the file has no JSON-Mmap table"));
+    }
+
+    // the table's own bytes: it must come out the same size (fixed-width
+    // numbers), past a byte order mark and any white space
+    let mut tstart = if json && p.len() >= 3 && &p[..3] == b"\xEF\xBB\xBF" {
+        3
     } else {
-        f == Format::Json || f == Format::Yaml
+        0
     };
-    let dfmt = if dj { Format::Json } else { Format::Bjdata };
 
-    let q = key_path(target);
-    let nb = dump_value(v, dfmt, o)?;
+    while tstart < docbase && p[tstart] != b'[' {
+        tstart += 1;
+    }
 
-    // the in-place path: a direct table that locates the target splices the new
-    // bytes over the located range and shifts the locators after it
-    if direct {
-        if let Some(e) = t.find(&q) {
-            let start = e.start as usize;
-            let length = e.length as usize;
-            let a = start - 1; // 0-based offset of the value within the document
-            let doc = &p[docbase..];
+    let tsize = docbase - tstart;
+    let fb = t.meta_value("ReferenceFileBytes");
+    let stale =
+        fb.is_some_and(|b| b.is_number() && b.as_double().unwrap_or(f64::NAN) != p.len() as f64);
 
-            if start >= 1 && a + length <= doc.len() {
-                let delta = nb.len() as i64 - length as i64;
-                let mut newdoc = Vec::with_capacity(doc.len() + delta.max(0) as usize);
-                newdoc.extend_from_slice(&doc[..a]);
-                newdoc.extend_from_slice(&nb);
-                newdoc.extend_from_slice(&doc[a + length..]);
+    // key: a top-level member's name, or a path ("$.a.b[2]")
+    let kp0 = key_path(target);
+    let (_, steps) = mmap::mmap_steps(&kp0)
+        .filter(|(r, s)| *r == 0 && !s.is_empty())
+        .ok_or_else(|| {
+            Error::bad(format!(
+                "update: '{target}' is not a member or a path in the document"
+            ))
+        })?;
 
-                // the locators at and after the value move by the size change;
-                // the document's own locator keeps its start and takes the new
-                // length
-                let end = start + length; // 1-based, one past the value
-                let mut nt = MmapTable {
-                    meta: t.meta.clone(),
-                    ..Default::default()
-                };
+    let mut top = steps.len() == 1 && !steps[0].index; // a member of the root object
+    let mut kp = kp0;
+    let mut eidx = t.find(&kp).cloned();
+    let mut nv = Vec::new();
 
-                for e2 in &t.entries {
-                    let mut e2 = e2.clone();
+    // TODO(ChunkedArray): C++ `update` rewrites the tiles of a BJData array
+    // stored in N-D tiles in place (api.cpp's `update_tiles`, when the shape
+    // and layout are unchanged); the tile writer comes with ChunkedArray.
 
-                    if e2.path == q {
-                        e2.length = nb.len() as u64;
-                    } else if e2.start as usize >= end {
-                        e2.start = (e2.start as i64 + delta) as u64;
+    // the new value, encoded as save() would
+    let mut so = o.clone();
+    so.format = f;
+    so.mmap = MmapMode::Off;
+
+    if eidx.is_none() {
+        // not listed: the listed value holding it, written again with the
+        // change, when it fits
+        let mut a: Option<&MmapEntry> = None;
+
+        for e2 in &t.entries {
+            let holds = e2.path.len() < kp.len()
+                && matches!(kp.as_bytes().get(e2.path.len()), Some(b'.' | b'['))
+                && kp.starts_with(&e2.path)
+                && e2.path != "$";
+
+            if holds && a.is_none_or(|cur| e2.path.len() > cur.path.len()) {
+                a = Some(e2);
+            }
+        }
+
+        if let Some(a) = a.filter(|_| !stale) {
+            let ap = a.path.clone();
+            let mut lo = LoadOptions {
+                format: f,
+                decode: false,
+                ..Default::default()
+            };
+            lo.json.integers = true; // integers stay integers when written again
+            let rest = format!("${}", &kp[ap.len()..]);
+
+            if let Some(mut held) = read_located(p, docbase, a, &lo) {
+                if let Some((_, rsteps)) = mmap::mmap_steps(&rest) {
+                    if set_at(&mut held, &rsteps, encoded(v, &so, f)?).is_ok() {
+                        let sa = SaveOptions {
+                            format: f,
+                            mmap: MmapMode::Off,
+                            encode: false,
+                            ..o.clone()
+                        };
+
+                        if let Ok(av) = save_bytes(&held, &sa) {
+                            let ab = a.before.min(a.start - 1);
+
+                            if (av.len() as u64) <= ab + a.length + a.after {
+                                eidx = Some(a.clone());
+                                kp = ap;
+                                top = false;
+                                nv = av;
+                            }
+                        }
                     }
-
-                    if e2.path == "$" && e2.path != q {
-                        e2.length = newdoc.len() as u64;
-                    }
-
-                    nt.entries.push(e2);
                 }
-
-                return finish_table(&nt, &newdoc, dj);
             }
         }
     }
 
-    // the walk path: parse the document, set the target in it, write it back
-    let base = if direct { docbase } else { 0 };
-    let mut doc = parse_doc(&p[base..], dfmt)?;
-
-    if q == "$" {
-        doc = v.clone();
-    } else {
-        let steps =
-            path_steps(&q).ok_or_else(|| Error::bad(format!("mmap: '{target}' is not a path")))?;
-        set_path(&mut doc, &steps, v.clone())?;
+    // the new bytes: the value as save() writes it, in the file's format
+    if nv.is_empty() {
+        nv = save_bytes(v, &so)?;
     }
 
-    let newdoc = dump_value(&doc, dfmt, o)?;
+    let nvsize = nv.len() as u64;
+    let pad = if json { b' ' } else { b'N' };
+    let located = eidx.as_ref().is_some_and(|e| e.fields >= 2 && e.start > 0);
+    let (region_at, region) = match eidx.as_ref().filter(|e| e.fields >= 2 && e.start > 0) {
+        Some(e) => {
+            let before = e.before.min(e.start - 1);
+            (
+                docbase + (e.start - 1 - before) as usize,
+                before + e.length + e.after,
+            )
+        }
+        None => (0, 0),
+    };
+    let refsize = replace::stub_bytes(999999, json).len() as u64; // room a stub may need
 
-    if direct {
-        let mut nt = MmapTable {
-            meta: t.meta.clone(),
+    if stale || !located || (nvsize > region && (!top || refsize > region)) {
+        // not in place: the whole file again (with the member added or
+        // replaced), with its table
+        let mut lo = LoadOptions {
+            format: f,
+            decode: false,
             ..Default::default()
         };
-        nt.entries.push(MmapEntry {
-            path: "$".into(),
-            start: 1,
-            length: newdoc.len() as u64,
-            before: 0,
-            after: 0,
-            fields: 2,
-        });
+        lo.json.integers = true; // integers stay integers when written again
+        let docstart = {
+            let mut s = docbase;
 
-        finish_table(&nt, &newdoc, dj)
+            while s < p.len()
+                && (if json {
+                    matches!(p[s], b' ' | b'\t' | b'\n' | b'\r')
+                } else {
+                    p[s] == b'N'
+                })
+            {
+                s += 1;
+            }
+
+            s
+        };
+        let mut doc = parse_document(p, docstart, &lo)?;
+        replace::resolve_moved(f, p, docbase, &t, &lo, &mut doc)?;
+        set_at(&mut doc, &steps, encoded(v, &so, f)?)
+            .map_err(|_| Error::bad(format!("update: '{target}' is not in the document")))?;
+
+        let mut sw = o.clone();
+        sw.format = f;
+        sw.mmap = MmapMode::On;
+        sw.encode = false;
+        sw.json = json_options(o);
+        return save_bytes(&doc, &sw);
+    }
+
+    let mut out;
+    let mut filesize = p.len() as u64;
+
+    if nvsize <= region {
+        // written where the old value was, the rest of its region padded
+        out = Vec::with_capacity(p.len());
+        out.extend_from_slice(&p[..region_at]);
+        out.extend_from_slice(&nv);
+        out.extend(std::iter::repeat_n(pad, (region - nvsize) as usize));
+        out.extend_from_slice(&p[region_at + region as usize..]);
+        let ns = (region_at - docbase + 1) as u64;
+        let nl = nvsize;
+        let na = region - nvsize;
+        update_entry(&mut t, &kp, ns, nl, na);
     } else {
-        Ok(newdoc)
+        // appended as a replacement record, the k-th root after the document;
+        // its old place holds the stub {"_DataReplace_": "$k"} (JData): the
+        // record first, then the stub, then the table
+        let docend = replace::data_after(f, p, docbase, &t).unwrap_or(p.len());
+        let mut roots = replace::Roots::new();
+        let mut lo = LoadOptions {
+            format: f,
+            decode: false,
+            ..Default::default()
+        };
+        lo.json.integers = true; // integers stay integers when written again
+        roots.scan(f, p, docend, &lo);
+        let k = roots.span.len() as u64 + 1;
+        let r#ref = replace::stub_bytes(k, json);
+
+        if (r#ref.len() as u64) > region {
+            return Err(Error::bad(
+                "update: no room for the stub of the moved value",
+            ));
+        }
+
+        let sep: &[u8] = if json { b"\n" } else { b"" };
+        let pre = replace::record_prefix(&kp, json);
+        let rec_at = p.len();
+        out = Vec::with_capacity(p.len() + sep.len() + pre.len() + nv.len() + 1);
+        out.extend_from_slice(&p[..region_at]);
+        out.extend_from_slice(&r#ref);
+        out.extend(std::iter::repeat_n(
+            pad,
+            (region - r#ref.len() as u64) as usize,
+        ));
+        out.extend_from_slice(&p[region_at + region as usize..]);
+        out.extend_from_slice(sep);
+        out.extend_from_slice(&pre);
+        out.extend_from_slice(&nv);
+        out.push(b'}');
+        filesize = rec_at as u64 + sep.len() as u64 + pre.len() as u64 + nvsize + 1;
+        let ns = rec_at as u64 + sep.len() as u64 + pre.len() as u64 - docbase as u64 + 1;
+        update_entry(&mut t, &kp, ns, nvsize, 0);
+    }
+
+    // the table: the locators inside the old value point at nothing now, and
+    // the file size follows; the table's own bytes must not change size
+    for e2 in &mut t.entries {
+        if e2.path.len() > kp.len()
+            && matches!(e2.path.as_bytes().get(kp.len()), Some(b'.' | b'['))
+            && e2.path.starts_with(&kp)
+        {
+            e2.start = 0;
+            e2.length = 0;
+            e2.before = 0;
+            e2.after = 0;
+        }
+    }
+
+    for m in &mut t.meta {
+        if m.0 == "ReferenceFileBytes" {
+            m.1 = Value::uinteger(filesize, DType::UInt64);
+        }
+    }
+
+    let tb = mmap::table_bytes(&t, json)?;
+
+    if tb.len() != tsize {
+        return Err(Error::bad(
+            "update: the table cannot be rewritten in place (its numbers are not of fixed width)",
+        ));
+    }
+
+    let mut fin = Vec::with_capacity(tstart + tb.len() + out.len() - docbase);
+    fin.extend_from_slice(&p[..tstart]);
+    fin.extend_from_slice(&tb);
+    fin.extend_from_slice(&out[docbase..]);
+    Ok(fin)
+}
+
+/// Set the entry of the path `path` in the table `t` to the new place of the
+/// value written there.
+fn update_entry(t: &mut MmapTable, path: &str, start: u64, length: u64, after: u64) {
+    if let Some(e) = t.find_mut(path) {
+        e.start = start;
+        e.before = 0;
+        e.length = length;
+        e.after = after;
+        e.fields = 4;
     }
 }
 
-/// A rewritten document with its table: the table bytes (fixed width, so a
-/// later update can rewrite them in place), then the document. A
-/// `ReferenceFileBytes` record, when the table has one, is set to the new
-/// whole-file size.
-fn finish_table(t: &MmapTable, doc: &[u8], j: bool) -> Result<Vec<u8>> {
-    let probe = mmap::table_bytes(t, j)?;
-    let total = probe.len() as u64 + doc.len() as u64;
-    let mut nt = t.clone();
+/// Set the value at the steps of a path in a parsed document, as C++
+/// `jdai::update`'s walk does: an item step needs the item there, a member step
+/// needs the member there — only the last one adds a member when absent.
+fn set_at(v: &mut Value, steps: &[crate::mmap::MmapStep], val: Value) -> Result<()> {
+    let Some(s) = steps.first() else {
+        *v = val;
+        return Ok(());
+    };
 
-    if let Some(m) = nt.meta.iter_mut().find(|(k, _)| k == "ReferenceFileBytes") {
-        m.1 = Value::uinteger(total, DType::UInt64);
+    if s.index {
+        if !v.is_array() || s.i as usize >= v.size() {
+            return Err(Error::bad("update: the path is not in the document"));
+        }
+
+        let Value::Array(a) = v else {
+            unreachable!("checked an array")
+        };
+        let a = std::sync::Arc::make_mut(a);
+        return set_at(&mut a[s.i as usize], &steps[1..], val);
     }
 
-    let mut out = mmap::table_bytes(&nt, j)?;
-    out.extend_from_slice(doc);
-    Ok(out)
-}
-
-/// Parse one document of format `f` from the start of `p`.
-fn parse_doc(p: &[u8], f: Format) -> Result<Value> {
-    match f {
-        Format::Json | Format::Yaml => json::parse_bytes(p, &JsonReadOptions::default()),
-        _ => bjdata::parse(p, &ReadOptions::default()),
+    if !v.is_object() {
+        return Err(Error::bad("update: the path is not in the document"));
     }
+
+    let found = v.get(&s.name).is_some();
+
+    if !found && steps.len() != 1 {
+        return Err(Error::bad("update: the path is not in the document"));
+    }
+
+    let Value::Object(m) = v else {
+        unreachable!("checked an object")
+    };
+    let m = std::sync::Arc::make_mut(m);
+    let i = match m.iter().position(|(k, _)| k == &s.name) {
+        Some(i) => i,
+        None => {
+            m.push((s.name.clone(), Value::Null));
+            m.len() - 1
+        }
+    };
+
+    set_at(&mut m[i].1, &steps[1..], val)
 }
 
 /// Replace the value at `target` in a file in place, as [`update_bytes`] does
@@ -1691,42 +1863,139 @@ mod tests {
     }
 
     #[test]
-    fn an_update_of_a_document_with_no_table_rewrites_it() {
+    fn an_update_of_a_document_with_no_table_is_an_error() {
+        // C++ test_mmap.cpp's update_in_place: a file without a JSON-Mmap
+        // table cannot be updated — the update throws
         let doc = br#"{"a":1,"b":[2,3]}"#;
-        let out = update_bytes(
+        let err = update_bytes(
             doc,
             "$.b[0]",
             &Value::integer(9, DType::Int64),
             &SaveOptions::default(),
         )
-        .unwrap();
-
-        let v = load_bytes(&out, &LoadOptions::default()).unwrap();
-        assert_eq!(v.get("a").unwrap().as_i64().unwrap(), 1);
-        assert_eq!(
-            v.get("b").unwrap().as_array().unwrap()[0].as_i64().unwrap(),
-            9
-        );
-        // a document with no table is rewritten without one: the bytes are the
-        // document itself, not a table leading it
-        assert_eq!(out[0], b'{', "the table was not added");
+        .unwrap_err();
+        assert!(err.to_string().contains("no JSON-Mmap table"));
     }
 
     #[test]
-    fn an_update_replaces_the_whole_document_for_the_root_path() {
+    fn an_update_of_the_root_path_is_an_error() {
+        // the root names no member or item: C++ `update` throws for it
         let doc = br#"{"a":1}"#;
         let bytes = mmapped(doc, true, &[]);
-
-        let out = update_bytes(
+        let err = update_bytes(
             &bytes,
             "$",
             &Value::integer(7, DType::Int64),
             &SaveOptions::default(),
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(err.to_string().contains("not a member or a path"));
+    }
 
-        let v = load_bytes(&out, &LoadOptions::default()).unwrap();
-        assert_eq!(v.as_i64().unwrap(), 7);
+    #[test]
+    fn an_update_moves_what_does_not_fit_and_reads_back() {
+        // C++ test_mmap.cpp's update_in_place, in both file formats: a value
+        // that fits is written where it was, one that does not moves after the
+        // document behind a stub, and reads put it back
+        let dir = std::env::temp_dir().join(format!("jdai-update-move-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (name, json) in [("u.pmat", false), ("u.jmat", true)] {
+            let p = dir.join(name);
+            let p = p.to_str().unwrap();
+            let v = Value::map(vec![
+                ("name".to_string(), Value::string("scan")),
+                ("count".to_string(), Value::integer(7, DType::Int64)),
+                (
+                    "image".to_string(),
+                    Value::nd(
+                        NdArray::make(DType::Double, &[1000], Order::RowMajor, false).unwrap(),
+                    ),
+                ),
+            ]);
+            save(p, &v, &SaveOptions::default()).unwrap();
+            let size0 = std::fs::metadata(p).unwrap().len();
+
+            // fits: written where the old value was, the file the same size
+            update(p, "name", &Value::string("ok"), &SaveOptions::default()).unwrap();
+            assert_eq!(std::fs::metadata(p).unwrap().len(), size0);
+            let back = load(p, &LoadOptions::default()).unwrap();
+            assert_eq!(back.get("name").unwrap().as_str().unwrap(), "ok");
+            let mut ko = LoadOptions {
+                keys: vec!["name".to_string()],
+                ..Default::default()
+            };
+            let back = load(p, &ko).unwrap();
+            assert_eq!(back.get("name").unwrap().as_str().unwrap(), "ok");
+
+            // too long: appended after the document, the old place refers to it
+            let longer = Value::string("x".repeat(300));
+            update(p, "name", &longer, &SaveOptions::default()).unwrap();
+            assert!(std::fs::metadata(p).unwrap().len() > size0);
+            let back = load(p, &LoadOptions::default()).unwrap();
+            assert_eq!(back.get("name").unwrap().as_str().unwrap(), "x".repeat(300));
+            assert_eq!(back.get("count").unwrap().as_i64().unwrap(), 7);
+            assert!(back.get("image").unwrap().is_ndarray());
+            let back = load(p, &ko).unwrap();
+            assert_eq!(back.get("name").unwrap().as_str().unwrap(), "x".repeat(300));
+
+            // moved again: it fits where it went
+            update(p, "name", &Value::string("short"), &SaveOptions::default()).unwrap();
+            let back = load(p, &LoadOptions::default()).unwrap();
+            assert_eq!(back.get("name").unwrap().as_str().unwrap(), "short");
+            update(
+                p,
+                "count",
+                &Value::integer(8, DType::Int64),
+                &SaveOptions::default(),
+            )
+            .unwrap();
+            let back = load(p, &ko).unwrap();
+            assert_eq!(back.get("name").unwrap().as_str().unwrap(), "short");
+            ko.keys = vec!["count".to_string()];
+            let back = load(p, &ko).unwrap();
+            assert_eq!(back.get("count").unwrap().as_i64().unwrap(), 8);
+
+            // the table's file size follows the moves
+            let bytes = std::fs::read(p).unwrap();
+            let mut t = MmapTable::default();
+            let mut docbase = 0;
+            mmap::inline_table(&bytes, json, &mut t, &mut docbase, None).unwrap();
+            assert_eq!(
+                t.meta_value("ReferenceFileBytes")
+                    .unwrap()
+                    .as_u64()
+                    .unwrap(),
+                bytes.len() as u64
+            );
+
+            // a member the table does not list: the file is written again, with it
+            update(
+                p,
+                "added",
+                &Value::integer(5, DType::Int64),
+                &SaveOptions::default(),
+            )
+            .unwrap();
+            let back = load(p, &LoadOptions::default()).unwrap();
+            assert_eq!(back.get("added").unwrap().as_i64().unwrap(), 5);
+            assert_eq!(back.get("name").unwrap().as_str().unwrap(), "short");
+            assert_eq!(back.get("count").unwrap().as_i64().unwrap(), 8);
+            ko.keys = vec!["added".to_string()];
+            let back = load(p, &ko).unwrap();
+            assert_eq!(back.get("added").unwrap().as_i64().unwrap(), 5);
+
+            // too small for a reference: written again too
+            let hundred = Value::string("y".repeat(100));
+            update(p, "count", &hundred, &SaveOptions::default()).unwrap();
+            let back = load(p, &LoadOptions::default()).unwrap();
+            assert_eq!(
+                back.get("count").unwrap().as_str().unwrap(),
+                "y".repeat(100)
+            );
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

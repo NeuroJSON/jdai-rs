@@ -894,8 +894,9 @@ pub fn embedded_table(v: &Value, depth: i32, t: &mut MmapTable) -> bool {
 /// The inline table at the start of `p`: the first root itself (direct form),
 /// or a member of it up to two levels down when it is an object (embedded
 /// form: jsonlab's jsave puts it at `WorkspaceHeader._MMap_`); its table, and
-/// `docbase`, the offset of the byte after that first root (where locator
-/// positions count from). `embedded` (optional): set to whether it was
+/// `docbase`, the offset of the byte after the table's last significant byte
+/// (where locator positions count from; the document itself starts past the
+/// white space that may follow). `embedded` (optional): set to whether it was
 /// embedded. C++ `mmapi::inline_table`.
 ///
 /// # Errors
@@ -941,11 +942,15 @@ pub fn inline_table(
         at = fat; // the common case: read without building a Value
     } else if j {
         let o = json::JsonReadOptions::default();
-        first = json::parse_one_at(p, p.len(), q, &o)?.0;
+        let (v, end) = json::parse_one_at(p, p.len(), q, &o)?;
+        first = v;
+        at = end;
     } else {
         // the table is the only thing kept; the document after it is not parsed
         let o = bjdata::ReadOptions::default();
-        first = bjdata::parse_at(&p[q..], &o)?.0;
+        let (v, n) = bjdata::parse_at(&p[q..], &o)?;
+        first = v;
+        at = q + n;
     }
 
     if !fast {
@@ -984,10 +989,20 @@ pub fn inline_table(
         *e = inside;
     }
 
-    // positions count from the byte the document starts at: past the white
-    // space or no-op bytes that follow the table (a document of its own may
-    // start with `[`, which the table scan must not read as a record)
-    *docbase = rest;
+    // positions count from the byte after the table's last significant byte
+    // (C++ `inline_table`): the locators of a file count from there — past the
+    // separator white space of the JSON form — and a table rewritten in place
+    // keeps its own bytes. The document itself starts at `rest`, past the
+    // white space or no-op bytes that follow the table.
+    let mut end = at;
+
+    if j {
+        while end > 0 && matches!(p[end - 1], b' ' | b'\t' | b'\n' | b'\r') {
+            end -= 1;
+        }
+    }
+
+    *docbase = end;
     Ok(())
 }
 
@@ -1597,20 +1612,26 @@ mod tests {
 
     #[test]
     fn inline_table_finds_an_embedded_table() {
-        // an object whose member holds the table (jsonlab's jsave form)
+        // an object whose member holds the table, then the document it
+        // describes (jsonlab's jsave form: the header, then the body)
         let t = sample_table();
         let tv = t.to_value();
-        let doc = r#"{"WorkspaceHeader":{"_MMap_":[["MmapVersion","0.5"]]},"data":[1,2]}"#;
         let tvs = crate::json::dump(&tv, &Default::default()).unwrap();
-        let bytes =
-            format!(r#"{{"WorkspaceHeader":{{"_MMap_":{tvs}}},"data":[1,2]}}"#).into_bytes();
-        let _ = doc;
+        let mut bytes = format!(r#"{{"WorkspaceHeader":{{"_MMap_":{tvs}}}}}"#).into_bytes();
+        let hdr_end = bytes.len(); // docbase: right after the header's last byte
+        bytes.extend_from_slice(b"\n");
+        bytes.extend_from_slice(br#"{"WorkspaceData":{"x":1}}"#);
         let mut got = MmapTable::default();
         let mut docbase = 0;
         let mut embedded = false;
         inline_table(&bytes, true, &mut got, &mut docbase, Some(&mut embedded)).unwrap();
         assert!(embedded);
+        assert_eq!(docbase, hdr_end);
         assert_eq!(got.entries.len(), 2);
+
+        // a table alone describes nothing (C++ test_mmap's "alone.json")
+        let alone = table_bytes(&t, true).unwrap();
+        assert!(inline_table(&alone, true, &mut got, &mut docbase, None).is_err());
     }
 
     #[test]
@@ -1759,25 +1780,30 @@ mod tests {
     }
 
     #[test]
-    fn inline_table_starts_the_document_past_white_space() {
+    fn inline_table_counts_from_the_end_of_the_table() {
         // the document after the table starts on its own line: docbase is the
-        // byte it starts at, not the end of the table
+        // byte right after the table (C++ `inline_table` — the locators count
+        // from there, past the separator white space), not where the document
+        // starts
         let t = sample_table();
         let mut bytes = table_bytes(&t, true).unwrap();
+        let tab = bytes.len();
         bytes.extend_from_slice(b"\n  {\"a\":1}");
         let mut got = MmapTable::default();
         let mut docbase = 0;
         inline_table(&bytes, true, &mut got, &mut docbase, None).unwrap();
-        assert_eq!(&bytes[docbase..], b"{\"a\":1}");
+        assert_eq!(docbase, tab);
+        assert_eq!(got.entries.len(), 2);
 
         // a document that starts with '[' (a list) after white space: the
         // table scan must not read its first item as a record
         let mut bytes = table_bytes(&t, true).unwrap();
+        let tab = bytes.len();
         bytes.extend_from_slice(b"\n[1, 2, 3]");
         let mut got = MmapTable::default();
         let mut docbase = 0;
         inline_table(&bytes, true, &mut got, &mut docbase, None).unwrap();
-        assert_eq!(&bytes[docbase..], b"[1, 2, 3]");
+        assert_eq!(docbase, tab);
         assert_eq!(got.entries.len(), 2);
     }
 

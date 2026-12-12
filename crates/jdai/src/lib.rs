@@ -25,6 +25,7 @@ pub mod json;
 pub mod mmap;
 pub mod msgpack;
 pub mod ndops;
+pub mod replace;
 pub mod ryu;
 pub mod value;
 

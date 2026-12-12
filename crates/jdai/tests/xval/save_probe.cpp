@@ -227,5 +227,34 @@ int main(int argc, char** argv) {
     write_file(dir + "/file_plain", read_file(plain));
     std::remove(plain.c_str());
 
+    // the update goldens: the exact bytes after each step of the update
+    // sequence of C++ test_mmap.cpp's update_in_place, in both file formats —
+    // a value that fits stays where it was, one that does not moves after the
+    // document behind a _DataReplace_ stub, and a member the table does not
+    // list (or a place too small for the stub) rewrites the file
+    for (int j = 0; j < 2; ++j) {
+        const bool json = j == 1;
+        const std::string suffix = json ? "_json" : "_bj";
+        const std::string path = dir + (json ? "/u.jmat" : "/u.pmat");
+        jdai::save(path, v);
+
+        jdai::update(path, "name", jdai::Value(std::string("ok")));
+        write_file(dir + "/upd_fits" + suffix, read_file(path));
+
+        jdai::update(path, "name", jdai::Value(std::string(300, 'x')));
+        write_file(dir + "/upd_moved" + suffix, read_file(path));
+
+        jdai::update(path, "name", jdai::Value(std::string("short")));
+        write_file(dir + "/upd_moved_again" + suffix, read_file(path));
+
+        jdai::update(path, "added", jdai::Value::integer(5));
+        write_file(dir + "/upd_added" + suffix, read_file(path));
+
+        jdai::update(path, "count", jdai::Value(std::string(100, 'y')));
+        write_file(dir + "/upd_too_small" + suffix, read_file(path));
+
+        std::remove(path.c_str());
+    }
+
     return 0;
 }
