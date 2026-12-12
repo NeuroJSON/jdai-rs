@@ -1,0 +1,291 @@
+// Copyright (c) 2026 Qianqian Fang. All rights reserved.
+// Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
+
+//! jdai's Python module — the PyO3 port of `jdi/bindings/python/jdai_python.cpp`,
+//! so numpy and Python can use jdai: `jdai.load`, `jdai.save`, `jdai.dumps`,
+//! `jdai.loads` and the rest, with numpy arrays for the typed N-D arrays.
+//!
+//! This is the FFI boundary into Python, so it is one of the places `unsafe`
+//! lives (as in [`jdai-ffi`](../jdai_ffi/index.html)); the `jdai` library itself
+//! stays `#![forbid(unsafe_code)]`.
+
+// The #[pyfunction] wrapper PyO3 generates converts a `PyResult`'s error with
+// `Into::into`, which for a function that already returns `PyErr` is the identity
+// conversion; clippy sees that as a useless conversion at the signature. It is
+// PyO3's boilerplate, not ours (as jdai-ffi allows the lints its own boundary draws).
+#![allow(clippy::useless_conversion)]
+
+mod convert;
+mod options;
+
+use pyo3::prelude::*;
+
+// A jdai error, as the C++ binding's `JdaiError`: a `ValueError` subclass, so
+// `except ValueError` also catches it.
+pyo3::create_exception!(
+    jdai,
+    JdaiError,
+    pyo3::exceptions::PyValueError,
+    "A jdai error."
+);
+
+/// A BJData extension value (`'E'`): an integer type id and its bytes, as
+/// `jdi`'s `PyExtension`.
+#[pyclass]
+#[derive(Clone)]
+struct Extension {
+    type_id: u64,
+    data: Vec<u8>,
+}
+
+impl Extension {
+    /// An extension value from a jdai one.
+    fn from_jdai(e: &::jdai::value::Extension) -> Extension {
+        Extension {
+            type_id: e.type_id,
+            data: e.bytes.clone(),
+        }
+    }
+}
+
+#[pymethods]
+impl Extension {
+    #[new]
+    fn py_new(r#type: u64, data: Vec<u8>) -> Self {
+        Extension {
+            type_id: r#type,
+            data,
+        }
+    }
+
+    /// The type id.
+    #[getter]
+    fn get_type(&self) -> u64 {
+        self.type_id
+    }
+
+    #[setter]
+    fn set_type(&mut self, v: u64) {
+        self.type_id = v;
+    }
+
+    /// The payload bytes.
+    #[getter]
+    fn get_data<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+        Ok(pyo3::types::PyBytes::new_bound(py, &self.data))
+    }
+
+    #[setter]
+    fn set_data(&mut self, v: Vec<u8>) {
+        self.data = v;
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.type_id == other.type_id && self.data == other.data
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "jdai.Extension(type={}, data={:?})",
+            self.type_id,
+            String::from_utf8_lossy(&self.data)
+        )
+    }
+}
+
+/// Read a document. `format`: 'auto' (from the file name or the bytes), 'json',
+/// 'bjdata', 'ubjson', 'msgpack', 'yaml'. `decode`: turn JData annotations into
+/// numpy arrays. `order`: 'keep' (the file's memory order), 'C' or 'F'. `soa`:
+/// structure-of-arrays records as 'records' or 'columns'. `keys`: read only
+/// these top-level members (a name, a list, or `$`-paths). `view`: uncompressed
+/// BJData arrays as numpy views of the mapped file instead of copies.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (path, format="auto", decode=true, order="keep", soa="records", keys=None, mmap=true, view=false))]
+fn load(
+    path: &Bound<'_, PyAny>,
+    format: &str,
+    decode: bool,
+    order: &str,
+    soa: &str,
+    keys: Option<&Bound<'_, PyAny>>,
+    mmap: bool,
+    view: bool,
+    py: Python<'_>,
+) -> PyResult<PyObject> {
+    let path = options::path_arg(path)?;
+    let o = options::load_options(format, decode, order, soa, view, keys, mmap)?;
+    let v = ::jdai::api::load(&path, &o).map_err(convert::jdai_err)?;
+    convert::value_to_py(&v, py)
+}
+
+/// Read a document from bytes (or str: JSON or YAML text). Options as for
+/// [`load`].
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (data, format="auto", decode=true, order="keep", soa="records", keys=None, mmap=true))]
+fn loads(
+    data: &Bound<'_, PyAny>,
+    format: &str,
+    decode: bool,
+    order: &str,
+    soa: &str,
+    keys: Option<&Bound<'_, PyAny>>,
+    mmap: bool,
+    py: Python<'_>,
+) -> PyResult<PyObject> {
+    let bytes = if let Ok(s) = data.downcast::<pyo3::types::PyString>() {
+        s.to_str()?.as_bytes().to_vec()
+    } else if let Ok(b) = data.downcast::<pyo3::types::PyBytes>() {
+        b.as_bytes().to_vec()
+    } else {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "jdai.loads: expected bytes or str",
+        ));
+    };
+
+    let o = options::load_options(format, decode, order, soa, false, keys, mmap)?;
+    let v = ::jdai::api::load_bytes(&bytes, &o).map_err(convert::jdai_err)?;
+    convert::value_to_py(&v, py)
+}
+
+/// Write a document. `format`: 'auto' (from the file name; BJData otherwise),
+/// 'json', 'bjdata', 'ubjson', 'msgpack', 'yaml'. `encode`: store numpy arrays
+/// as JData annotations where the format needs them. `compression`: None, a
+/// codec name, or a list of them. See the C++ binding's `save` for the rest.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (obj, path, format="auto", encode=true, compression=None, level=0, compress_min=300, annotate=false, shuffle=None, chunks=None, indent=None, float_digits=0, nonfinite="jdata", soa=None, soa_threshold=0.5, compact=false, mmap=None, enums=true, align=0))]
+fn save(
+    obj: &Bound<'_, PyAny>,
+    path: &Bound<'_, PyAny>,
+    format: &str,
+    encode: bool,
+    compression: Option<&Bound<'_, PyAny>>,
+    level: i32,
+    compress_min: u64,
+    annotate: bool,
+    shuffle: Option<&Bound<'_, PyAny>>,
+    chunks: Option<&Bound<'_, PyAny>>,
+    indent: Option<&Bound<'_, PyAny>>,
+    float_digits: i32,
+    nonfinite: &str,
+    soa: Option<&Bound<'_, PyAny>>,
+    soa_threshold: f64,
+    compact: bool,
+    mmap: Option<&Bound<'_, PyAny>>,
+    enums: bool,
+    align: usize,
+    py: Python<'_>,
+) -> PyResult<()> {
+    let path = options::path_arg(path)?;
+    let v = convert::py_to_value(obj, py)?;
+    let o = options::save_options(
+        format,
+        encode,
+        compression,
+        level,
+        compress_min,
+        annotate,
+        shuffle,
+        chunks,
+        indent,
+        float_digits,
+        nonfinite,
+        soa,
+        soa_threshold,
+        compact,
+        mmap,
+        enums,
+        align,
+    )?;
+    ::jdai::api::save(&path, &v, &o).map_err(convert::jdai_err)
+}
+
+/// Write a document to bytes (BJData by default; format='json' or 'yaml' gives
+/// str). Options as for [`save`].
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (obj, format="bjdata", encode=true, compression=None, level=0, compress_min=300, annotate=false, shuffle=None, chunks=None, indent=None, float_digits=0, nonfinite="jdata", soa=None, soa_threshold=0.5, compact=false, mmap=None, enums=true, align=0))]
+fn dumps(
+    obj: &Bound<'_, PyAny>,
+    format: &str,
+    encode: bool,
+    compression: Option<&Bound<'_, PyAny>>,
+    level: i32,
+    compress_min: u64,
+    annotate: bool,
+    shuffle: Option<&Bound<'_, PyAny>>,
+    chunks: Option<&Bound<'_, PyAny>>,
+    indent: Option<&Bound<'_, PyAny>>,
+    float_digits: i32,
+    nonfinite: &str,
+    soa: Option<&Bound<'_, PyAny>>,
+    soa_threshold: f64,
+    compact: bool,
+    mmap: Option<&Bound<'_, PyAny>>,
+    enums: bool,
+    align: usize,
+    py: Python<'_>,
+) -> PyResult<PyObject> {
+    let v = convert::py_to_value(obj, py)?;
+    let o = options::save_options(
+        format,
+        encode,
+        compression,
+        level,
+        compress_min,
+        annotate,
+        shuffle,
+        chunks,
+        indent,
+        float_digits,
+        nonfinite,
+        soa,
+        soa_threshold,
+        compact,
+        mmap,
+        enums,
+        align,
+    )?;
+    let bytes = ::jdai::api::save_bytes(&v, &o).map_err(convert::jdai_err)?;
+
+    // JSON and YAML are text; the rest are bytes
+    if matches!(
+        o.format,
+        ::jdai::api::Format::Json | ::jdai::api::Format::Yaml
+    ) {
+        Ok(String::from_utf8_lossy(&bytes).into_py(py))
+    } else {
+        Ok(pyo3::types::PyBytes::new_bound(py, &bytes)
+            .into_any()
+            .unbind())
+    }
+}
+
+/// The number of threads jdai uses (compression, array decoding).
+#[pyfunction]
+fn threads() -> usize {
+    jdai_codecs::parallel::threads()
+}
+
+/// Set the number of threads jdai uses (0: the default, at most 8).
+#[pyfunction]
+fn set_threads(n: i32) {
+    jdai_codecs::parallel::set_threads(n);
+}
+
+/// The `jdai` module.
+#[pymodule]
+fn jdai(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("__version__", ::jdai::api::version())?;
+    m.add("JdaiError", m.py().get_type_bound::<JdaiError>())?;
+    m.add_class::<Extension>()?;
+    m.add_function(wrap_pyfunction!(load, m)?)?;
+    m.add_function(wrap_pyfunction!(loads, m)?)?;
+    m.add_function(wrap_pyfunction!(save, m)?)?;
+    m.add_function(wrap_pyfunction!(dumps, m)?)?;
+    m.add_function(wrap_pyfunction!(threads, m)?)?;
+    m.add_function(wrap_pyfunction!(set_threads, m)?)?;
+    Ok(())
+}

@@ -1,0 +1,28 @@
+[package]
+name = "jdai-python"
+description = "jdai's Python module: the PyO3 port of jdi's bindings/python (jdai_python.cpp), so numpy and Python can use jdai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+# The importable module is `jdai` (the #[pymodule] below); the cdylib is named
+# jdai_python so its artifact does not collide with jdai-ffi's `libjdai`, and a
+# build step copies it to `jdai.so` for Python to import.
+name = "jdai_python"
+crate-type = ["cdylib"]
+
+[dependencies]
+jdai = { workspace = true }
+jdai-codecs = { workspace = true }
+pyo3 = { version = "0.22", features = ["extension-module"] }
+numpy = "0.22"
+
+[dev-dependencies]
+
+# PyO3's create_exception! expands to #[cfg(feature = "gil-refs")] code; this
+# crate does not declare that (pyo3's) feature, so tell rustc to expect it.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("gil-refs"))'] }

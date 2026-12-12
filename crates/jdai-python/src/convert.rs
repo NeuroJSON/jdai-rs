@@ -1,0 +1,704 @@
+// Copyright (c) 2026 Qianqian Fang. All rights reserved.
+// Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
+
+//! The bridge between jdai's [`Value`] tree and Python objects: every value
+//! goes out as the Python it reads as (null, bool, int, float, str, list, dict,
+//! a numpy array for a typed N-D array, an [`Extension`](crate::Extension), or a
+//! `decimal.Decimal` for a big number) and comes back the same way.
+//!
+//! This mirrors `jdi/bindings/python/jdai_python.cpp`'s `ToPython` /
+//! `FromPython`. jdai keeps its array bytes little-endian, so a numpy dtype of
+//! the matching element type reads them in place; a 1-D `byte`/`char` array is
+//! the exception, becoming Python `bytes` / `str` as jdai intends.
+
+use jdai::dtype::DType;
+use jdai::value::{Kind, NdArray, Order, Value};
+use numpy::npyffi::{
+    flags::{NPY_ARRAY_OWNDATA, NPY_ARRAY_WRITEABLE},
+    types::npy_intp,
+    NpyTypes, PyArrayObject, PY_ARRAY_API,
+};
+use numpy::{PyArrayDescrMethods, PyUntypedArrayMethods};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyString};
+use std::os::raw::{c_int, c_void};
+use std::ptr;
+
+/// The deepest nesting [`value_to_py`] / [`py_to_value`] walk before giving up
+/// (a cyclic Python container would otherwise loop forever), as the C++ `kMaxDepth`.
+const MAX_DEPTH: usize = 1024;
+
+// ----------------------------------------------------------------------
+// element types
+// ----------------------------------------------------------------------
+
+/// numpy's dtype for a jdai element type: the format string, little-endian like
+/// jdai's own bytes (`S1` for a char, which becomes Python `str`).
+fn numpy_dtype(dtype: DType, complex: bool) -> &'static str {
+    if complex {
+        // numpy has no complex half; jdai widens it to complex64 (below)
+        return match dtype {
+            DType::Half | DType::Single => "<c8",
+            _ => "<c16",
+        };
+    }
+
+    match dtype {
+        DType::Int8 => "<i1",
+        DType::UInt8 | DType::Byte => "u1",
+        DType::Int16 => "<i2",
+        DType::UInt16 => "<u2",
+        DType::Int32 => "<i4",
+        DType::UInt32 => "<u4",
+        DType::Int64 => "<i8",
+        DType::UInt64 => "<u8",
+        DType::Half => "<f2",
+        DType::Single => "<f4",
+        DType::Double => "<f8",
+        DType::Bool => "?",
+        DType::Char => "S1",
+    }
+}
+
+/// jdai's element type for a numpy dtype's kind letter and item size, or `None`
+/// when jdai has none (a string, an object, an odd width). A complex kind (`c`)
+/// sets the second bool; the element type is the float underneath.
+fn jdai_dtype(kind: u8, itemsize: usize) -> Option<(DType, bool)> {
+    let d = match kind {
+        b'b' => DType::Bool,
+        b'i' => match itemsize {
+            1 => DType::Int8,
+            2 => DType::Int16,
+            4 => DType::Int32,
+            8 => DType::Int64,
+            _ => return None,
+        },
+        b'u' => match itemsize {
+            1 => DType::UInt8,
+            2 => DType::UInt16,
+            4 => DType::UInt32,
+            8 => DType::UInt64,
+            _ => return None,
+        },
+        b'f' => match itemsize {
+            2 => DType::Half,
+            4 => DType::Single,
+            8 => DType::Double,
+            _ => return None,
+        },
+        b'c' => match itemsize {
+            8 => DType::Single,
+            16 => DType::Double,
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    Some((d, kind == b'c'))
+}
+
+// ----------------------------------------------------------------------
+// jdai values to Python
+// ----------------------------------------------------------------------
+
+/// A jdai value as the Python object it reads as.
+pub fn value_to_py(v: &Value, py: Python<'_>) -> PyResult<PyObject> {
+    convert(v, py, 0)
+}
+
+fn convert(v: &Value, py: Python<'_>, depth: usize) -> PyResult<PyObject> {
+    if depth > MAX_DEPTH {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "jdai: nesting deeper than 1024 (a circular reference?)",
+        ));
+    }
+
+    let out = match v.kind() {
+        Kind::Null => py.None(),
+        Kind::Bool => v.as_bool().map_err(jdai_err)?.into_py(py),
+        Kind::Number => {
+            if v.is_integer() {
+                if v.is_unsigned() {
+                    v.as_u64().map_err(jdai_err)?.into_py(py)
+                } else {
+                    v.as_i64().map_err(jdai_err)?.into_py(py)
+                }
+            } else {
+                v.as_double().map_err(jdai_err)?.into_py(py)
+            }
+        }
+        Kind::String => PyString::new_bound(py, v.as_str().map_err(jdai_err)?)
+            .into_any()
+            .unbind(),
+        Kind::BigNum => bignum_to_py(v, py)?,
+        Kind::Array => {
+            let list = pyo3::types::PyList::empty_bound(py);
+            for item in v.as_array().map_err(jdai_err)? {
+                list.append(convert(item, py, depth + 1)?)?;
+            }
+            list.into_any().unbind()
+        }
+        Kind::Object => {
+            let dict = PyDict::new_bound(py);
+            for (k, val) in v.as_object().map_err(jdai_err)? {
+                dict.set_item(k, convert(val, py, depth + 1)?)?;
+            }
+            dict.into_any().unbind()
+        }
+        Kind::Nd => ndarray_to_py(v.as_ndarray().map_err(jdai_err)?, py)?.unbind(),
+        Kind::Ext => {
+            let e = v.as_extension().map_err(jdai_err)?;
+            crate::Extension::from_jdai(e).into_py(py)
+        }
+    };
+
+    Ok(out)
+}
+
+/// A big number (or a JData byte stream) as a Python `int` when it is a whole
+/// number, else a `decimal.Decimal`, as the C++ `bignum` does.
+fn bignum_to_py(v: &Value, py: Python<'_>) -> PyResult<PyObject> {
+    let bytes = v.as_bytes().map_err(jdai_err)?;
+    let s = std::str::from_utf8(bytes).unwrap_or("");
+    let whole = !s.is_empty()
+        && s.chars()
+            .enumerate()
+            .all(|(k, c)| c.is_ascii_digit() || (k == 0 && (c == '-' || c == '+')));
+
+    if whole {
+        // Python's int() parses a decimal string of any size
+        let int_type = py.import_bound("builtins")?.getattr("int")?;
+        Ok(int_type.call1((s,))?.into())
+    } else {
+        let decimal = py.import_bound("decimal")?.getattr("Decimal")?;
+        Ok(decimal.call1((s,))?.into())
+    }
+}
+
+/// A typed N-D array as a numpy array — or, for a 1-D `byte`/`char` array, the
+/// Python `bytes` / `str` it holds.
+fn ndarray_to_py<'py>(a: &NdArray, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    // a 1-D byte or char array is text/binary, not a numeric array
+    if (a.dtype == DType::Byte || a.dtype == DType::Char) && a.dims.len() == 1 && !a.complex {
+        if a.dtype == DType::Byte {
+            return Ok(pyo3::types::PyBytes::new_bound(py, a.bytes()).into_any());
+        }
+
+        return Ok(
+            PyString::new_bound(py, std::str::from_utf8(a.bytes()).unwrap_or("\u{fffd}"))
+                .into_any(),
+        );
+    }
+
+    // a complex half has no numpy dtype: jdai's interleaved halves widen to
+    // complex64 (two floats per element), as the C++ binding does
+    if a.dtype == DType::Half && a.complex {
+        return half_complex_to_numpy(a, py);
+    }
+
+    let nd = a.dims.len();
+    let format = numpy_dtype(a.dtype, a.complex);
+    let descr = numpy::PyArrayDescr::new_bound(py, format)?;
+    let es = (a.dtype.size() * if a.complex { 2 } else { 1 }) as npy_intp;
+
+    // the shape and the strides, in numpy's elements: jdai keeps the bytes in
+    // the array's own order, row-major being C-contiguous and column-major F
+    let mut dims: Vec<npy_intp> = a.dims.iter().map(|&d| d as npy_intp).collect();
+    let mut strides: Vec<npy_intp> = vec![0; nd];
+    let mut step = es;
+    if a.order == Order::RowMajor {
+        for k in (0..nd).rev() {
+            strides[k] = step;
+            step *= std::cmp::max(dims[k], 1);
+        }
+    } else {
+        for k in 0..nd {
+            strides[k] = step;
+            step *= std::cmp::max(dims[k], 1);
+        }
+    }
+
+    // SAFETY: the descr, dims and strides are live for the call; data is null so
+    // numpy allocates the storage (OWNDATA) and it is writable.
+    let obj = unsafe {
+        let arr_type = PY_ARRAY_API.get_type_object(py, NpyTypes::PyArray_Type);
+        PY_ARRAY_API.PyArray_NewFromDescr(
+            py,
+            arr_type,
+            descr.as_dtype_ptr(),
+            nd as c_int,
+            dims.as_mut_ptr(),
+            strides.as_mut_ptr(),
+            ptr::null_mut(),
+            NPY_ARRAY_WRITEABLE | NPY_ARRAY_OWNDATA,
+            ptr::null_mut(),
+        )
+    };
+    if obj.is_null() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "jdai: could not create the numpy array",
+        ));
+    }
+
+    // PyArray_NewFromDescr does not keep the dtype alive past the call, and the
+    // `descr` bound below is dropped at the end of this function; hold one more
+    // reference so the dtype outlives it. (jdai's element types are numpy's
+    // builtin singletons, which numpy keeps alive regardless, so this never
+    // leaks anything that matters.)
+    unsafe {
+        pyo3::ffi::Py_INCREF(descr.as_dtype_ptr() as *mut pyo3::ffi::PyObject);
+    }
+
+    // SAFETY: obj is a live PyArrayObject numpy just allocated with room for
+    // numel * es bytes; copy jdai's bytes into it.
+    unsafe {
+        let arr = &*(obj as *mut PyArrayObject);
+        let n = a.nbytes();
+        if n > 0 {
+            ptr::copy_nonoverlapping(a.bytes().as_ptr(), arr.data as *mut u8, n);
+        }
+    }
+
+    // SAFETY: obj is a live Python object owned by this scope.
+    Ok(unsafe { Bound::from_owned_ptr(py, obj) })
+}
+
+/// A complex-half array: jdai's interleaved `(half, half)` pairs widen to
+/// numpy `complex64` (`(float32, float32)`), as the C++ binding does.
+fn half_complex_to_numpy<'py>(a: &NdArray, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    let nd = a.dims.len();
+    let n = a.numel();
+    let bytes = a.bytes();
+
+    // widen each (half, half) pair to (f32, f32)
+    let mut widened: Vec<f32> = Vec::with_capacity(n * 2);
+    for k in 0..n {
+        let re = u16::from_le_bytes([bytes[k * 4], bytes[k * 4 + 1]]);
+        let im = u16::from_le_bytes([bytes[k * 4 + 2], bytes[k * 4 + 3]]);
+        widened.push(jdai::dtype::half_to_f32(re));
+        widened.push(jdai::dtype::half_to_f32(im));
+    }
+
+    let descr = numpy::PyArrayDescr::new_bound(py, "<c8")?;
+    let mut dims: Vec<npy_intp> = a.dims.iter().map(|&d| d as npy_intp).collect();
+    let mut strides: Vec<npy_intp> = vec![0; nd];
+    let mut step: npy_intp = 8; // complex64: two f32
+    if a.order == Order::RowMajor {
+        for k in (0..nd).rev() {
+            strides[k] = step;
+            step *= std::cmp::max(dims[k], 1);
+        }
+    } else {
+        for k in 0..nd {
+            strides[k] = step;
+            step *= std::cmp::max(dims[k], 1);
+        }
+    }
+
+    // SAFETY: ENSURECOPY makes numpy copy the widened pairs in (so `widened`
+    // need not outlive the array); the descr, dims and strides are live.
+    let obj = unsafe {
+        let arr_type = PY_ARRAY_API.get_type_object(py, NpyTypes::PyArray_Type);
+        PY_ARRAY_API.PyArray_NewFromDescr(
+            py,
+            arr_type,
+            descr.as_dtype_ptr(),
+            nd as c_int,
+            dims.as_mut_ptr(),
+            strides.as_mut_ptr(),
+            widened.as_mut_ptr() as *mut c_void,
+            NPY_ARRAY_WRITEABLE | NPY_ARRAY_OWNDATA | numpy::npyffi::NPY_ARRAY_ENSURECOPY,
+            ptr::null_mut(),
+        )
+    };
+    if obj.is_null() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "jdai: could not create the numpy array",
+        ));
+    }
+
+    // as in ndarray_to_py: hold the dtype past the `descr` bound's drop
+    unsafe {
+        pyo3::ffi::Py_INCREF(descr.as_dtype_ptr() as *mut pyo3::ffi::PyObject);
+    }
+
+    // SAFETY: obj is a live Python object owned by this scope.
+    Ok(unsafe { Bound::from_owned_ptr(py, obj) })
+}
+
+// ----------------------------------------------------------------------
+// Python to jdai values
+// ----------------------------------------------------------------------
+
+/// A Python object as a jdai value: None, bool, int, float, str, list/tuple,
+/// dict, a numpy array (or anything with `__array__` / the buffer protocol) as
+/// a typed N-D array, or an [`Extension`](crate::Extension).
+pub fn py_to_value(ob: &Bound<'_, PyAny>, py: Python<'_>) -> PyResult<Value> {
+    from_py(ob, py, 0)
+}
+
+fn from_py(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult<Value> {
+    if depth > MAX_DEPTH {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "jdai: nesting deeper than 1024 (a circular reference?)",
+        ));
+    }
+
+    if ob.is_none() {
+        return Ok(Value::Null);
+    }
+
+    // bool (before int: a bool is an int in Python)
+    if let Ok(b) = ob.downcast::<pyo3::types::PyBool>() {
+        return Ok(Value::Bool(b.is_true()));
+    }
+
+    // str
+    if let Ok(s) = ob.downcast::<PyString>() {
+        return Ok(Value::string(s.to_str()?));
+    }
+
+    // an Extension (our own class)
+    if let Ok(e) = ob.extract::<crate::Extension>() {
+        return Ok(Value::extension(e.type_id, e.data));
+    }
+
+    // int / float (a bool was handled above; PyInt covers int and its subclasses)
+    if let Ok(i) = ob.downcast::<pyo3::types::PyInt>() {
+        return int_to_value(i);
+    }
+    if let Ok(f) = ob.extract::<f64>() {
+        return Ok(Value::number(DType::Double, f));
+    }
+
+    // list / tuple
+    if let Ok(list) = ob.downcast::<pyo3::types::PyList>() {
+        let mut items = Vec::with_capacity(list.len());
+        for item in list.iter() {
+            items.push(from_py(&item, py, depth + 1)?);
+        }
+
+        return Ok(Value::list(items));
+    }
+    if let Ok(tuple) = ob.downcast::<pyo3::types::PyTuple>() {
+        let mut items = Vec::with_capacity(tuple.len());
+        for item in tuple.iter() {
+            items.push(from_py(&item, py, depth + 1)?);
+        }
+
+        return Ok(Value::list(items));
+    }
+
+    // dict
+    if let Ok(dict) = ob.downcast::<PyDict>() {
+        let mut members = Vec::with_capacity(dict.len());
+        for (k, val) in dict.iter() {
+            let key: String = k.extract()?;
+            members.push((key, from_py(&val, py, depth + 1)?));
+        }
+
+        return Ok(Value::map(members));
+    }
+
+    // a numpy array (or anything extractable as one)
+    if let Ok(arr) = ob.downcast::<numpy::PyUntypedArray>() {
+        return ndarray_to_value(arr);
+    }
+
+    // bytes / bytearray: a 1-D uint8 array, as jdai reads binary
+    if let Ok(b) = ob.downcast::<pyo3::types::PyBytes>() {
+        return bytes_to_value(b.as_bytes());
+    }
+    if let Ok(b) = ob.downcast::<pyo3::types::PyByteArray>() {
+        // SAFETY: the bytearray is borrowed immutably here and not mutated
+        // while `bytes_to_value` copies its bytes.
+        let bytes = unsafe { b.as_bytes() };
+        return bytes_to_value(bytes);
+    }
+
+    // a Decimal: kept as a bignum (its text), as the C++ does
+    if let Ok(decimal) = py.import_bound("decimal") {
+        let decimal = decimal.getattr("Decimal")?;
+        if ob.is_instance(&decimal)? {
+            let s = ob.str()?;
+            return Ok(Value::bignum(s.to_str()?));
+        }
+    }
+
+    // anything with __array__ (a PyTorch/JAX/CuPy tensor on the host, ...): a
+    // numpy view of it
+    if ob.hasattr("__array__")? {
+        let np = py.import_bound("numpy")?;
+        let asarray = np.getattr("asarray")?;
+        let arr = asarray.call1((ob,))?;
+        if let Ok(arr) = arr.downcast::<numpy::PyUntypedArray>() {
+            return ndarray_to_value(arr);
+        }
+    }
+
+    // anything with tolist(): as the nested lists it holds
+    if let Ok(tolist) = ob.getattr("tolist") {
+        let l = tolist.call0()?;
+        if let Ok(list) = l.downcast::<pyo3::types::PyList>() {
+            return from_py(list.as_any(), py, depth + 1);
+        }
+    }
+
+    Err(pyo3::exceptions::PyTypeError::new_err(format!(
+        "jdai cannot store values of type {}",
+        ob.get_type().name()?
+    )))
+}
+
+/// A Python bytes-like object as a 1-D uint8 N-D array.
+fn bytes_to_value(bytes: &[u8]) -> PyResult<Value> {
+    let a = NdArray::from_bytes(
+        DType::Byte,
+        vec![bytes.len() as u64],
+        Order::RowMajor,
+        false,
+        bytes.to_vec(),
+    )
+    .map_err(jdai_err)?;
+    Ok(Value::nd(a))
+}
+
+/// A Python int as a jdai number: the smallest integer type that holds it
+/// (signed first, as UBJSON has no unsigned types beyond uint8), a UInt64 when
+/// it is above the signed range, or a bignum when it is above even that — as the
+/// C++ `integer` does.
+fn int_to_value(i: &Bound<'_, pyo3::types::PyInt>) -> PyResult<Value> {
+    if let Ok(v) = i.extract::<i64>() {
+        if v >= 0 {
+            return Ok(Value::integer(
+                v,
+                if v < 256 {
+                    DType::UInt8
+                } else if v < 32768 {
+                    DType::Int16
+                } else if v < 65536 {
+                    DType::UInt16
+                } else if v <= i32::MAX as i64 {
+                    DType::Int32
+                } else if v <= u32::MAX as i64 {
+                    DType::UInt32
+                } else {
+                    DType::Int64
+                },
+            ));
+        }
+
+        return Ok(Value::integer(
+            v,
+            if v >= -128 {
+                DType::Int8
+            } else if v >= -32768 {
+                DType::Int16
+            } else if v >= i32::MIN as i64 {
+                DType::Int32
+            } else {
+                DType::Int64
+            },
+        ));
+    }
+
+    // above the signed range: a UInt64 when it fits, else a bignum
+    if let Ok(v) = i.extract::<u64>() {
+        return Ok(Value::uinteger(v, DType::UInt64));
+    }
+
+    let s = i.str()?;
+    Ok(Value::bignum(s.to_str()?))
+}
+
+/// A numpy array as a jdai N-D array: its dtype maps to an element type, its
+/// shape to the dims, and — when it is C- or F-contiguous — its bytes are used
+/// in place; any other strides are copied into row-major order. A 0-d array
+/// becomes the scalar it holds (or a one-element array when complex).
+fn ndarray_to_value(arr: &Bound<'_, numpy::PyUntypedArray>) -> PyResult<Value> {
+    let shape = arr.shape();
+    let strides = arr.strides();
+    let descr = arr.dtype();
+    let (kind, itemsize) = (descr.kind(), descr.itemsize());
+
+    let (dtype, complex) = jdai_dtype(kind, itemsize).ok_or_else(|| {
+        pyo3::exceptions::PyTypeError::new_err(format!(
+            "jdai cannot store a numpy array of kind '{}' ({itemsize} bytes)",
+            kind as char
+        ))
+    })?;
+
+    // a big-endian array on a little-endian host (jdai's own order): the bytes
+    // are swapped into jdai's order
+    let need_swap = {
+        let bo = descr.byteorder();
+        let little_host = 1u16.to_ne_bytes()[0] == 1;
+        (bo == b'>' && little_host) || (bo == b'<' && !little_host)
+    };
+
+    let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+    let es = (dtype.size() * if complex { 2 } else { 1 }) as isize;
+    let n: usize = dims.iter().map(|&d| d as usize).product();
+
+    // SAFETY: arr is a live numpy array; read its data pointer.
+    let data = unsafe { (*arr.as_array_ptr()).data as *const u8 };
+
+    // a 0-d array: the scalar it holds (jdai has no 0-d array; a complex one
+    // becomes a one-element array, as the C++ does)
+    if dims.is_empty() {
+        if complex {
+            return Ok(Value::nd(scalar_to_ndarray(data, dtype)));
+        }
+
+        return Ok(scalar_from_bytes(data, dtype, need_swap));
+    }
+
+    if n == 0 {
+        return Ok(Value::nd(
+            NdArray::from_bytes(dtype, dims, Order::RowMajor, complex, Vec::new())
+                .map_err(jdai_err)?,
+        ));
+    }
+
+    // the layout: C-contiguous (row-major), F-contiguous (column-major), or other
+    let c_contig = nd_contig(&dims, &strides[..dims.len()], es, true);
+    let f_contig = nd_contig(&dims, &strides[..dims.len()], es, false);
+
+    let order = if c_contig || !f_contig {
+        Order::RowMajor
+    } else {
+        Order::ColMajor
+    };
+
+    if c_contig || f_contig {
+        // in place: the bytes are already in the array's order
+        let mut bytes = unsafe { std::slice::from_raw_parts(data, n * es as usize) }.to_vec();
+        if need_swap {
+            swap_bytes_in_place(&mut bytes, es as usize);
+        }
+
+        return Ok(Value::nd(
+            NdArray::from_bytes(dtype, dims, order, complex, bytes).map_err(jdai_err)?,
+        ));
+    }
+
+    // strided: copied, element by element in row-major order
+    let mut out = vec![0u8; n * es as usize];
+    let mut idx = vec![0usize; dims.len()];
+    for k in 0..n {
+        let mut off: isize = 0;
+        for d in 0..dims.len() {
+            off += idx[d] as isize * strides[d];
+        }
+
+        let src = unsafe { std::slice::from_raw_parts(data.offset(off), es as usize) };
+        out[k * es as usize..(k + 1) * es as usize].copy_from_slice(src);
+
+        for d in (0..dims.len()).rev() {
+            idx[d] += 1;
+            if idx[d] < dims[d] as usize {
+                break;
+            }
+
+            idx[d] = 0;
+        }
+    }
+
+    if need_swap {
+        swap_bytes_in_place(&mut out, es as usize);
+    }
+
+    Ok(Value::nd(
+        NdArray::from_bytes(dtype, dims, Order::RowMajor, complex, out).map_err(jdai_err)?,
+    ))
+}
+
+/// A 0-d array's one element as a one-element N-D array (the complex case).
+fn scalar_to_ndarray(data: *const u8, dtype: DType) -> NdArray {
+    let es = dtype.size() * 2; // complex: two elements of dtype.size()
+    let bytes = unsafe { std::slice::from_raw_parts(data, es) }.to_vec();
+    NdArray::from_bytes(dtype, vec![1], Order::RowMajor, true, bytes)
+        .expect("a one-element array always fits")
+}
+
+/// A 0-d array's one element as a jdai scalar value.
+fn scalar_from_bytes(data: *const u8, dtype: DType, swap: bool) -> Value {
+    let size = dtype.size();
+    let mut buf = unsafe { std::slice::from_raw_parts(data, size) }.to_vec();
+    if swap {
+        buf.reverse(); // a scalar's bytes: reversing is the byteswap
+    }
+
+    match dtype {
+        DType::Bool => Value::Bool(buf[0] != 0),
+        DType::Int8 => Value::integer(buf[0] as i8 as i64, dtype),
+        DType::UInt8 => Value::uinteger(buf[0] as u64, dtype),
+        DType::Int16 => Value::integer(i16::from_ne_bytes([buf[0], buf[1]]) as i64, dtype),
+        DType::UInt16 => Value::uinteger(u16::from_ne_bytes([buf[0], buf[1]]) as u64, dtype),
+        DType::Int32 => Value::integer(
+            i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as i64,
+            dtype,
+        ),
+        DType::UInt32 => Value::uinteger(
+            u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64,
+            dtype,
+        ),
+        DType::Int64 => Value::integer(i64::from_ne_bytes(buf[..8].try_into().unwrap()), dtype),
+        DType::UInt64 => Value::uinteger(u64::from_ne_bytes(buf[..8].try_into().unwrap()), dtype),
+        DType::Half => Value::number(
+            dtype,
+            f64::from(jdai::dtype::half_to_f32(u16::from_ne_bytes([
+                buf[0], buf[1],
+            ]))),
+        ),
+        DType::Single => Value::number(
+            dtype,
+            f64::from(f32::from_ne_bytes(buf[..4].try_into().unwrap())),
+        ),
+        DType::Char => Value::string(format!("{}", buf[0] as char)),
+        _ => Value::number(dtype, f64::from_ne_bytes(buf[..8].try_into().unwrap())),
+    }
+}
+
+/// Whether the strides describe C-contiguous (row-major, `c` true) or
+/// F-contiguous (column-major, `c` false) memory.
+fn nd_contig(dims: &[u64], strides: &[isize], es: isize, c: bool) -> bool {
+    let nd = dims.len();
+    let mut step = es;
+    if c {
+        for k in (0..nd).rev() {
+            if dims[k] != 1 && strides[k] != step {
+                return false;
+            }
+
+            step *= std::cmp::max(dims[k] as isize, 1);
+        }
+    } else {
+        for k in 0..nd {
+            if dims[k] != 1 && strides[k] != step {
+                return false;
+            }
+
+            step *= std::cmp::max(dims[k] as isize, 1);
+        }
+    }
+
+    true
+}
+
+/// Byteswap each `es`-byte element of `bytes` in place (a big-endian numpy
+/// array read into jdai's little-endian order).
+fn swap_bytes_in_place(bytes: &mut [u8], es: usize) {
+    if es <= 1 {
+        return;
+    }
+
+    for chunk in bytes.chunks_mut(es) {
+        chunk.reverse();
+    }
+}
+
+/// A jdai error as a Python exception (the C++ `JdaiError`, a ValueError).
+pub fn jdai_err(e: jdai::error::Error) -> PyErr {
+    crate::JdaiError::new_err(e.to_string())
+}
