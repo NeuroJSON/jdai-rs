@@ -18,65 +18,164 @@ pub enum Order {
     ColMajor,
 }
 
-/// A block of bytes an [`NdArray`] owns.
+/// What keeps a [`Buffer`]'s bytes alive (C++ `Buffer::owner`): an owned
+/// block, or a file mapped read-only — the zero-copy load path, where a
+/// buffer is a view into the mapping and the mapping outlives the file
+/// handle.
+#[derive(Clone)]
+pub enum Owner {
+    /// Bytes this process owns.
+    Bytes(Arc<Vec<u8>>),
+    /// A file mapped read-only; the mapping lives as long as any handle.
+    Mmap(Arc<jdai_mmap::MappedFile>),
+}
+
+impl Owner {
+    /// An owner of these bytes.
+    pub fn owned(bytes: Vec<u8>) -> Owner {
+        Owner::Bytes(Arc::new(bytes))
+    }
+
+    /// An owner of a mapped file.
+    pub fn mapped(file: jdai_mmap::MappedFile) -> Owner {
+        Owner::Mmap(Arc::new(file))
+    }
+
+    /// The bytes the owner keeps alive.
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Owner::Bytes(b) => b,
+            Owner::Mmap(m) => m.as_bytes(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Owner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Owner::Bytes(b) => f.debug_tuple("Bytes").field(&b.len()).finish(),
+            Owner::Mmap(m) => f.debug_tuple("Mmap").field(&m.len()).finish(),
+        }
+    }
+}
+
+/// A block of bytes an [`NdArray`] holds: owned, or a view into a file mapped
+/// read-only (the zero-copy load path, C++ `Buffer {data, size, owner}`).
 ///
 /// jdai keeps its array memory 64-byte aligned so the SIMD paths can load from
-/// it without a peephole; here the buffer is an ordinary `Vec<u8>`, and the
-/// aligned allocation arrives with the zero-copy file views.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Buffer {
-    bytes: Vec<u8>,
+/// it without a peephole; here the owned buffer is an ordinary `Vec<u8>`, and
+/// the aligned allocation arrives with the zero-copy file views (a mapping is
+/// page-aligned).
+#[derive(Clone, Debug)]
+pub enum Buffer {
+    /// Bytes this buffer owns.
+    Owned(Vec<u8>),
+    /// A view into an owner's bytes: the bytes are the owner's, the view is
+    /// this buffer's. A mutable access materializes an owned copy first (as
+    /// C++'s `MAP_PRIVATE` pages copy on write), so writing a view never
+    /// touches the file or another view of it.
+    View {
+        /// What keeps the bytes alive.
+        owner: Arc<Owner>,
+        /// Where the bytes start in the owner.
+        off: usize,
+        /// How many bytes.
+        len: usize,
+    },
 }
 
 impl Buffer {
     /// `n` zeroed bytes.
     pub fn zeroed(n: usize) -> Buffer {
-        Buffer {
-            bytes: vec![0u8; n],
-        }
+        Buffer::Owned(vec![0u8; n])
     }
 
     /// Takes ownership of these bytes.
     pub fn from_bytes(bytes: Vec<u8>) -> Buffer {
-        Buffer { bytes }
+        Buffer::Owned(bytes)
+    }
+
+    /// A view of `len` bytes at `off` in `owner`, which keeps them alive.
+    pub fn view(owner: Arc<Owner>, off: usize, len: usize) -> Buffer {
+        Buffer::View { owner, off, len }
     }
 
     /// The bytes.
     pub fn as_slice(&self) -> &[u8] {
-        &self.bytes
+        match self {
+            Buffer::Owned(b) => b,
+            Buffer::View { owner, off, len } => &owner.bytes()[*off..*off + *len],
+        }
     }
 
-    /// The bytes, mutably.
+    /// The bytes, mutably: a view materializes an owned copy of itself first,
+    /// so the owner and any other view of it are untouched.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.bytes
+        if let Buffer::View { owner, off, len } = self {
+            let bytes = owner.bytes()[*off..*off + *len].to_vec();
+            *self = Buffer::Owned(bytes);
+        }
+
+        match self {
+            Buffer::Owned(b) => b,
+            // the branch above turned every view into an owned buffer, so this
+            // arm is never reached; the borrow checker cannot see that, and an
+            // empty slice is returned rather than panicking
+            Buffer::View { .. } => &mut [],
+        }
     }
 
     /// The number of bytes.
     pub fn len(&self) -> usize {
-        self.bytes.len()
+        match self {
+            Buffer::Owned(b) => b.len(),
+            Buffer::View { len, .. } => *len,
+        }
     }
 
     /// Whether the buffer holds no bytes.
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.len() == 0
     }
 
     /// Drops the bytes.
     pub fn clear(&mut self) {
-        self.bytes.clear();
+        match self {
+            Buffer::Owned(b) => b.clear(),
+            // a view drops itself; the owner keeps the bytes for the others
+            Buffer::View { .. } => {
+                *self = Buffer::Owned(Vec::new());
+            }
+        }
     }
 }
+
+impl Default for Buffer {
+    fn default() -> Buffer {
+        Buffer::Owned(Vec::new())
+    }
+}
+
+impl PartialEq for Buffer {
+    /// The same bytes (a view equals the bytes it shows, wherever they come
+    /// from).
+    fn eq(&self, o: &Self) -> bool {
+        self.as_slice() == o.as_slice()
+    }
+}
+
+impl Eq for Buffer {}
 
 impl std::ops::Deref for Buffer {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        &self.bytes
+        self.as_slice()
     }
 }
 
 impl std::ops::DerefMut for Buffer {
     fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.bytes
+        self.as_mut_slice()
     }
 }
 
@@ -1602,6 +1701,36 @@ mod tests {
         let b = Buffer::from_bytes(vec![7, 8]);
         assert_eq!(b.as_slice(), &[7, 8]);
         assert_eq!(Buffer::default().len(), 0);
+    }
+
+    #[test]
+    fn a_view_shows_its_owner_and_copies_on_write() {
+        // the owner keeps the bytes; two views show the same bytes
+        let owner = Arc::new(Owner::owned(vec![1, 2, 3, 4, 5, 6]));
+        let mut a = Buffer::view(Arc::clone(&owner), 1, 3);
+        let b = Buffer::view(Arc::clone(&owner), 1, 3);
+        assert_eq!(a.as_slice(), &[2, 3, 4]);
+        assert_eq!(a.len(), 3);
+        assert!(!a.is_empty());
+        assert_eq!(a, b);
+
+        // writing a view materializes its own copy: the owner and the other
+        // view are untouched (C++'s MAP_PRIVATE pages)
+        a.as_mut_slice()[0] = 9;
+        assert_eq!(a.as_slice(), &[9, 3, 4]);
+        assert_eq!(b.as_slice(), &[2, 3, 4]);
+        assert_eq!(owner.bytes(), &[1, 2, 3, 4, 5, 6]);
+
+        // clearing a view empties it without touching the owner
+        let mut v = Buffer::view(Arc::clone(&owner), 0, 6);
+        v.clear();
+        assert!(v.is_empty());
+        assert_eq!(owner.bytes(), &[1, 2, 3, 4, 5, 6]);
+
+        // an owned buffer keeps working as it did
+        let mut o = Buffer::zeroed(2);
+        o.as_mut_slice().copy_from_slice(&[7, 8]);
+        assert_eq!(o.as_slice(), &[7, 8]);
     }
 
     #[test]

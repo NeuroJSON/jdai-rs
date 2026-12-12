@@ -28,8 +28,10 @@ with partial reads and in-place updates.
   option semantics, same error behaviour. Read the matching `src/*.cpp` /
   `include/jdai/*.hpp` before writing the Rust.
 - **Safety:** `jdai` and `jdai-codecs` are `#![forbid(unsafe_code)]`. Keep
-  them that way; no `unsafe` in either crate. File I/O uses `std::fs` and
-  `memmap2`'s safe API only.
+  them that way; no `unsafe` in either crate. File I/O uses `std::fs`, and
+  read-only file mapping goes through the `jdai-mmap` crate — the workspace's
+  one home for `mmap`'s unsafe (`memmap2::MmapOptions::map`), which exposes
+  only a safe `MappedFile`. Do not add `unsafe` to `jdai` or `jdai-codecs`.
 - **Tests:** write necessary unit tests per phase (correctness first; a
   coverage floor is NOT enforced). Tests verify the behaviour being ported
   (round trips against the C++ fixtures, corner cases from

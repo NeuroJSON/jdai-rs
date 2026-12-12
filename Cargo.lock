@@ -30,13 +30,20 @@ version = "0.1.0"
 dependencies = [
  "indexmap",
  "jdai-codecs",
- "memmap2",
+ "jdai-mmap",
  "ryu",
 ]
 
 [[package]]
 name = "jdai-codecs"
 version = "0.1.0"
+
+[[package]]
+name = "jdai-mmap"
+version = "0.1.0"
+dependencies = [
+ "memmap2",
+]
 
 [[package]]
 name = "jdaiconv"

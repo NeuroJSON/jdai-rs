@@ -9,9 +9,11 @@
 //! shared between records. The JData annotations (`_ArrayType_`,
 //! `_ArrayZipData_`, ...) are interpreted by the JData layer, not here.
 
+use std::sync::Arc;
+
 use crate::dtype::{half_to_f32, DType};
 use crate::error::{Error, Result};
-use crate::value::{NdArray, Order, Value};
+use crate::value::{Buffer, NdArray, Order, Owner, Value};
 
 /// The deepest nesting a document may have, as C++ `ReadOptions::max_depth`.
 pub const MAX_DEPTH: usize = 1024;
@@ -31,6 +33,15 @@ pub struct ReadOptions {
     /// a member named `\x01SoA` holding the record dims and the layout, so a
     /// consumer can tell it from an ordinary object
     pub soa_marker: bool,
+    /// typed arrays become views into the input instead of copies, when
+    /// [`input_owner`](Self::input_owner) keeps the input alive and the bytes
+    /// need no reversing (little-endian data only) — C++
+    /// `ReadOptions::zero_copy`
+    pub zero_copy: bool,
+    /// what keeps the input alive while views point into it (C++
+    /// `ReadOptions::input_owner`); with [`zero_copy`](Self::zero_copy) set,
+    /// every typed array is a view of these bytes
+    pub input_owner: Option<Arc<Owner>>,
 }
 
 impl Default for ReadOptions {
@@ -40,6 +51,8 @@ impl Default for ReadOptions {
             max_depth: MAX_DEPTH,
             soa_columns: false,
             soa_marker: false,
+            zero_copy: false,
+            input_owner: None,
         }
     }
 }
@@ -510,6 +523,28 @@ impl Reader<'_> {
             let s = string_at(self.p, self.at, bytes);
             self.at += bytes;
             return Ok(Value::string(s));
+        }
+
+        // a zero-copy view into the input (C++ bjdata_read.cpp's typed_array:
+        // only when the bytes need no reversing and the owner keeps them alive)
+        if self.o.zero_copy && !self.swap && self.o.input_owner.is_some() {
+            let owner = self.o.input_owner.clone().expect("checked above");
+            let buf = if bytes == 0 {
+                Buffer::Owned(Vec::new())
+            } else {
+                let off = self.p.as_ptr() as usize - owner.bytes().as_ptr() as usize + self.at;
+                Buffer::view(owner, off, bytes)
+            };
+
+            self.at += bytes;
+            return Ok(Value::nd(NdArray {
+                dtype: dt,
+                // as C++: no dimensions at all is one element of one
+                dims: if dims.is_empty() { vec![1] } else { dims },
+                order,
+                complex: false,
+                buf,
+            }));
         }
 
         let mut a = NdArray::make(dt, &dims, order, false)?;

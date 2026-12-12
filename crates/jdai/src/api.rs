@@ -20,10 +20,13 @@
 //! # Limitations (later increments)
 //!
 //! The JSON-Mmap table that may lead a document, `LoadOptions::keys`,
-//! in-place updates with replacement records and [`ChunkedArray`]
-//! (`crate::chunks`) are ported; `repack`, the multi-root lists and the
-//! zero-copy views are not yet. YAML is read and written as JSON text until
+//! in-place updates with replacement records, [`ChunkedArray`]
+//! (`crate::chunks`), `repack` and the zero-copy file views
+//! ([`load_zero_copy`](crate::api::load_zero_copy)) are ported; the
+//! multi-root lists are not yet. YAML is read and written as JSON text until
 //! the YAML phase lands.
+
+use std::sync::Arc;
 
 use crate::bjdata::{self, ReadOptions};
 use crate::bjwrite::{self, WriteOptions};
@@ -34,7 +37,7 @@ use crate::json::{self, JsonReadOptions, JsonWriteOptions, NonFinite};
 use crate::mmap::{self, MmapEntry, MmapTable};
 use crate::msgpack;
 use crate::replace;
-use crate::value::Value;
+use crate::value::{Owner, Value};
 
 /// The stream format a document is in (C++ `jdai::Format`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -770,6 +773,41 @@ pub fn load(path: &str, o: &LoadOptions) -> Result<Value> {
     load_bytes(&bytes, &lo)
 }
 
+/// Read a file with its typed arrays as views into a read-only mapping of it
+/// (C++ `jdai::load` with `ReadOptions::zero_copy`): no payload is copied,
+/// the arrays' bytes are the file's, and the mapping outlives the file handle
+/// (the [`Owner`](crate::value::Owner) keeps it alive). Writing one of those
+/// arrays copies its bytes out first, so the file and any other view of it are
+/// untouched (as C++'s `MAP_PRIVATE` pages do). Only BJData and UBJSON have
+/// typed arrays; a JSON file's document reads as [`load`] does.
+///
+/// # Errors
+///
+/// [`Error::Io`](crate::error::Error) when the file cannot be opened or
+/// mapped, else as [`load_bytes`].
+pub fn load_zero_copy(path: &str, o: &LoadOptions) -> Result<Value> {
+    let m = jdai_mmap::MappedFile::map(path).map_err(Error::Io)?;
+    let mut lo = o.clone();
+
+    if lo.format == Format::Auto {
+        lo.format = format_of_path(path);
+    }
+
+    if lo.format == Format::Auto {
+        lo.format = format_of_bytes(m.as_bytes());
+    }
+
+    if lo.binary.zero_copy {
+        // the views point into the mapping, which the owner keeps alive (C++
+        // api.cpp's load: `lo.binary.input_owner = m.owner`)
+        let owner = Arc::new(Owner::mapped(m));
+        lo.binary.input_owner = Some(Arc::clone(&owner));
+        return load_bytes(owner.bytes(), &lo);
+    }
+
+    load_bytes(m.as_bytes(), &lo)
+}
+
 /// Write a value to a file: the format from `o.format`, else the path
 /// extension, else BJData (C++ `jdai::save`, written with `std::fs`).
 ///
@@ -1278,12 +1316,15 @@ pub fn moved_fraction(path: &str) -> Result<f64> {
 pub fn repack(path: &str, out: &str, slack: usize) -> Result<(u64, u64)> {
     let target = if out.is_empty() { path } else { out };
     let tmp = format!("{target}.repack-tmp");
-    let bytes = std::fs::read(path)?;
-    let before = bytes.len() as u64;
+    // the file is mapped, not read: a BJData document's typed arrays are
+    // views into the mapping while it is written again (C++ `api.cpp`'s
+    // repack), so no chunk payload is copied
+    let m = jdai_mmap::MappedFile::map(path).map_err(Error::Io)?;
+    let before = m.len() as u64;
     let mut f = format_of_path(path);
 
     if f == Format::Auto {
-        f = format_of_bytes(&bytes);
+        f = format_of_bytes(m.as_bytes());
     }
 
     if !matches!(f, Format::Json | Format::Bjdata) {
@@ -1295,7 +1336,7 @@ pub fn repack(path: &str, out: &str, slack: usize) -> Result<(u64, u64)> {
     let mut t = MmapTable::default();
     let mut docbase = 0;
 
-    if mmap::inline_table(&bytes, json_of(f), &mut t, &mut docbase, None).is_err() {
+    if mmap::inline_table(m.as_bytes(), json_of(f), &mut t, &mut docbase, None).is_err() {
         return Ok((before, before)); // no table: nothing was moved
     }
 
@@ -1307,7 +1348,15 @@ pub fn repack(path: &str, out: &str, slack: usize) -> Result<(u64, u64)> {
         ..Default::default()
     };
     lo.json.integers = true; // integers stay integers when written again
-    let doc = load_bytes(&bytes, &lo)?;
+
+    let doc = if f == Format::Bjdata {
+        let owner = Arc::new(Owner::mapped(m));
+        lo.binary.zero_copy = true; // the chunks written from the old file's mapping
+        lo.binary.input_owner = Some(Arc::clone(&owner));
+        load_bytes(owner.bytes(), &lo)?
+    } else {
+        load_bytes(m.as_bytes(), &lo)?
+    };
 
     let mut so = SaveOptions {
         format: f,
@@ -1333,7 +1382,7 @@ mod tests {
     use super::*;
     use crate::chunks::ChunkedArray;
     use crate::dtype::DType;
-    use crate::value::{NdArray, Order};
+    use crate::value::{Buffer, NdArray, Order};
 
     #[test]
     fn the_extension_tables() {
@@ -1659,6 +1708,64 @@ mod tests {
             ..Default::default()
         };
         assert!(same_doc(&load(p, &lo).unwrap(), &v));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_zero_copy_load_views_its_arrays_and_writes_copy() {
+        let dir = std::env::temp_dir().join(format!("jdai-zerocopy-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = sample();
+
+        // a plain BJData file and one with a table
+        let plain = dir.join("a.bjd");
+        save(plain.to_str().unwrap(), &v, &SaveOptions::default()).unwrap();
+        let mapped = dir.join("a.pmat");
+        save(mapped.to_str().unwrap(), &v, &SaveOptions::default()).unwrap();
+        let disk = std::fs::read(&plain).unwrap();
+
+        // the arrays come back as views into the mapping, equal to a normal load
+        let mut lo = LoadOptions::default();
+        lo.binary.zero_copy = true;
+        let zc = load_zero_copy(plain.to_str().unwrap(), &lo).unwrap();
+        let owned = load(plain.to_str().unwrap(), &LoadOptions::default()).unwrap();
+        assert!(same_doc(&zc, &owned));
+
+        let m = zc.get("matrix").unwrap().as_ndarray().unwrap();
+        assert!(matches!(m.buf, Buffer::View { .. }), "the matrix is a view");
+        assert_eq!(
+            m.bytes(),
+            owned.get("matrix").unwrap().as_ndarray().unwrap().bytes()
+        );
+
+        // a keyed read goes through the table, and the views too
+        let ko = LoadOptions {
+            keys: vec!["matrix".into()],
+            binary: ReadOptions {
+                zero_copy: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let k = load_zero_copy(mapped.to_str().unwrap(), &ko).unwrap();
+        let kn = load(mapped.to_str().unwrap(), &ko).unwrap();
+        assert!(same_doc(&k, &kn));
+        assert!(matches!(
+            k.get("matrix").unwrap().as_ndarray().unwrap().buf,
+            Buffer::View { .. }
+        ));
+
+        // writing a view copies the bytes out first: the file and a fresh load
+        // are untouched (as C++'s MAP_PRIVATE pages)
+        let mut a = zc.get("matrix").unwrap().as_ndarray().unwrap().clone();
+        a.bytes_mut()[0] = 0xFF;
+        assert_ne!(a.bytes(), m.bytes());
+        assert_eq!(std::fs::read(&plain).unwrap(), disk);
+        assert!(same_doc(
+            &load(plain.to_str().unwrap(), &LoadOptions::default()).unwrap(),
+            &owned
+        ));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

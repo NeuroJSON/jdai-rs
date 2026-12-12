@@ -9,8 +9,8 @@ repository.workspace = true
 
 [dependencies]
 jdai-codecs = { workspace = true }
+jdai-mmap = { workspace = true }
 indexmap = "2"
-memmap2 = "0.9"
 ryu = "1.0.23"
 
 [dev-dependencies]
