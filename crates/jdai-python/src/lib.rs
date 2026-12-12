@@ -263,6 +263,150 @@ fn dumps(
     }
 }
 
+/// JData-annotate the numpy arrays in a value, as `save` would: N-D, complex and
+/// compressed arrays become dicts with `_ArrayType_`, `_ArraySize_`,
+/// `_ArrayData_` / `_ArrayZipData_` ... (`base64`: the payloads as text, for
+/// JSON). The annotated value, ready for a format with no arrays of its own.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (obj, compression=None, level=0, compress_min=300, annotate=false, shuffle=None, chunks=None, base64=false, r#enum=true))]
+fn encode(
+    obj: &Bound<'_, PyAny>,
+    compression: Option<&Bound<'_, PyAny>>,
+    level: i32,
+    compress_min: u64,
+    annotate: bool,
+    shuffle: Option<&Bound<'_, PyAny>>,
+    chunks: Option<&Bound<'_, PyAny>>,
+    base64: bool,
+    r#enum: bool,
+    py: Python<'_>,
+) -> PyResult<PyObject> {
+    let mut o = options::save_options(
+        "bjdata",
+        true,
+        compression,
+        level,
+        compress_min,
+        annotate,
+        shuffle,
+        chunks,
+        None,
+        0,
+        "jdata",
+        None,
+        0.5,
+        false,
+        None,
+        r#enum,
+        0,
+    )?;
+    o.jdata.base64 = base64;
+    let v = convert::py_to_value(obj, py)?;
+    let e = ::jdai::jdata::encode(&v, &o.jdata).map_err(convert::jdai_err)?;
+    convert::value_to_py(&e, py)
+}
+
+/// Turn the JData annotations in a value back into numpy arrays (`order`:
+/// 'keep', 'C' or 'F').
+#[pyfunction]
+#[pyo3(signature = (obj, order="keep"))]
+fn decode(obj: &Bound<'_, PyAny>, order: &str, py: Python<'_>) -> PyResult<PyObject> {
+    let d = options::decode_options(order)?;
+    let v = convert::py_to_value(obj, py)?;
+    let r = ::jdai::jdata::decode(&v, &d).map_err(convert::jdai_err)?;
+    convert::value_to_py(&r, py)
+}
+
+/// Replace one top-level member of a file that has a JSON-Mmap table, in place:
+/// where the old value was when the new one fits there, else appended (the old
+/// place then holds a `_DataReplace_` stub naming it). The options are `save`'s;
+/// `repack`: repack the file afterwards when more than this share of it is moved
+/// data (0: never).
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (path, key, obj, format="auto", encode=true, compression=None, level=0, compress_min=300, annotate=false, shuffle=None, chunks=None, indent=None, float_digits=0, nonfinite="jdata", soa=None, soa_threshold=0.5, compact=false, mmap=None, r#enum=true, align=0, repack=0.0))]
+fn update(
+    path: &Bound<'_, PyAny>,
+    key: &str,
+    obj: &Bound<'_, PyAny>,
+    format: &str,
+    encode: bool,
+    compression: Option<&Bound<'_, PyAny>>,
+    level: i32,
+    compress_min: u64,
+    annotate: bool,
+    shuffle: Option<&Bound<'_, PyAny>>,
+    chunks: Option<&Bound<'_, PyAny>>,
+    indent: Option<&Bound<'_, PyAny>>,
+    float_digits: i32,
+    nonfinite: &str,
+    soa: Option<&Bound<'_, PyAny>>,
+    soa_threshold: f64,
+    compact: bool,
+    mmap: Option<&Bound<'_, PyAny>>,
+    r#enum: bool,
+    align: usize,
+    repack: f64,
+    py: Python<'_>,
+) -> PyResult<()> {
+    let path = options::path_arg(path)?;
+    let o = options::save_options(
+        format,
+        encode,
+        compression,
+        level,
+        compress_min,
+        annotate,
+        shuffle,
+        chunks,
+        indent,
+        float_digits,
+        nonfinite,
+        soa,
+        soa_threshold,
+        compact,
+        mmap,
+        r#enum,
+        align,
+    )?;
+    let v = convert::py_to_value(obj, py)?;
+    ::jdai::api::update(&path, key, &v, &o).map_err(convert::jdai_err)?;
+    if repack > 0.0 && ::jdai::api::moved_fraction(&path).map_err(convert::jdai_err)? > repack {
+        ::jdai::api::repack(&path, "", 16).map_err(convert::jdai_err)?;
+    }
+
+    Ok(())
+}
+
+/// The share of a file's bytes after its document: values and chunks moved by
+/// updates, and what they left behind (0: nothing moved).
+#[pyfunction]
+fn moved_fraction(path: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let path = options::path_arg(path)?;
+    ::jdai::api::moved_fraction(&path).map_err(convert::jdai_err)
+}
+
+/// Rewrite a file with a JSON-Mmap table compactly (as h5repack): values and
+/// chunks moved by updates put back in place, what updates left behind dropped,
+/// chunk lists written again with fresh slack and a new chunk index. Nothing is
+/// decoded or recompressed. `out`: write there instead of replacing `path`.
+/// Returns (bytes before, bytes after).
+#[pyfunction]
+#[pyo3(signature = (path, out=None, slack=16))]
+fn repack(
+    path: &Bound<'_, PyAny>,
+    out: Option<&Bound<'_, PyAny>>,
+    slack: usize,
+) -> PyResult<(u64, u64)> {
+    let path = options::path_arg(path)?;
+    let out = match out {
+        Some(o) => options::path_arg(o)?,
+        None => String::new(),
+    };
+    ::jdai::api::repack(&path, &out, slack).map_err(convert::jdai_err)
+}
+
 /// The number of threads jdai uses (compression, array decoding).
 #[pyfunction]
 fn threads() -> usize {
@@ -292,6 +436,11 @@ fn jdai(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(loads, m)?)?;
     m.add_function(wrap_pyfunction!(save, m)?)?;
     m.add_function(wrap_pyfunction!(dumps, m)?)?;
+    m.add_function(wrap_pyfunction!(encode, m)?)?;
+    m.add_function(wrap_pyfunction!(decode, m)?)?;
+    m.add_function(wrap_pyfunction!(update, m)?)?;
+    m.add_function(wrap_pyfunction!(moved_fraction, m)?)?;
+    m.add_function(wrap_pyfunction!(repack, m)?)?;
     m.add_function(wrap_pyfunction!(threads, m)?)?;
     m.add_function(wrap_pyfunction!(set_threads, m)?)?;
     m.add_function(wrap_pyfunction!(_set_direct, m)?)?;

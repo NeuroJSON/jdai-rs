@@ -8,7 +8,7 @@
 
 use jdai::api::{format_from_name, Format, LoadOptions, MmapMode, SaveOptions};
 use jdai::bjwrite::SoA;
-use jdai::jdata::OrderMode;
+use jdai::jdata::{DecodeOptions, OrderMode};
 use jdai::json::NonFinite;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyInt, PyString};
@@ -66,13 +66,22 @@ pub fn path_arg(ob: &Bound<'_, PyAny>) -> PyResult<String> {
 
 /// The `order` argument: "keep" (the file's memory order), "C"/"row" or
 /// "F"/"col".
-fn order_mode(order: &str) -> PyResult<OrderMode> {
+pub fn order_mode(order: &str) -> PyResult<OrderMode> {
     match order {
         "C" | "c" | "row" => Ok(OrderMode::RowMajor),
         "F" | "f" | "col" | "column" => Ok(OrderMode::ColMajor),
         "" | "keep" | "K" => Ok(OrderMode::Keep),
         _ => Err(value_error("order must be 'keep', 'C' or 'F'")),
     }
+}
+
+/// The decode options for `decode`: the memory order the JData annotations are
+/// read back in.
+#[allow(clippy::field_reassign_with_default)]
+pub fn decode_options(order: &str) -> PyResult<DecodeOptions> {
+    let mut d = DecodeOptions::default();
+    d.order = order_mode(order)?;
+    Ok(d)
 }
 
 /// The `keys` argument (a name, a list of them, or None) as [`LoadOptions::keys`].
