@@ -17,6 +17,7 @@ use crate::lzma::{lzma_compress, lzma_decompress};
 use crate::streams::{
     gzip_compress, gzip_decompress, zlib_compress, zlib_decompress, ParallelOptions,
 };
+#[cfg(feature = "xz")]
 use crate::xz::{xz_compress, xz_decompress};
 use crate::zstd::{zstd_compress, zstd_decompress};
 use crate::{BadData, Result};
@@ -40,9 +41,15 @@ const KNOWN: [&str; 12] = [
 
 /// Whether a known method's code is in this build: lzip arrives with the later
 /// codec phase (it needs LZMA's end-marker mode, which the LZMA encoder here does
-/// not write).
+/// not write), and xz is left out where liblzma's C cannot build (WebAssembly),
+/// as the C++ build's JDAI_NO_LZMA does.
 fn built_in(m: &str) -> bool {
-    m != "lzip"
+    match m {
+        "lzip" => false,
+        #[cfg(not(feature = "xz"))]
+        "xz" => false,
+        _ => true,
+    }
 }
 
 /// Whether `m` is one of the method names zmat knows.
@@ -133,6 +140,7 @@ pub fn compress(method: &str, p: &[u8], level: i32, o: &Options) -> Result<Vec<u
         ),
         "zstd" => Ok(zstd_compress(p, pick(level, 3, 19))),
         "lzma" => lzma_compress(p, if level > 0 { level } else { 6 }),
+        #[cfg(feature = "xz")]
         "xz" => xz_compress(p, if level > 0 { level } else { 6 }),
         // no shape here: the bytes as one row (JData passes the shape)
         "labelac" => Ok(labelac_compress(p, 1, p.len() as u64, 1)?),
@@ -166,6 +174,7 @@ pub fn decompress(method: &str, p: &[u8], o: &Options) -> Result<Vec<u8>> {
         "lz4" | "lz4hc" => lz4_decompress(p, o.expected, 0),
         "zstd" => zstd_decompress(p, 0),
         "lzma" => lzma_decompress(p, o.expected),
+        #[cfg(feature = "xz")]
         "xz" => xz_decompress(p, o.expected),
         // labelac_decompress also reads slabelac's version-2 streams
         "labelac" => labelac_decompress(p, 0),
@@ -188,7 +197,10 @@ mod tests {
         assert!(has_method("lz4"));
         assert!(has_method("lz4hc"));
         assert!(has_method("lzma"));
+        #[cfg(feature = "xz")]
         assert!(has_method("xz"));
+        #[cfg(not(feature = "xz"))]
+        assert!(!has_method("xz"));
         assert!(has_method("zstd"));
         assert!(has_method("labelac"));
         assert!(has_method("slabelac"));
@@ -208,6 +220,11 @@ mod tests {
             "zlib", "gzip", "base64", "identity", "lz4", "lz4hc", "lzma", "xz", "zstd", "labelac",
             "slabelac",
         ] {
+            #[cfg(not(feature = "xz"))]
+            if m == "xz" {
+                continue;
+            }
+
             let c = compress(m, &data, 0, &o).expect("it compresses");
             let back = decompress(m, &c, &o).unwrap_or_else(|e| panic!("{m}: {e}"));
             assert_eq!(back, data, "{m} does not round-trip");
@@ -222,6 +239,11 @@ mod tests {
             "zlib", "gzip", "base64", "identity", "lz4", "lz4hc", "lzma", "xz", "zstd", "labelac",
             "slabelac",
         ] {
+            #[cfg(not(feature = "xz"))]
+            if m == "xz" {
+                continue;
+            }
+
             assert!(compress(m, &[], 0, &o).expect("it compresses").is_empty());
             assert!(decompress(m, &[], &o).expect("it decompresses").is_empty());
         }

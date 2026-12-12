@@ -33,6 +33,7 @@ pub mod lzma;
 pub mod parallel;
 pub mod shuffle;
 pub mod streams;
+#[cfg(feature = "xz")]
 pub mod xz;
 pub mod zmat;
 pub mod zstd;
@@ -41,6 +42,7 @@ mod deflate;
 pub use deflate::{deflate_raw, inflate_raw, inflate_raw_consumed};
 pub use lz4::{lz4_compress, lz4_decompress, lz4_decompress_into};
 pub use lzma::{lzma_compress, lzma_decompress};
+#[cfg(feature = "xz")]
 pub use xz::{xz_compress, xz_decompress};
 pub use zstd::{zstd_compress, zstd_decompress, zstd_decompress_into};
 

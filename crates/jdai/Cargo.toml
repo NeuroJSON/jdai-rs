@@ -8,9 +8,19 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-jdai-codecs = { workspace = true }
+# a direct path dependency, not the workspace one: jdai passes jdai-codecs' xz
+# feature through its own, and a member cannot turn a workspace dependency's
+# default features off
+jdai-codecs = { path = "../jdai-codecs", version = "0.1.0", default-features = false }
 jdai-mmap = { workspace = true }
 indexmap = "2"
 ryu = "1.0.23"
+
+[features]
+default = ["xz"]
+# the .xz container, passed through to jdai-codecs; off for a target that cannot
+# build liblzma's C (WebAssembly), as the C++ build's JDAI_NO_LZMA does. .lzma
+# stays (pure Rust), and every other codec is unaffected.
+xz = ["jdai-codecs/xz"]
 
 [dev-dependencies]

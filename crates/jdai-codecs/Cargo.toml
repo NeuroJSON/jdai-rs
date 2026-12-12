@@ -13,7 +13,14 @@ repository.workspace = true
 lzma-sdk-rs = { version = "0.2301.1", features = ["decode"] }
 # the .xz container (LZMA2 + the xz framing): liblzma's xz format, which the
 # pure-Rust lzma-sdk-rs does not carry (it is LZMA1 only). xz2 wraps liblzma's
-# safe Rust API; the unsafe and the C live in xz2/lzma-sys, not here.
-xz2 = "0.1"
+# safe Rust API; the unsafe and the C live in xz2/lzma-sys, not here. It is a
+# feature so a target that cannot build the C (WebAssembly) leaves it out, as
+# the C++ build's JDAI_NO_LZMA / CODECS=min do; .lzma stays (pure Rust).
+xz2 = { version = "0.1", optional = true }
+
+[features]
+default = ["xz"]
+# the .xz container, over liblzma's xz format (xz2); off where the C cannot build
+xz = ["dep:xz2"]
 
 [dev-dependencies]
