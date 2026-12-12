@@ -46,6 +46,15 @@ name = "jdai-codecs"
 version = "0.1.0"
 
 [[package]]
+name = "jdai-ffi"
+version = "0.1.0"
+dependencies = [
+ "jdai",
+ "jdai-codecs",
+ "libc",
+]
+
+[[package]]
 name = "jdai-mmap"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,1197 @@
+// Copyright (c) 2026 Qianqian Fang. All rights reserved.
+// Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
+
+//! jdai's C interface — the Rust port of `jdi/src/capi.cpp`, so that C, Fortran,
+//! MATLAB and the other language bindings can share one library. No panic crosses
+//! the boundary: a failing call returns `NULL` (or a negative `int`) and leaves the
+//! message in [`jdai_last_error`], on the calling thread.
+//!
+//! Ownership mirrors the C++: [`jdai_load_file`], [`jdai_new_null`] and friends
+//! return a `jdai_value*` the caller owns and releases with [`jdai_free`]; the
+//! accessors ([`jdai_array_get`], [`jdai_object_value`], [`jdai_object_find`],
+//! [`jdai_get`]) hand back borrowed, read-only pointers that stay valid until their
+//! owner is freed or changed; [`jdai_array_append`] and [`jdai_object_set`] take
+//! ownership of the item they are given.
+//!
+//! # Safety
+//!
+//! This crate is the FFI boundary, so it is the one place `unsafe` lives: the
+//! pointers crossing it are raw, and the ownership rules above are what keep them
+//! sound. The `jdai` library itself stays `#![forbid(unsafe_code)]`.
+
+// The C ABI boundary: raw pointers and manual ownership are the point here.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+#![allow(clippy::missing_safety_doc)]
+
+use jdai::api::{self, Format, LoadOptions, SaveOptions};
+use jdai::dtype::DType;
+use jdai::error::Error;
+use jdai::json::{self, JsonReadOptions, JsonWriteOptions};
+use jdai::value::{Kind, NdArray, Order, Value};
+use jdai_codecs::zmat;
+use std::cell::RefCell;
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_int};
+use std::ptr;
+use std::slice;
+
+/// An jdai value. Opaque to C: a `jdai_value*` is a heap-allocated [`Value`], which
+/// C never looks inside, only passes back.
+#[repr(C)]
+pub struct jdai_value {
+    _opaque: [u8; 0],
+}
+
+thread_local! {
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("").unwrap());
+    /// A growable NUL-terminated buffer [`jdai_get_string`] hands out a pointer into,
+    /// so the pointer needs no freeing and nothing leaks: it stays valid until the
+    /// next [`jdai_get_string`] on this thread (the C++ hands back a pointer into the
+    /// value, valid until the value changes; a Rust `str` is not NUL-terminated, so a
+    /// copy in this buffer is the closest sound equivalent).
+    static STR_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn set_error(msg: &str) {
+    let s = CString::new(msg)
+        .unwrap_or_else(|_| CString::new("jdai: a string containing a NUL byte").unwrap());
+    LAST_ERROR.with(|e| *e.borrow_mut() = s);
+}
+
+fn clear_error() {
+    LAST_ERROR.with(|e| *e.borrow_mut() = CString::new("").unwrap());
+}
+
+/// Run `f`, turning an `Err` into the thread's error and `failed` as the result — the
+/// C++ `guard`, where no exception may cross the boundary.
+fn guard<T, F>(failed: T, f: F) -> T
+where
+    F: FnOnce() -> Result<T, Error>,
+{
+    clear_error();
+    match f() {
+        Ok(v) => v,
+        Err(e) => {
+            set_error(&e.to_string());
+            failed
+        }
+    }
+}
+
+// A `jdai_value*` is a `*mut Value`; C holds it as an opaque pointer and never
+// dereferences it, so the two are ABI-compatible.
+type ValPtr = *mut Value;
+
+fn own(v: Value) -> *mut jdai_value {
+    Box::into_raw(Box::new(v)) as *mut jdai_value
+}
+
+/// The `Value` behind a pointer the caller owns, or `None` when it is null.
+fn take(p: *mut jdai_value) -> Option<Box<Value>> {
+    if p.is_null() {
+        None
+    } else {
+        Some(unsafe { Box::from_raw(p as ValPtr) })
+    }
+}
+
+/// A borrowed `&Value` from a pointer C holds, or `None` when it is null.
+fn borrow<'a>(p: *const jdai_value) -> Option<&'a Value> {
+    if p.is_null() {
+        None
+    } else {
+        Some(unsafe { &*(p as *const Value) })
+    }
+}
+
+fn borrow_mut<'a>(p: *mut jdai_value) -> Option<&'a mut Value> {
+    if p.is_null() {
+        None
+    } else {
+        Some(unsafe { &mut *(p as ValPtr) })
+    }
+}
+
+// ----------------------------------------------------------------------
+// Enum mappings
+// ----------------------------------------------------------------------
+
+fn fmt(f: c_int) -> Format {
+    match f {
+        1 => Format::Json,
+        2 => Format::Bjdata,
+        3 => Format::Ubjson,
+        4 => Format::MessagePack,
+        5 => Format::Yaml,
+        _ => Format::Auto,
+    }
+}
+
+fn kind_of_v(v: &Value) -> c_int {
+    match v.kind() {
+        Kind::Null => 0,
+        Kind::Bool => 1,
+        Kind::Number => 2,
+        Kind::String => 3,
+        Kind::Array => 4,
+        Kind::Object => 5,
+        Kind::Nd => 6,
+        Kind::Ext => 7,
+        Kind::BigNum => 8,
+    }
+}
+
+/// The C `jdai_dtype` values, in the order `jdai.h` declares them.
+fn dtype_to_c(t: DType) -> c_int {
+    match t {
+        DType::Int8 => 0,
+        DType::UInt8 => 1,
+        DType::Int16 => 2,
+        DType::UInt16 => 3,
+        DType::Int32 => 4,
+        DType::UInt32 => 5,
+        DType::Int64 => 6,
+        DType::UInt64 => 7,
+        DType::Half => 8,
+        DType::Single => 9,
+        DType::Double => 10,
+        DType::Bool => 11,
+        DType::Char => 12,
+        DType::Byte => 13,
+    }
+}
+
+fn dtype_from_c(t: c_int) -> DType {
+    match t {
+        0 => DType::Int8,
+        1 => DType::UInt8,
+        2 => DType::Int16,
+        3 => DType::UInt16,
+        4 => DType::Int32,
+        5 => DType::UInt32,
+        6 => DType::Int64,
+        7 => DType::UInt64,
+        8 => DType::Half,
+        9 => DType::Single,
+        10 => DType::Double,
+        11 => DType::Bool,
+        12 => DType::Char,
+        13 => DType::Byte,
+        _ => DType::Double,
+    }
+}
+
+fn order_to_c(o: Order) -> c_int {
+    match o {
+        Order::RowMajor => 0,
+        Order::ColMajor => 1,
+    }
+}
+
+fn order_from_c(o: c_int) -> Order {
+    if o == 1 {
+        Order::ColMajor
+    } else {
+        Order::RowMajor
+    }
+}
+
+/// A NUL-terminated C string as an owned Rust `String`, or `""` when it is null.
+unsafe fn c_str(p: *const c_char) -> String {
+    if p.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(p).to_string_lossy().into_owned()
+    }
+}
+
+#[allow(clippy::field_reassign_with_default)]
+/// The C `jdai_load_flags` as a [`LoadOptions`].
+fn load_options(format: c_int, flags: c_int) -> LoadOptions {
+    let mut o = LoadOptions::default();
+    o.format = fmt(format);
+    o.decode = flags & 1 == 0; // JDAI_NO_DECODE
+    o.jdata.order = if flags & 4 != 0 {
+        jdai::jdata::OrderMode::ColMajor
+    } else if flags & 2 != 0 {
+        jdai::jdata::OrderMode::RowMajor
+    } else {
+        jdai::jdata::OrderMode::Keep
+    };
+    o.json.numeric_arrays = flags & 8 != 0;
+    o.binary.soa_columns = flags & 16 != 0;
+    o.binary.zero_copy = flags & 32 != 0;
+    o
+}
+
+// ----------------------------------------------------------------------
+// The library
+// ----------------------------------------------------------------------
+
+/// The library version, `"major.minor.patch"`. The pointer is static.
+#[no_mangle]
+pub extern "C" fn jdai_version() -> *const c_char {
+    // api::version() is a &'static str (the package version), so the pointer is stable
+    api::version().as_ptr() as *const c_char
+}
+
+/// The last error on this thread (`""` when there is none). The pointer stays valid
+/// until the next call on this thread.
+#[no_mangle]
+pub extern "C" fn jdai_last_error() -> *const c_char {
+    LAST_ERROR.with(|e| e.borrow().as_ptr())
+}
+
+// ----------------------------------------------------------------------
+// Loading and saving
+// ----------------------------------------------------------------------
+
+/// Read a file. `format` is a [`jdai_format`] (0: from the name, else the bytes) and
+/// `flags` a mask of the `JDAI_LOAD_*` values. `NULL` (with [`jdai_last_error`]) on
+/// failure.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_load_file(
+    path: *const c_char,
+    format: c_int,
+    flags: c_int,
+) -> *mut jdai_value {
+    let path = c_str(path);
+    let o = load_options(format, flags);
+    guard(ptr::null_mut(), || api::load(&path, &o).map(own))
+}
+
+/// Read a buffer. `format` 0 sniffs the bytes.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_load_buffer(
+    data: *const u8,
+    n: usize,
+    format: c_int,
+    flags: c_int,
+) -> *mut jdai_value {
+    if data.is_null() && n != 0 {
+        set_error("jdai_load_buffer: a null buffer");
+        return ptr::null_mut();
+    }
+    let bytes: &[u8] = if n == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(data, n)
+    };
+    let o = load_options(format, flags);
+    guard(ptr::null_mut(), || api::load_bytes(bytes, &o).map(own))
+}
+
+#[allow(clippy::field_reassign_with_default)]
+/// The C `jdai_save_options` as a [`SaveOptions`]. The C struct's `reserved` tail is
+/// ignored, so an older caller's struct still works.
+fn save_options(p: *const jdai_save_options) -> SaveOptions {
+    let mut o = SaveOptions::default();
+    if p.is_null() {
+        return o;
+    }
+    // SAFETY: the caller passes a pointer to a fully initialised jdai_save_options.
+    let c = unsafe { &*p };
+    o.format = fmt(c.format);
+    o.encode = c.encode != 0;
+    o.jdata.compression = if c.compression.is_null() {
+        String::new()
+    } else {
+        // SAFETY: a NUL-terminated C string.
+        unsafe { CStr::from_ptr(c.compression) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    o.jdata.level = c.level;
+    o.jdata.compress_min = c.compress_min;
+    o.jdata.shuffle = c.shuffle as i64;
+    o.jdata.keep_order = c.keep_order != 0;
+    o.binary.compact = c.compact != 0;
+    o.binary.keep_order = c.keep_order != 0;
+    o.binary.soa = if c.soa == 0 {
+        jdai::bjwrite::SoA::Off
+    } else if c.soa == 2 {
+        jdai::bjwrite::SoA::Row
+    } else {
+        jdai::bjwrite::SoA::Column
+    };
+    o.json.indent = if c.indent < 0 {
+        "\t".to_string()
+    } else {
+        " ".repeat(c.indent as usize)
+    };
+    o.json.float_digits = c.float_digits;
+    o.binary.align = if c.align > 0 { c.align as usize } else { 0 };
+    o
+}
+
+/// Write a file; 0 on success, -1 on failure (with [`jdai_last_error`]).
+#[no_mangle]
+pub unsafe extern "C" fn jdai_save_file(
+    path: *const c_char,
+    v: *const jdai_value,
+    o: *const jdai_save_options,
+) -> c_int {
+    let path = c_str(path);
+    let so = save_options(o);
+    guard(-1, || match borrow(v) {
+        Some(v) => api::save(&path, v, &so).map(|()| 0),
+        None => Err(Error::bad("no value")),
+    })
+}
+
+/// Serialize to a new buffer (release it with [`jdai_free_buffer`]); `NULL` on
+/// failure, the size in `*n`.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_save_buffer(
+    v: *const jdai_value,
+    o: *const jdai_save_options,
+    n: *mut usize,
+) -> *mut u8 {
+    let so = save_options(o);
+    let r = guard(Vec::new(), || match borrow(v) {
+        Some(v) => api::save_bytes(v, &so),
+        None => Err(Error::bad("no value")),
+    });
+    copy_out(&r, n)
+}
+
+/// A copied buffer as C owns it (malloc'd, as the C++ `copy_out` does, so
+/// [`jdai_free_buffer`]'s `free` pairs with it); the size in `*outn` when not null.
+unsafe fn copy_out(src: &[u8], outn: *mut usize) -> *mut u8 {
+    let b = libc::malloc(src.len().max(1)) as *mut u8;
+    if b.is_null() {
+        set_error("jdai: out of memory");
+        return ptr::null_mut();
+    }
+    if !src.is_empty() {
+        ptr::copy_nonoverlapping(src.as_ptr(), b, src.len());
+    }
+    if !outn.is_null() {
+        *outn = src.len();
+    }
+    b
+}
+
+/// Release a buffer from [`jdai_save_buffer`], [`jdai_dumps`] or [`jdai_to_bjdata`].
+#[no_mangle]
+pub unsafe extern "C" fn jdai_free_buffer(p: *mut u8) {
+    if !p.is_null() {
+        libc::free(p as *mut libc::c_void);
+    }
+}
+
+/// Release a value.
+#[no_mangle]
+pub extern "C" fn jdai_free(v: *mut jdai_value) {
+    drop(take(v));
+}
+
+/// A deep copy of a value.
+#[no_mangle]
+pub extern "C" fn jdai_copy(v: *const jdai_value) -> *mut jdai_value {
+    guard(ptr::null_mut(), || match borrow(v) {
+        Some(v) => Ok(own(v.clone())),
+        None => Err(Error::bad("no value")),
+    })
+}
+
+// ----------------------------------------------------------------------
+// The save options struct (jdai.h's jdai_save_options, repr(C) so the layout
+// matches a C caller's)
+// ----------------------------------------------------------------------
+
+/// Save settings; [`jdai_save_options_init`] fills in the defaults. `repr(C)` so the
+/// layout matches the C struct field for field.
+#[repr(C)]
+pub struct jdai_save_options {
+    /// 0: from the file name, else BJData
+    pub format: c_int,
+    /// annotate arrays that need it (default 1)
+    pub encode: c_int,
+    /// null or "" (none), "zlib", "gzip", "lz4", "lz4hc", "zstd", ...
+    pub compression: *const c_char,
+    /// compression level (0: the method's default)
+    pub level: c_int,
+    /// compress arrays of more elements than this (300)
+    pub compress_min: u64,
+    /// byte-shuffle compressed payloads: 0, -1 (element size), N
+    pub shuffle: c_int,
+    /// BJData/MessagePack: whole numbers in the smallest integer type
+    pub compact: c_int,
+    /// keep column-major arrays as they are (default 1)
+    pub keep_order: c_int,
+    /// BJData records: 0 none, 1 columnar (default), 2 interleaved
+    pub soa: c_int,
+    /// JSON: spaces per level (0: compact), -1 for a tab
+    pub indent: c_int,
+    /// JSON: 0 for the shortest round trip, else %.Ng
+    pub float_digits: c_int,
+    /// BJData: uncompressed arrays start at multiples of this many bytes
+    pub align: c_int,
+    reserved: [c_int; 7],
+}
+
+/// Fill `o` with the default save settings.
+#[no_mangle]
+pub extern "C" fn jdai_save_options_init(o: *mut jdai_save_options) {
+    if o.is_null() {
+        return;
+    }
+    // SAFETY: the caller passes a pointer to a jdai_save_options to initialise.
+    unsafe {
+        let p = &mut *o;
+        ptr::write(
+            p,
+            jdai_save_options {
+                format: 0,
+                encode: 1,
+                compression: ptr::null(),
+                level: 0,
+                compress_min: 300,
+                shuffle: 0,
+                compact: 0,
+                keep_order: 1,
+                soa: 1,
+                indent: 0,
+                float_digits: 0,
+                align: 0,
+                reserved: [0; 7],
+            },
+        );
+    }
+}
+
+/// The default save options, by value (as [`jdai_save_options_init`] fills).
+#[no_mangle]
+pub extern "C" fn jdai_save_options_default() -> jdai_save_options {
+    jdai_save_options {
+        format: 0,
+        encode: 1,
+        compression: ptr::null(),
+        level: 0,
+        compress_min: 300,
+        shuffle: 0,
+        compact: 0,
+        keep_order: 1,
+        soa: 1,
+        indent: 0,
+        float_digits: 0,
+        align: 0,
+        reserved: [0; 7],
+    }
+}
+
+// ----------------------------------------------------------------------
+// Inspecting
+// ----------------------------------------------------------------------
+
+/// The value's kind (a [`jdai_kind`]).
+#[no_mangle]
+pub extern "C" fn jdai_kind_of(v: *const jdai_value) -> c_int {
+    guard(-1, || match borrow(v) {
+        Some(v) => Ok(kind_of_v(v)),
+        None => Err(Error::bad("no value")),
+    })
+}
+
+/// Items (array), members (object) or elements (N-D array); 1 for a scalar, 0 for
+/// null.
+#[no_mangle]
+pub extern "C" fn jdai_size(v: *const jdai_value) -> usize {
+    guard(0, || match borrow(v) {
+        Some(v) => Ok(match v {
+            Value::Array(a) => a.len(),
+            Value::Object(o) => o.len(),
+            Value::Nd(a) => a.numel(),
+            Value::Null => 0,
+            _ => 1,
+        }),
+        None => Err(Error::bad("no value")),
+    })
+}
+
+/// Whether two values are equal (deep equality).
+#[no_mangle]
+pub extern "C" fn jdai_equal(a: *const jdai_value, b: *const jdai_value) -> c_int {
+    match (borrow(a), borrow(b)) {
+        (Some(x), Some(y)) => c_int::from(x == y),
+        _ => {
+            set_error("no value");
+            0
+        }
+    }
+}
+
+fn number_or_err(v: &Value, what: &str) -> Result<f64, Error> {
+    v.as_double().map_err(|_| Error::bad(what))
+}
+
+/// A value as a boolean.
+#[no_mangle]
+pub extern "C" fn jdai_get_bool(v: *const jdai_value) -> c_int {
+    guard(0, || match borrow(v) {
+        Some(v) => Ok(c_int::from(v.as_bool()?)),
+        None => Err(Error::bad("no value")),
+    })
+}
+
+/// A value as a double.
+#[no_mangle]
+pub extern "C" fn jdai_get_double(v: *const jdai_value) -> f64 {
+    guard(0.0, || match borrow(v) {
+        Some(v) => number_or_err(v, "jdai_get_double: not a number"),
+        None => Err(Error::bad("no value")),
+    })
+}
+
+/// A value as a signed 64-bit integer.
+#[no_mangle]
+pub extern "C" fn jdai_get_int64(v: *const jdai_value) -> i64 {
+    guard(0, || match borrow(v) {
+        Some(v) => v
+            .as_i64()
+            .map_err(|_| Error::bad("jdai_get_int64: not an integer")),
+        None => Err(Error::bad("no value")),
+    })
+}
+
+/// A value as an unsigned 64-bit integer.
+#[no_mangle]
+pub extern "C" fn jdai_get_uint64(v: *const jdai_value) -> u64 {
+    guard(0, || match borrow(v) {
+        Some(v) => v
+            .as_u64()
+            .map_err(|_| Error::bad("jdai_get_uint64: not an integer")),
+        None => Err(Error::bad("no value")),
+    })
+}
+
+/// A number's (or an N-D array's) element type.
+#[no_mangle]
+pub extern "C" fn jdai_number_dtype(v: *const jdai_value) -> c_int {
+    guard(-1, || match borrow(v) {
+        Some(v) => Ok(match v {
+            Value::Number(n) => dtype_to_c(n.dtype()),
+            Value::Nd(a) => dtype_to_c(a.dtype),
+            _ => -1,
+        }),
+        None => Err(Error::bad("no value")),
+    })
+}
+
+/// A string's (or a big number's) UTF-8 bytes, NUL-terminated; its length in `*len`
+/// when not null. The pointer is into a copy owned by this call — actually a leaked
+/// NUL-terminated copy the caller must not free (it lives until the next call); to
+/// keep it, copy it.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_get_string(v: *const jdai_value, len: *mut usize) -> *const c_char {
+    guard(ptr::null(), || match borrow(v) {
+        Some(v) => {
+            let bytes: &[u8] = match v {
+                Value::String(s) => s.as_bytes(),
+                Value::BigNum(b) => b,
+                _ => return Err(Error::bad("jdai_get_string: not a string")),
+            };
+            STR_BUF.with(|buf| {
+                let mut b = buf.borrow_mut();
+                b.clear();
+                b.extend_from_slice(bytes);
+                b.push(0);
+                if !len.is_null() {
+                    *len = bytes.len();
+                }
+                // SAFETY: the buffer outlives this closure's borrow (it lives in the
+                // thread-local), and no other code mutates it between here and the
+                // caller's next jdai_get_string call.
+                Ok(b.as_ptr() as *const c_char)
+            })
+        }
+        None => Err(Error::bad("no value")),
+    })
+}
+
+// ----------------------------------------------------------------------
+// Reading: array items, object members
+// ----------------------------------------------------------------------
+
+/// The i-th item of an array (borrowed); `NULL` when out of range.
+#[no_mangle]
+pub extern "C" fn jdai_array_get(v: *const jdai_value, i: usize) -> *const jdai_value {
+    guard(ptr::null(), || match borrow(v) {
+        Some(v) => match v {
+            Value::Array(a) if i < a.len() => Ok(&a[i] as *const Value as *const jdai_value),
+            Value::Array(_) => Err(Error::bad("array index out of range")),
+            _ => Err(Error::bad("jdai_array_get: not an array")),
+        },
+        None => Err(Error::bad("no value")),
+    })
+}
+
+/// The i-th member's key (borrowed, NUL-terminated into the thread-local buffer);
+/// `NULL` when out of range. The length in `*len` when not null.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_object_key(
+    v: *const jdai_value,
+    i: usize,
+    len: *mut usize,
+) -> *const c_char {
+    guard(ptr::null(), || match borrow(v) {
+        Some(v) => match v {
+            Value::Object(o) if i < o.len() => {
+                let key = o[i].0.as_bytes();
+                STR_BUF.with(|buf| {
+                    let mut b = buf.borrow_mut();
+                    b.clear();
+                    b.extend_from_slice(key);
+                    b.push(0);
+                    if !len.is_null() {
+                        *len = key.len();
+                    }
+                    Ok(b.as_ptr() as *const c_char)
+                })
+            }
+            Value::Object(_) => Err(Error::bad("object index out of range")),
+            _ => Err(Error::bad("jdai_object_key: not an object")),
+        },
+        None => Err(Error::bad("no value")),
+    })
+}
+
+/// The i-th member's value (borrowed); `NULL` when out of range.
+#[no_mangle]
+pub extern "C" fn jdai_object_value(v: *const jdai_value, i: usize) -> *const jdai_value {
+    guard(ptr::null(), || match borrow(v) {
+        Some(v) => match v {
+            Value::Object(o) if i < o.len() => Ok(&o[i].1 as *const Value as *const jdai_value),
+            Value::Object(_) => Err(Error::bad("object index out of range")),
+            _ => Err(Error::bad("jdai_object_value: not an object")),
+        },
+        None => Err(Error::bad("no value")),
+    })
+}
+
+/// A member by key, a JSON-Mmap path (`$.a.b[2]`) or a JSON Pointer (`/a/b/2`);
+/// borrowed; `NULL` (with [`jdai_last_error`]) when there is none.
+#[no_mangle]
+pub extern "C" fn jdai_get(v: *const jdai_value, key_or_path: *const c_char) -> *const jdai_value {
+    let key = unsafe { c_str(key_or_path) };
+    guard(ptr::null(), || match borrow(v) {
+        Some(v) => {
+            let found = if key.starts_with('$') || key.starts_with('/') {
+                jdai::mmap::mmap_lookup(v, &key)
+            } else {
+                v.get(&key)
+            };
+            match found {
+                Some(x) => Ok(x as *const Value as *const jdai_value),
+                None => Err(Error::bad("jdai_get: no such member or path")),
+            }
+        }
+        None => Err(Error::bad("no value")),
+    })
+}
+
+// ----------------------------------------------------------------------
+// N-D arrays
+// ----------------------------------------------------------------------
+
+/// An N-D array's element type.
+#[no_mangle]
+pub extern "C" fn jdai_nd_dtype(v: *const jdai_value) -> c_int {
+    guard(-1, || match borrow(v).and_then(|v| v.as_ndarray().ok()) {
+        Some(a) => Ok(dtype_to_c(a.dtype)),
+        None => Err(Error::bad("jdai_nd_dtype: not an N-D array")),
+    })
+}
+
+/// The number of dimensions.
+#[no_mangle]
+pub extern "C" fn jdai_nd_ndim(v: *const jdai_value) -> usize {
+    guard(0, || match borrow(v).and_then(|v| v.as_ndarray().ok()) {
+        Some(a) => Ok(a.dims.len()),
+        None => Err(Error::bad("jdai_nd_ndim: not an N-D array")),
+    })
+}
+
+/// Copy the dims (logical order) into `dims[0..ndim)`.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_nd_dims(v: *const jdai_value, dims: *mut u64) {
+    if dims.is_null() {
+        set_error("jdai_nd_dims: a null dims array");
+        return;
+    }
+    guard((), || match borrow(v).and_then(|v| v.as_ndarray().ok()) {
+        Some(a) => {
+            let n = a.dims.len().min(usize::MAX);
+            let d = slice::from_raw_parts_mut(dims, n);
+            for (slot, &x) in d.iter_mut().zip(a.dims.iter()) {
+                *slot = x;
+            }
+            Ok(())
+        }
+        None => Err(Error::bad("jdai_nd_dims: not an N-D array")),
+    });
+}
+
+/// The array's memory order.
+#[no_mangle]
+pub extern "C" fn jdai_nd_order(v: *const jdai_value) -> c_int {
+    guard(-1, || match borrow(v).and_then(|v| v.as_ndarray().ok()) {
+        Some(a) => Ok(order_to_c(a.order)),
+        None => Err(Error::bad("jdai_nd_order: not an N-D array")),
+    })
+}
+
+/// Whether the array is complex.
+#[no_mangle]
+pub extern "C" fn jdai_nd_is_complex(v: *const jdai_value) -> c_int {
+    guard(0, || match borrow(v).and_then(|v| v.as_ndarray().ok()) {
+        Some(a) => Ok(c_int::from(a.complex)),
+        None => Err(Error::bad("jdai_nd_is_complex: not an N-D array")),
+    })
+}
+
+/// The elements' memory (complex: interleaved pairs); the size in `*nbytes` when not
+/// null. Borrowed: valid until the value is freed or changed.
+#[no_mangle]
+pub extern "C" fn jdai_nd_data(v: *const jdai_value, nbytes: *mut usize) -> *const u8 {
+    guard(ptr::null(), || {
+        match borrow(v).and_then(|v| v.as_ndarray().ok()) {
+            Some(a) => {
+                let b = a.bytes();
+                if !nbytes.is_null() {
+                    unsafe { *nbytes = b.len() };
+                }
+                Ok(b.as_ptr())
+            }
+            None => Err(Error::bad("jdai_nd_data: not an N-D array")),
+        }
+    })
+}
+
+/// Writable memory of an N-D array this caller owns; the size in `*nbytes`.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_nd_mutable_data(v: *mut jdai_value, nbytes: *mut usize) -> *mut u8 {
+    guard(ptr::null_mut(), || match borrow_mut(v) {
+        Some(Value::Nd(a)) => {
+            // copy-on-write: a shared array is cloned before it is written, as the
+            // Rust Value does everywhere else
+            let arr = std::sync::Arc::make_mut(a);
+            let b = arr.bytes_mut();
+            if !nbytes.is_null() {
+                *nbytes = b.len();
+            }
+            Ok(b.as_mut_ptr())
+        }
+        _ => Err(Error::bad("jdai_nd_mutable_data: not an N-D array")),
+    })
+}
+
+// ----------------------------------------------------------------------
+// Building
+// ----------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn jdai_new_null() -> *mut jdai_value {
+    own(Value::Null)
+}
+
+#[no_mangle]
+pub extern "C" fn jdai_new_bool(b: c_int) -> *mut jdai_value {
+    own(Value::Bool(b != 0))
+}
+
+#[no_mangle]
+pub extern "C" fn jdai_new_double(d: f64) -> *mut jdai_value {
+    own(Value::number(DType::Double, d))
+}
+
+#[no_mangle]
+pub extern "C" fn jdai_new_int64(i: i64) -> *mut jdai_value {
+    own(Value::integer(i, DType::Int64))
+}
+
+#[no_mangle]
+pub extern "C" fn jdai_new_uint64(u: u64) -> *mut jdai_value {
+    own(Value::uinteger(u, DType::UInt64))
+}
+
+/// A number of a given element type.
+#[no_mangle]
+pub extern "C" fn jdai_new_number(t: c_int, d: f64) -> *mut jdai_value {
+    own(Value::number(dtype_from_c(t), d))
+}
+
+/// A string from its bytes and length (a NUL byte ends it early, as C would).
+#[no_mangle]
+pub unsafe extern "C" fn jdai_new_string(s: *const c_char, len: usize) -> *mut jdai_value {
+    let text = if s.is_null() {
+        String::new()
+    } else if len == 0 {
+        // a null pointer with no length is an empty string; a non-null one is CStr
+        CStr::from_ptr(s).to_string_lossy().into_owned()
+    } else {
+        String::from_utf8_lossy(slice::from_raw_parts(s as *const u8, len)).into_owned()
+    };
+    own(Value::string(text))
+}
+
+/// A string from NUL-terminated UTF-8 text.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_new_text(s: *const c_char) -> *mut jdai_value {
+    jdai_new_string(s, 0)
+}
+
+#[no_mangle]
+pub extern "C" fn jdai_new_array() -> *mut jdai_value {
+    own(Value::list(Vec::new()))
+}
+
+#[no_mangle]
+pub extern "C" fn jdai_new_object() -> *mut jdai_value {
+    own(Value::map(Vec::new()))
+}
+
+/// An N-D array; `data` (numel elements, interleaved pairs when complex) is copied,
+/// or the array is zero-filled when `data` is null.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_new_ndarray(
+    t: c_int,
+    ndim: usize,
+    dims: *const u64,
+    order: c_int,
+    complex: c_int,
+    data: *const u8,
+) -> *mut jdai_value {
+    guard(ptr::null_mut(), || {
+        let dt = dtype_from_c(t);
+        let dims_slice = if ndim == 0 {
+            &[]
+        } else if dims.is_null() {
+            return Err(Error::bad("jdai_new_ndarray: a null dims array"));
+        } else {
+            slice::from_raw_parts(dims, ndim)
+        };
+        let mut a = NdArray::make(dt, dims_slice, order_from_c(order), complex != 0)?;
+        let n = a.numel() * dt.size();
+        if !data.is_null() && n > 0 {
+            a.bytes_mut()[..n].copy_from_slice(slice::from_raw_parts(data, n));
+        }
+        Ok(own(Value::nd(a)))
+    })
+}
+
+/// A typed 1-D array of `n` elements (copied; zeros when `data` is null).
+#[no_mangle]
+pub unsafe extern "C" fn jdai_new_vector(t: c_int, n: usize, data: *const u8) -> *mut jdai_value {
+    let dims = [n as u64];
+    jdai_new_ndarray(t, 1, dims.as_ptr(), 0, 0, data)
+}
+
+/// A typed rows x cols matrix from row-major data (copied; zeros when `data` is null).
+#[no_mangle]
+pub unsafe extern "C" fn jdai_new_matrix(
+    t: c_int,
+    rows: usize,
+    cols: usize,
+    data: *const u8,
+) -> *mut jdai_value {
+    let dims = [rows as u64, cols as u64];
+    jdai_new_ndarray(t, 2, dims.as_ptr(), 0, 0, data)
+}
+
+/// Append to an array (takes ownership of `item`); 0 on success.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_array_append(arr: *mut jdai_value, item: *mut jdai_value) -> c_int {
+    // the item is taken whether or not the append succeeds
+    let owned = take(item);
+    guard(-1, || match borrow_mut(arr) {
+        Some(val) => {
+            if let Some(it) = owned {
+                val.push(*it);
+            }
+            if val.is_array() {
+                Ok(0)
+            } else {
+                Err(Error::bad("jdai_array_append: not an array"))
+            }
+        }
+        None => Err(Error::bad("no value")),
+    })
+}
+
+/// Set a member, replacing one of the same key (takes ownership of `item`); 0 on
+/// success.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_object_set(
+    obj: *mut jdai_value,
+    key: *const c_char,
+    item: *mut jdai_value,
+) -> c_int {
+    let k = c_str(key);
+    let owned = take(item);
+    guard(-1, || match borrow_mut(obj) {
+        Some(val) => {
+            if let Some(it) = owned {
+                val.set(&k, *it);
+            }
+            if val.is_object() {
+                Ok(0)
+            } else {
+                Err(Error::bad("jdai_object_set: not an object"))
+            }
+        }
+        None => Err(Error::bad("no value")),
+    })
+}
+
+// ----------------------------------------------------------------------
+// Shorter forms
+// ----------------------------------------------------------------------
+
+/// Read a file (format from the name, else the bytes), JData decoded.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_load(path: *const c_char) -> *mut jdai_value {
+    let path = c_str(path);
+    let o = LoadOptions::default();
+    guard(ptr::null_mut(), || api::load(&path, &o).map(own))
+}
+
+/// Write a file with the default options (format from the name); 0 on success.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_save(path: *const c_char, v: *const jdai_value) -> c_int {
+    jdai_save_with(path, v, ptr::null())
+}
+
+/// Write a file with these options; 0 on success.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_save_with(
+    path: *const c_char,
+    v: *const jdai_value,
+    o: *const jdai_save_options,
+) -> c_int {
+    jdai_save_file(path, v, o)
+}
+
+/// Parse JSON text (NUL-terminated); whole numbers without a decimal point are
+/// integers.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_parse(text: *const c_char) -> *mut jdai_value {
+    let t = c_str(text);
+    let o = JsonReadOptions {
+        integers: true,
+        ..Default::default()
+    };
+    guard(ptr::null_mut(), || {
+        json::parse_bytes(t.as_bytes(), &o).map(own)
+    })
+}
+
+/// JSON text (a new NUL-terminated buffer: [`jdai_free_buffer`]); `indent` < 0
+/// compact, else spaces per level.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_dumps(v: *const jdai_value, indent: c_int) -> *mut c_char {
+    let r = guard(String::new(), || match borrow(v) {
+        Some(v) => {
+            let o = JsonWriteOptions {
+                indent: if indent < 0 {
+                    String::new()
+                } else {
+                    " ".repeat(indent as usize)
+                },
+                ..Default::default()
+            };
+            json::dump(v, &o)
+        }
+        None => Err(Error::bad("no value")),
+    });
+    if r.is_empty() && borrow(v).is_none() {
+        return ptr::null_mut();
+    }
+    let mut bytes = r.into_bytes();
+    bytes.push(0);
+    copy_out(&bytes, ptr::null_mut()) as *mut c_char
+}
+
+/// BJData bytes (a new buffer: [`jdai_free_buffer`]; its size in `*n`); lists stay
+/// lists.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_to_bjdata(v: *const jdai_value, n: *mut usize) -> *mut u8 {
+    let r = guard(Vec::new(), || match borrow(v) {
+        Some(v) => {
+            let so = SaveOptions::default();
+            api::save_bytes(v, &so)
+        }
+        None => Err(Error::bad("no value")),
+    });
+    copy_out(&r, n)
+}
+
+/// Read BJData bytes; lists stay lists.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_from_bjdata(data: *const u8, n: usize) -> *mut jdai_value {
+    if data.is_null() && n != 0 {
+        set_error("jdai_from_bjdata: a null buffer");
+        return ptr::null_mut();
+    }
+    let bytes: &[u8] = if n == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(data, n)
+    };
+    let o = LoadOptions::default();
+    guard(ptr::null_mut(), || api::load_bytes(bytes, &o).map(own))
+}
+
+// ----------------------------------------------------------------------
+// Codecs
+// ----------------------------------------------------------------------
+
+/// Compress with a zmat method; the result is a new buffer ([`jdai_free_buffer`]);
+/// 0 on success.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_compress(
+    method: *const c_char,
+    data: *const u8,
+    n: usize,
+    level: c_int,
+    out: *mut *mut u8,
+    outn: *mut usize,
+) -> c_int {
+    let m = c_str(method);
+    let bytes: &[u8] = if data.is_null() || n == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(data, n)
+    };
+    let o = zmat::Options::default();
+    guard(-1, || {
+        let b = zmat::compress(&m, bytes, level, &o)?;
+        let p = copy_out(&b, outn);
+        if !out.is_null() {
+            *out = p;
+        }
+        if p.is_null() {
+            Err(Error::bad("jdai: out of memory"))
+        } else {
+            Ok(0)
+        }
+    })
+}
+
+/// Decompress with a zmat method; the result is a new buffer ([`jdai_free_buffer`]);
+/// 0 on success.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_decompress(
+    method: *const c_char,
+    data: *const u8,
+    n: usize,
+    out: *mut *mut u8,
+    outn: *mut usize,
+) -> c_int {
+    let m = c_str(method);
+    let bytes: &[u8] = if data.is_null() || n == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(data, n)
+    };
+    let o = zmat::Options::default();
+    guard(-1, || {
+        let b = zmat::decompress(&m, bytes, &o)?;
+        let p = copy_out(&b, outn);
+        if !out.is_null() {
+            *out = p;
+        }
+        if p.is_null() {
+            Err(Error::bad("jdai: out of memory"))
+        } else {
+            Ok(0)
+        }
+    })
+}
+
+// ----------------------------------------------------------------------
+// Sparse arrays
+// ----------------------------------------------------------------------
+
+/// A sparse array (as decoded): its size, nonzero count and complexity; 0 when `v` is
+/// not one (and with [`jdai_last_error`] when the call fails).
+#[no_mangle]
+pub unsafe extern "C" fn jdai_sparse_info(
+    v: *const jdai_value,
+    rows: *mut u64,
+    cols: *mut u64,
+    nnz: *mut u64,
+    complex: *mut c_int,
+) -> c_int {
+    guard(0, || match borrow(v) {
+        Some(v) => match jdai::jdata::sparse_view(v)? {
+            Some(s) => {
+                if !rows.is_null() {
+                    *rows = s.rows;
+                }
+                if !cols.is_null() {
+                    *cols = s.cols;
+                }
+                if !nnz.is_null() {
+                    *nnz = s.i.len() as u64;
+                }
+                if !complex.is_null() {
+                    *complex = c_int::from(s.complex);
+                }
+                Ok(1)
+            }
+            None => Ok(0), // not a sparse array
+        },
+        None => Err(Error::bad("no value")),
+    })
+}
+
+/// A sparse array's nonzeros: 0-based indices and values (`im` may be null for a real
+/// array); 0 on success.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_sparse_get(
+    v: *const jdai_value,
+    i: *mut u64,
+    j: *mut u64,
+    re: *mut f64,
+    im: *mut f64,
+) -> c_int {
+    guard(-1, || match borrow(v) {
+        Some(v) => match jdai::jdata::sparse_view(v)? {
+            Some(s) => {
+                let n = s.i.len();
+                if n > 0 {
+                    if !i.is_null() {
+                        ptr::copy_nonoverlapping(s.i.as_ptr(), i, n);
+                    }
+                    if !j.is_null() {
+                        ptr::copy_nonoverlapping(s.j.as_ptr(), j, n);
+                    }
+                    if !re.is_null() {
+                        ptr::copy_nonoverlapping(s.re.as_ptr(), re, n);
+                    }
+                    if !im.is_null() && !s.im.is_empty() {
+                        ptr::copy_nonoverlapping(s.im.as_ptr(), im, n);
+                    }
+                }
+                Ok(0)
+            }
+            None => Err(Error::bad("not a sparse array")),
+        },
+        None => Err(Error::bad("no value")),
+    })
+}
+
+/// A member by key; borrowed; `NULL` (with [`jdai_last_error`]) when there is none.
+#[no_mangle]
+pub extern "C" fn jdai_object_find(v: *const jdai_value, key: *const c_char) -> *const jdai_value {
+    let k = unsafe { c_str(key) };
+    guard(ptr::null(), || match borrow(v) {
+        Some(v) => match v.get(&k) {
+            Some(x) => Ok(x as *const Value as *const jdai_value),
+            None => Err(Error::bad("no such member")),
+        },
+        None => Err(Error::bad("no value")),
+    })
+}

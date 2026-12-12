@@ -6,6 +6,7 @@ members = [
     "crates/jdai-mmap",
     "crates/jdaiconv",
     "crates/jdai-bench",
+    "crates/jdai-ffi",
 ]
 
 [workspace.package]

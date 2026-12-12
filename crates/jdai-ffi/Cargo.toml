@@ -1,0 +1,19 @@
+[package]
+name = "jdai-ffi"
+description = "jdai's C interface: the C ABI over the safe Rust jdai library, so C, Fortran, MATLAB and the other language bindings can share one library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "jdai"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+jdai = { path = "../jdai", version = "0.1.0" }
+jdai-codecs = { workspace = true }
+libc = "0.2"
+
+[dev-dependencies]
