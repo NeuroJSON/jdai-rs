@@ -39,6 +39,11 @@ use crate::msgpack;
 use crate::replace;
 use crate::value::{Owner, Value};
 
+/// The library's version (C++ `jdai::version`).
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
 /// The stream format a document is in (C++ `jdai::Format`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum Format {
