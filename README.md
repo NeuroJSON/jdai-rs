@@ -7,7 +7,10 @@ in-place updates.
 
 **Status: early development.** The C++ original in [`../jdi`](https://github.com/NeuroJSON/jdi)
 is the reference for stream formats and semantics; this crate aims for
-byte-identical output and matching-or-better benchmark numbers.
+byte-identical output, verified in both directions against the C++ library. The
+benchmark numbers are mixed, not uniformly ahead — faster on the zlib,
+MessagePack and member-read paths, slower on zstd, lz4 and raw BJData save;
+[`bench/README.md`](bench/README.md) has the honest per-case breakdown.
 
 ## Workspace
 

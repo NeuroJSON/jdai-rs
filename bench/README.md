@@ -38,33 +38,39 @@ against a dump of the C++ side, so the cases hold the very same bytes.
 ## What the runs show
 
 The file sizes match the C++ harness on all 40 case/format rows — the payloads
-and the writers are byte-identical. The timings (best of 3, one machine, a
-noisy neighbour possible) put the port:
+and the writers are byte-identical. The timings do not, and the honest picture
+is mixed: on a best-of-5 run of one machine, both Release builds, the Rust port
+is **slower overall** (total save ≈ 1.9 s against C++'s ≈ 1.2 s, total load
+≈ 1.0 s against ≈ 0.7 s), because the zstd and lz4 paths are behind. Case by
+case:
 
-- **level on or ahead of C++ on the compressed cases** — the block-parallel
-  zlibmt saves are faster in Rust (`rand_big` zlib 40 vs 48 ms, `smooth_big`
-  zlib 35 vs 47 ms, `int_big` zlib 12 vs 19 ms), and MessagePack saves are
-  faster (35 vs 53 ms);
-- **ahead on the table and full member reads** — `load` maps the file and reads
-  only the located member, so a `.pmat` member read is 0.01 ms against the C++
-  0.02 ms, and the full `.jmat` load (144 ms) beats C++ (196 ms);
-- **ahead on the integer load** — `int_big` raw BJData loads in 0.9 ms against
-  C++'s 1.0 ms, the zero-copy typed-array view doing the work.
+**Ahead of C++**
 
-Three paths were behind and are now closed or nearly so:
+- **zlib saves** — the block-parallel zlibmt is faster in Rust (`rand_big` zlib
+  40 vs 48 ms, `smooth_big` 35 vs 47 ms, `int_big` 12 vs 19 ms);
+- **MessagePack saves** (35 vs 53 ms);
+- **the table and full member reads** — `load` maps the file and reads only the
+  located member, so a `.pmat` member read is 0.01 ms against C++'s 0.02 ms,
+  and the full `.jmat` load (144 ms) beats C++ (196 ms);
+- **the integer load** — `int_big` raw BJData loads in 0.9 ms against C++'s
+  1.0 ms, the zero-copy typed-array view doing the work.
 
-- **a member read through the `.pmat` table** used to read the whole file with
-  `std::fs`; `load` now maps it (`jdai-mmap`) and hands the table the mapping,
-  so a keyed read touches only its member (45 ms → 0.01 ms);
-- **raw BJData load** was a few times slower; the typed-array reader now returns
-  a view into the mapped input when the bytes need no reversing, and the table
-  sniff of a tableless document no longer copies its payload;
-- **lz4 over `zero_big`** loaded in 48 ms against the C++ decoder's ~1 ms; the
-  match copy now runs eight-to-sixteen bytes at a time (`LZ4_memcpy_using_offset`
-  in Rust), bringing it to ~4 ms. What is left is the output buffer's page
-  faults, not the copy.
+**Behind C++** — the gaps that keep the totals behind:
 
-Raw BJData **save** is still a few times slower (10 vs 4 ms): the serialise path
-builds the document once more before writing, and the write itself goes through
-`std::fs`, where the C++ side writes a buffer it already holds. That copy is the
-remaining gap, and it is inherent to handing the bytes to the file system.
+- **zstd and lz4, in both directions** — about 2–4× slower. Both are pure-Rust
+  ports of jdai's own coders (the bytes are identical, checked both ways), but
+  they do not yet carry the block-parallel threading the C++ side runs on these
+  paths, and the lz4 match copy is not yet at the C library's width. This is
+  the largest part of the total gap and the next work;
+- **JSON + zstd loads** — about 3.5× slower, the zstd decoder above plus the
+  JSON text parse;
+- **raw BJData saves** — about 3× slower (10 vs 4 ms on `int_big`): the
+  serialise path builds the document once more before writing, and the write
+  goes through `std::fs`, where the C++ side writes a buffer it already holds.
+
+Two paths that were once behind are now closed: a `.pmat` member read used to
+read the whole file with `std::fs` and now maps it (`jdai-mmap`) and touches
+only its member (45 ms → 0.01 ms); raw BJData *load* was a few times slower and
+the typed-array reader now returns a view into the mapped input when the bytes
+need no reversing. lz4 over `zero_big` went from 48 ms to ~4 ms by widening the
+match copy; what is left there is the output buffer's page faults, not the copy.
