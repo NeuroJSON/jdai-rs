@@ -38,6 +38,7 @@ use crate::mmap::{self, MmapEntry, MmapTable};
 use crate::msgpack;
 use crate::replace;
 use crate::value::{Owner, Value};
+use crate::yaml;
 
 /// The library's version (C++ `jdai::version`).
 pub fn version() -> &'static str {
@@ -321,9 +322,9 @@ fn parse_as(f: Format, p: &[u8], o: &LoadOptions) -> Result<Value> {
             bjdata::parse(p, &r)
         }
         Format::MessagePack => msgpack::parse(p, &o.binary),
-        // TODO(yaml): a real YAML reader is a later phase; JSON text it reads
-        // as itself for now (C++'s parse_yaml takes the same JsonReadOptions)
-        Format::Yaml => json::parse_bytes(p, &o.json),
+        // C++'s parse_yaml takes the same JsonReadOptions (numeric_arrays,
+        // integers, max_depth)
+        Format::Yaml => yaml::parse_bytes(p, &o.json),
         Format::Auto | Format::Bjdata => bjdata::parse(p, &o.binary),
     }
 }
@@ -365,7 +366,7 @@ pub fn load_bytes(p: &[u8], o: &LoadOptions) -> Result<Value> {
     // re-sniffed from the byte after the table (a table and its document can
     // be of different formats, and a table of JSON records sniffs as BJData:
     // `[[` with no white space before the record's quote)
-    if o.mmap && matches!(f, Format::Json | Format::Bjdata | Format::Yaml) {
+    if o.mmap && matches!(f, Format::Json | Format::Bjdata) {
         let mut t = MmapTable::default();
         let mut docbase = 0;
         let mut embedded = false;
@@ -403,9 +404,10 @@ pub fn load_bytes(p: &[u8], o: &LoadOptions) -> Result<Value> {
     finish(v, o)
 }
 
-/// Whether a format reads its document as JSON text.
+/// Whether a format reads its document as JSON text (C++ passes
+/// `f == Format::JSON` to the table readers; YAML has no JSON-Mmap table).
 fn json_of(f: Format) -> bool {
-    matches!(f, Format::Json | Format::Yaml)
+    matches!(f, Format::Json)
 }
 
 /// Write a value as bytes in `o.format` (C++ `api.cpp`'s `save_bytes`).
@@ -453,10 +455,16 @@ pub fn save_bytes(v: &Value, o: &SaveOptions) -> Result<Vec<u8>> {
             bjwrite::dump(&e, &w)
         }
         Format::MessagePack => msgpack::dump(&e, o.binary.compact, false),
-        // TODO(yaml): a real YAML writer is a later phase; JSON text it reads
-        // back as itself for now (C++'s dump_yaml writes NaN and Inf as YAML's
-        // own, with o.json's float_digits and float_point)
-        Format::Yaml => Ok(json::dump(&e, &json_options(o))?.into_bytes()),
+        // C++'s dump_yaml writes NaN and Inf as YAML's own (.nan, .inf), with
+        // o.json's float_digits and float_point
+        Format::Yaml => {
+            let y = yaml::YamlWriteOptions {
+                float_digits: o.json.float_digits,
+                float_point: o.json.float_point,
+                ..Default::default()
+            };
+            Ok(yaml::dump(&e, &y)?.into_bytes())
+        }
         Format::Auto | Format::Bjdata => bjwrite::dump(&e, &o.binary),
     }
 }
@@ -1667,8 +1675,8 @@ mod tests {
     }
 
     #[test]
-    fn yaml_is_json_text_for_now() {
-        // TODO(yaml): until the YAML phase lands, YAML reads and writes as JSON
+    fn yaml_round_trip() {
+        // YAML reads and writes as its own text, through the JData annotations
         let v = sample();
         let so = SaveOptions {
             format: Format::Yaml,
@@ -1680,6 +1688,32 @@ mod tests {
             ..Default::default()
         };
         assert!(same_doc(&load_bytes(&bytes, &lo).unwrap(), &v));
+    }
+
+    #[test]
+    fn yaml_round_trip_compressed() {
+        // N-D and complex arrays through the JData annotations with compression,
+        // as the C++ test_yaml.cpp save_load_jdata does
+        let v = sample();
+        for zip in [None, Some("zlib".to_string())] {
+            let mut so = SaveOptions {
+                format: Format::Yaml,
+                ..Default::default()
+            };
+            if let Some(z) = &zip {
+                so.jdata.compression = z.clone();
+                so.jdata.compress_min = 0;
+            }
+            let bytes = save_bytes(&v, &so).unwrap();
+            let lo = LoadOptions {
+                format: Format::Yaml,
+                ..Default::default()
+            };
+            assert!(
+                same_doc(&load_bytes(&bytes, &lo).unwrap(), &v),
+                "zip={zip:?}"
+            );
+        }
     }
 
     #[test]

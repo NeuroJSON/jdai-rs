@@ -28,6 +28,7 @@ pub mod ndops;
 pub mod replace;
 pub mod ryu;
 pub mod value;
+pub mod yaml;
 
 pub use dtype::DType;
 pub use error::{Error, Result};
