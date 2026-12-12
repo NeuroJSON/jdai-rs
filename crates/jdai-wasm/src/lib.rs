@@ -232,6 +232,76 @@ pub fn mmap_table(bytes: &[u8], json: bool) -> Result<JsValue, JsValue> {
     Ok(o.into())
 }
 
+/// Decode one chunk of a chunked array (an element of its `_ArrayZipData_`, as
+/// its BJData bytes) into `numel` elements of type `dtype`: a compressed chunk
+/// (a byte array) is decompressed with `method` and, when `shuffle` is above 1,
+/// unshuffled; a constant chunk (a number) fills the result with its value.
+/// This is the piece a chunked reader decodes each tile with, as the C++ build's
+/// `jw_chunk_decode` does.
+#[wasm_bindgen]
+pub fn chunk_decode(
+    bytes: &[u8],
+    method: &str,
+    dtype: &str,
+    shuffle: i32,
+    numel: usize,
+) -> Result<Vec<u8>, JsValue> {
+    let dt = ::jdai::dtype::DType::from_name(dtype)
+        .ok_or_else(|| convert::js_error(&format!("unknown element type {dtype}")))?;
+    let es = dt.size();
+    let nbytes = numel
+        .checked_mul(es)
+        .ok_or_else(|| convert::js_error("the chunk is too large"))?;
+
+    let v = ::jdai::bjdata::parse(bytes, &::jdai::bjdata::ReadOptions::new())
+        .map_err(convert::jdai_err)?;
+
+    let mut out = vec![0u8; nbytes];
+
+    if v.is_number() || v.is_bool() {
+        // a constant chunk: its value in the array's type, repeated
+        let d = v.as_double().map_err(convert::jdai_err)?;
+        let mut one = [0u8; 16];
+        let db = d.to_le_bytes();
+        ::jdai::ndops::convert(&db, ::jdai::dtype::DType::Double, &mut one, dt, 1);
+        for k in (0..nbytes).step_by(es) {
+            out[k..k + es].copy_from_slice(&one[..es]);
+        }
+
+        return Ok(out);
+    }
+
+    let a = v.as_ndarray().map_err(convert::jdai_err)?;
+    if a.dtype.size() != 1 {
+        return Err(convert::js_error(
+            "a chunk is neither a byte array nor a number",
+        ));
+    }
+
+    let co = jdai_codecs::zmat::Options {
+        expected: nbytes,
+        ..Default::default()
+    };
+    let b = jdai_codecs::zmat::decompress(method, a.bytes(), &co)
+        .map_err(|e| convert::js_error(&format!("jdai: {method}: {e}")))?;
+
+    if b.len() != nbytes {
+        return Err(convert::js_error(&format!(
+            "a chunk decompressed to {} bytes, {nbytes} expected",
+            b.len()
+        )));
+    }
+
+    let shuffle = shuffle as usize;
+    if shuffle > 1 && nbytes % shuffle == 0 {
+        jdai_codecs::shuffle::unshuffle_bytes(&b, &mut out, nbytes / shuffle, shuffle);
+    } else {
+        out.copy_from_slice(&b);
+    }
+
+    Ok(out)
+}
+
 #[cfg(all(test, target_family = "wasm"))]
 mod tests {
     use js_sys::{Array, Float64Array, Object, Reflect, Uint8Array};
@@ -463,5 +533,27 @@ mod tests {
         // a document with no table reads as null
         let plain = super::save(&v, obj(&[("format", JsValue::from_str("bjdata"))])).unwrap();
         assert!(super::mmap_table(&plain, false).unwrap().is_null());
+    }
+
+    #[wasm_bindgen_test]
+    fn a_constant_chunk_fills_with_its_value() {
+        // a number saved as BJData is a constant chunk
+        let chunk = super::save(&JsValue::from(7), JsValue::NULL).unwrap();
+        let out = super::chunk_decode(&chunk, "zlib", "int32", 0, 4).unwrap();
+        assert_eq!(out.len(), 16); // four int32s
+        for k in 0..4 {
+            let v = i32::from_le_bytes(out[k * 4..k * 4 + 4].try_into().unwrap());
+            assert_eq!(v, 7);
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn a_compressed_chunk_decodes_to_its_data() {
+        let data: Vec<u8> = (0..64u32).map(|i| (i % 251) as u8).collect();
+        let z = super::compress("zlib", &data, 0).unwrap();
+        // the chunk is the compressed bytes as a BJData byte array
+        let chunk = super::save(&bytes_js(&z), JsValue::NULL).unwrap();
+        let out = super::chunk_decode(&chunk, "zlib", "uint8", 0, data.len()).unwrap();
+        assert_eq!(out, data);
     }
 }
