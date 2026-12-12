@@ -3362,7 +3362,7 @@ mod tests {
 
         // several codecs: applied from the last in the list to the first,
         // decoded the other way; in JSON, a last-applied base64 codec's text is
-        // the string (Base64 once). lzip/xz are not in this build.
+        // the string (Base64 once). lzip is not in this build.
         for l in ["base64,zlib", "zlib,base64", "zstd,zstd", "zlib,zlib"] {
             e.compression = l.to_string();
             let m = encode(&Value::nd(a.clone()), &e).unwrap();
@@ -3447,8 +3447,8 @@ mod tests {
     #[test]
     fn round_trips() {
         let mut seed = 7u64;
-        // lzip/xz: codecs this build leaves out
-        let methods = ["", "zlib", "gzip", "lz4", "lz4hc", "lzma", "zstd"];
+        // lzip: a codec this build leaves out
+        let methods = ["", "zlib", "gzip", "lz4", "lz4hc", "lzma", "xz", "zstd"];
         let types = [
             DType::Int8,
             DType::UInt16,

@@ -3,16 +3,21 @@
 
 //! # jdai-codecs
 //!
-//! The compression codecs of jdai-rs, a pure-Rust port of the codecs of
+//! The compression codecs of jdai-rs, a port of the codecs of
 //! [jdai](https://github.com/NeuroJSON/jdai): DEFLATE/zlib/gzip with jdai's
-//! block-parallel "zlibmt" layout, LZ4/LZ4HC, Zstandard, labelac/slabelac for
-//! label arrays, base64, the byte shuffle filters and the checksums (CRC-32,
-//! Adler-32) that go with them.
+//! block-parallel "zlibmt" layout, LZ4/LZ4HC, Zstandard, LZMA (`.lzma`), XZ
+//! (`.xz`), labelac/slabelac for label arrays, base64, the byte shuffle filters
+//! and the checksums (CRC-32, Adler-32) that go with them.
+//!
+//! Everything here is written in Rust except the `.xz` container's LZMA2 and xz
+//! framing, which go through `xz2` (liblzma's xz format); the `unsafe` and the C
+//! live in `xz2`/`lzma-sys`, not in this crate, which calls their safe API. The
+//! `.lzma` stream is the pure-Rust `lzma-sdk-rs`. lzip is not carried yet.
 //!
 //! Every stream format is the standard one (RFC 1950, 1951, 1952, LZ4 block
-//! format, RFC 8878), so files go both ways with any other implementation;
-//! jdai's own encoder choices (block splitting, table fitting) are kept where
-//! they decide the bytes or the speed.
+//! format, RFC 8878, the LZMA Alone and xz containers), so files go both ways
+//! with any other implementation; jdai's own encoder choices (block splitting,
+//! table fitting) are kept where they decide the bytes or the speed.
 //!
 //! The crate is `no_std`-friendly in its algorithms but uses the standard
 //! library for allocation and threads, as jdai does.
@@ -28,6 +33,7 @@ pub mod lzma;
 pub mod parallel;
 pub mod shuffle;
 pub mod streams;
+pub mod xz;
 pub mod zmat;
 pub mod zstd;
 
@@ -35,6 +41,7 @@ mod deflate;
 pub use deflate::{deflate_raw, inflate_raw, inflate_raw_consumed};
 pub use lz4::{lz4_compress, lz4_decompress, lz4_decompress_into};
 pub use lzma::{lzma_compress, lzma_decompress};
+pub use xz::{xz_compress, xz_decompress};
 pub use zstd::{zstd_compress, zstd_decompress, zstd_decompress_into};
 
 /// The bytes a codec works on, as jdai's `codec::Bytes`.

@@ -14,12 +14,15 @@ byte-identical output and matching-or-better benchmark numbers.
 | crate | contents |
 |---|---|
 | `crates/jdai` | the library: value model, JSON/BJData/UBJSON/MessagePack, JData, JSON-Mmap |
-| `crates/jdai-codecs` | all codecs in pure Rust, no FFI: deflate/zlib, zstd, lz4, lzma, labelac, base64, shuffle |
+| `crates/jdai-codecs` | the codecs: deflate/zlib, zstd, lz4, lzma, xz, labelac, base64, shuffle |
 | `crates/jdai-mmap` | read-only file mapping — the workspace's one home for `mmap`'s unsafe, behind a safe `MappedFile` |
 | `crates/jdaiconv` | command-line converter (port of `tools/jdaiconv.cpp`) |
 
-`jdai` and `jdai-codecs` are `#![forbid(unsafe_code)]`; the only `unsafe` in
-the workspace is the single `mmap` call `jdai-mmap` wraps.
+`jdai` is `#![forbid(unsafe_code)]`, and `jdai-codecs` writes no `unsafe` of its
+own. The codecs are pure Rust except `.xz`, whose LZMA2 and xz framing come from
+`xz2` (liblzma) — the `unsafe` and the C live in those crates, behind a safe API;
+`.lzma` is the pure-Rust `lzma-sdk-rs`. The only `unsafe` the workspace itself
+writes is the single `mmap` call `jdai-mmap` wraps.
 
 ## Build and test
 

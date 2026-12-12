@@ -13,9 +13,10 @@
 //! back in any implementation (the C++ `test_codec.cpp` checks decompression, not
 //! byte-identical compression, for this family).
 //!
-//! The `.lzip` and `.xz` containers are not here yet: `.lzip` needs LZMA's
-//! end-marker mode (an unknown size decoded to the end marker) and `.xz` needs
-//! LZMA2 and the xz container, neither of which `lzma-sdk-rs` carries.
+//! The `.xz` container (LZMA2 + the xz framing) is not here — `lzma-sdk-rs` is
+//! LZMA1 only — it lives in [`crate::xz`], over liblzma. `.lzip` is not carried
+//! yet: it needs LZMA's end-marker mode on the write side, which `lzma-sdk-rs`
+//! does not emit.
 
 use lzma_sdk_rs::{decode_raw, decoder_props, encode, LzmaProps};
 
@@ -69,12 +70,22 @@ pub fn lzma_decompress(p: &[u8], expected: usize) -> Result<Vec<u8>> {
 
     let mut props = [0u8; 5];
     props.copy_from_slice(&p[..5]);
-    let size = u64::from_le_bytes(p[5..13].try_into().expect("twelve bytes")) as usize;
+    let size = u64::from_le_bytes(p[5..13].try_into().expect("twelve bytes"));
+    let body = &p[13..];
 
-    // the header's size, or the caller's; a size with no source and none known is
-    // not trusted past MAX_AUTO
+    // xz-utils writes an unknown size (all ones) when it does not store one; the
+    // LZMA stream then ends with the end marker, and decode_raw stops there, so an
+    // upper bound generous enough to reach the marker decodes it exactly. The
+    // bound is the body times a wide margin (LZMA rarely beats a few hundred to
+    // one on real data) plus a floor for a tiny body.
+    if size == u64::MAX {
+        let bound = body.len().saturating_mul(4096).clamp(1 << 16, MAX_AUTO);
+        return Ok(decode_raw(body, &props, bound));
+    }
+
+    // a known size: the header's, or the caller's when the header holds none
     let out_len = if size > 0 {
-        size
+        size as usize
     } else if expected > 0 {
         expected
     } else {
@@ -87,7 +98,7 @@ pub fn lzma_decompress(p: &[u8], expected: usize) -> Result<Vec<u8>> {
         return Err(BadData("the .lzma size is beyond the limit".into()));
     }
 
-    Ok(decode_raw(&p[13..], &props, out_len))
+    Ok(decode_raw(body, &props, out_len))
 }
 
 #[cfg(test)]

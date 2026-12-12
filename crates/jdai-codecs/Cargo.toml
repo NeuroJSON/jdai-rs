@@ -1,6 +1,6 @@
 [package]
 name = "jdai-codecs"
-description = "Codecs of jdai-rs: DEFLATE/zlib/gzip, LZ4, Zstandard, LZMA, base64, byte shuffle, checksums"
+description = "Codecs of jdai-rs: DEFLATE/zlib/gzip, LZ4, Zstandard, LZMA, XZ, base64, byte shuffle, checksums"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,5 +11,9 @@ repository.workspace = true
 # the .lzma container's LZMA stream: a pure-Rust, dependency-free port of the
 # 7-Zip LZMA SDK encoder/decoder (no unsafe), so jdai-codecs stays unsafe-free
 lzma-sdk-rs = { version = "0.2301.1", features = ["decode"] }
+# the .xz container (LZMA2 + the xz framing): liblzma's xz format, which the
+# pure-Rust lzma-sdk-rs does not carry (it is LZMA1 only). xz2 wraps liblzma's
+# safe Rust API; the unsafe and the C live in xz2/lzma-sys, not here.
+xz2 = "0.1"
 
 [dev-dependencies]

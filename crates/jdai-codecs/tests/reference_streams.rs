@@ -5,7 +5,9 @@
 //! `test_codec.cpp` checks: streams from CPython's zlib/gzip, the zstd command
 //! line tool, xz-utils/lzip and the holder's zmat toolbox. Every stream must
 //! decompress to its input, and the base64 streams must come out byte for
-//! byte. The xz-utils part stays skipped until the lzma/lzip/xz codecs land.
+//! byte. The xz-utils part runs now that lzma and xz are in the build; its
+//! `.lz` (lzip) stream is checked only when lzip is, which this build has not
+//! carried yet.
 
 use jdai_codecs::{base64, streams, zmat, zstd_decompress};
 use std::fs;
@@ -80,7 +82,7 @@ fn the_zmat_method_table_matches_the_reference_streams() {
 
         for m in METHODS {
             if !zmat::has_method(m) {
-                all = false; // a codec this build leaves out (lzma, lzip, xz)
+                all = false; // a codec this build leaves out (lzip)
                 continue;
             }
 
@@ -94,6 +96,20 @@ fn the_zmat_method_table_matches_the_reference_streams() {
                 expected: data.len(),
                 ..Default::default()
             };
+
+            if m == "xz" {
+                // the holder's zmat writes .xz with a corrupt stream-header
+                // checksum; the xz tool, liblzma and the C++ build all reject
+                // them (test_codec.cpp expects the throw), so a zmat .xz must
+                // fail to decompress here too
+                assert!(
+                    zmat::decompress(m, &s, &o).is_err(),
+                    "{}.xz should be rejected (corrupt stream-header checksum)",
+                    name
+                );
+                continue;
+            }
+
             let back = zmat::decompress(m, &s, &o)
                 .unwrap_or_else(|e| panic!("decompressing {} with {}: {}", name, m, e));
             assert_eq!(back, data, "{}.{} decompresses differently", name, m);
@@ -165,8 +181,10 @@ fn the_zstd_reference_streams_inflate() {
     assert_eq!(checked, 36, "the C++ test checks exactly 36 streams here");
 }
 
-/// The xz-utils streams (.xz, .lzma, .lz) inflate to the input; skipped
-/// until the lzma/lzip/xz codecs land in the build, as in the C++ test.
+/// The xz-utils streams (.xz, .lzma, .lz) inflate to the input; skipped until
+/// the xz codec lands in the build, as in the C++ test. The `.lz` (lzip) stream
+/// is checked only when lzip is in the build — this build carries xz and lzma
+/// but not lzip yet, so it checks the two it has.
 #[test]
 fn the_xz_utils_reference_streams_inflate() {
     if !zmat::has_method("xz") {
@@ -174,6 +192,7 @@ fn the_xz_utils_reference_streams_inflate() {
         return;
     }
 
+    let lzip = zmat::has_method("lzip");
     let mut checked = 0;
 
     for name in KCASES {
@@ -195,12 +214,17 @@ fn the_xz_utils_reference_streams_inflate() {
         assert_eq!(back, data, "{}.lzma inflates differently", name);
         checked += 1;
 
-        let l = read_file(&base.with_extension("lz"));
-        let back = zmat::decompress("lzip", &l, &zmat::Options::default())
-            .unwrap_or_else(|e| panic!("{}.lz: {}", name, e));
-        assert_eq!(back, data, "{}.lz inflates differently", name);
-        checked += 1;
+        if lzip {
+            let l = read_file(&base.with_extension("lz"));
+            let back = zmat::decompress("lzip", &l, &zmat::Options::default())
+                .unwrap_or_else(|e| panic!("{}.lz: {}", name, e));
+            assert_eq!(back, data, "{}.lz inflates differently", name);
+            checked += 1;
+        }
     }
 
-    assert_eq!(checked, 15, "the C++ test checks exactly 15 streams here");
+    // the C++ test checks 15 streams here (xz, lzma and lzip for each of the five
+    // non-empty cases); without lzip in the build, the ten it can check
+    let want = if lzip { 15 } else { 10 };
+    assert_eq!(checked, want, "the xz-utils reference streams checked");
 }
