@@ -250,8 +250,21 @@ impl Default for LoadOptions {
     }
 }
 
-/// How a document is written (C++ `jdai::SaveOptions`, without the `mmap`
-/// field: the JSON-Mmap table comes with the mmap file integration).
+/// Whether a save writes a JSON-Mmap table before the document (C++
+/// `jdai::SaveOptions::MmapMode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MmapMode {
+    /// Write one for the `.pmat`, `.jmat`, `.bmmap` and `.jmmap` files
+    /// (the default, as C++ `MmapAuto`).
+    #[default]
+    Auto,
+    /// Never.
+    Off,
+    /// Always, for JSON and BJData (any other format is an error).
+    On,
+}
+
+/// How a document is written (C++ `jdai::SaveOptions`).
 #[derive(Clone, Debug)]
 pub struct SaveOptions {
     /// The format to write as; [`Format::Auto`] writes BJData (and saves take
@@ -269,6 +282,10 @@ pub struct SaveOptions {
     /// JSON text settings (`nonfinite` is resolved by [`json_options`] when it
     /// is [`NonFinite::Auto`]).
     pub json: JsonWriteOptions,
+    /// A JSON-Mmap table before the document (mmap.rs; JSON and BJData):
+    /// [`MmapMode::Auto`] writes one for `.pmat`, `.jmat`, `.bmmap` and
+    /// `.jmmap` files.
+    pub mmap: MmapMode,
 }
 
 impl Default for SaveOptions {
@@ -279,6 +296,7 @@ impl Default for SaveOptions {
             jdata: EncodeOptions::default(),
             binary: WriteOptions::default(),
             json: JsonWriteOptions::default(),
+            mmap: MmapMode::default(),
         }
     }
 }
@@ -370,15 +388,19 @@ fn json_of(f: Format) -> bool {
     matches!(f, Format::Json | Format::Yaml)
 }
 
-/// Write a value as bytes in `o.format` (C++ `api.cpp`'s `save_bytes`, without
-/// the JSON-Mmap table).
+/// Write a value as bytes in `o.format` (C++ `api.cpp`'s `save_bytes`).
+///
+/// With [`MmapMode::On`](crate::api::MmapMode::On), a JSON-Mmap table leads
+/// the document: JSON text with its table, or the BJData document with
+/// [`table_for_document`](crate::mmap::table_for_document)'s bytes before it;
+/// any other format is an error.
 ///
 /// # Errors
 ///
 /// As [`jdata::encode`](crate::jdata::encode) and the format's writer;
 /// [`Error::Malformed`](crate::error::Error) for a value with no form in the
 /// format (a complex N-D array in MessagePack, a NaN in a format that keeps no
-/// numbers).
+/// numbers) and for a table asked for in a format that has none.
 pub fn save_bytes(v: &Value, o: &SaveOptions) -> Result<Vec<u8>> {
     let f = if o.format == Format::Auto {
         Format::Bjdata
@@ -386,6 +408,22 @@ pub fn save_bytes(v: &Value, o: &SaveOptions) -> Result<Vec<u8>> {
         o.format
     };
     let e = encoded(v, o, f)?;
+
+    // a table on request (C++ `save_bytes`'s MmapOn path)
+    if o.mmap == MmapMode::On {
+        return match f {
+            Format::Json => json_with_table(&e, o),
+            Format::Bjdata => {
+                let (doc, loc) = bjwrite::dump_located(&e, &o.binary)?;
+                let mut out = mmap::table_for_document(&loc, doc.len() as u64, o.binary.align)?;
+                out.extend_from_slice(&doc);
+                Ok(out)
+            }
+            _ => Err(Error::bad(
+                "JSON-Mmap tables are written for JSON and BJData",
+            )),
+        };
+    }
 
     match f {
         Format::Json => Ok(json::dump(&e, &json_options(o))?.into_bytes()),
@@ -401,6 +439,27 @@ pub fn save_bytes(v: &Value, o: &SaveOptions) -> Result<Vec<u8>> {
         Format::Yaml => Ok(json::dump(&e, &json_options(o))?.into_bytes()),
         Format::Auto | Format::Bjdata => bjwrite::dump(&e, &o.binary),
     }
+}
+
+/// JSON text with its table: `[table]\n{document}\n` (C++ `api.cpp`'s
+/// `json_with_table`).
+fn json_with_table(e: &Value, o: &SaveOptions) -> Result<Vec<u8>> {
+    let jo = json_options(o);
+    let (doc, loc) = json::dump_located(e, &jo)?;
+    let mut out = mmap::table_for(&loc, doc.len() as u64, true, 2, 1)?;
+    out.extend_from_slice(b"\n");
+    out.extend_from_slice(doc.as_bytes());
+    out.extend_from_slice(b"\n");
+    Ok(out)
+}
+
+/// Whether a path's extension is one the JSON-Mmap table belongs to (C++
+/// `api.cpp`'s `mmap_extension`).
+fn mmap_extension(path: &str) -> bool {
+    matches!(
+        lower_ext(path).as_str(),
+        "pmat" | "jmat" | "bmmap" | "jmmap"
+    )
 }
 
 /// The value `encoded` writes for a format (C++ `api.cpp`'s `encoded`).
@@ -471,30 +530,14 @@ fn parse_document(p: &[u8], docbase: usize, o: &LoadOptions) -> Result<Value> {
 }
 
 /// The path of a key: itself when it is a path (`$...`), else the name of a
-/// top-level member — dotted when the name holds no `.`, `[`, `]`, `'` or `\`,
-/// and quoted otherwise, so the name is one member however it looks (C++
-/// `api.cpp`'s `key_path`, with `mmap.cpp`'s `mmap_member` for the name).
+/// top-level member (C++ `api.cpp`'s `key_path`, with `mmap.cpp`'s
+/// `mmap_member` for the name).
 fn key_path(key: &str) -> String {
     if key.starts_with('$') {
-        return key.to_string();
+        key.to_string()
+    } else {
+        mmap::mmap_member("$", key)
     }
-
-    if !key.is_empty() && !key.contains(['.', '[', ']', '\'', '\\']) {
-        return format!("$.{key}");
-    }
-
-    let mut s = String::from("$['");
-
-    for c in key.chars() {
-        if c == '\'' || c == '\\' {
-            s.push('\\');
-        }
-
-        s.push(c);
-    }
-
-    s.push_str("']");
-    s
 }
 
 /// The members the keys name of a document, in the order asked and keyed by
@@ -639,8 +682,11 @@ pub fn load(path: &str, o: &LoadOptions) -> Result<Value> {
 }
 
 /// Write a value to a file: the format from `o.format`, else the path
-/// extension, else BJData (C++ `jdai::save`, written with `std::fs`; without
-/// the JSON-Mmap table the C++ takes for `.pmat` `.jmat` `.bmmap` `.jmmap`).
+/// extension, else BJData (C++ `jdai::save`, written with `std::fs`).
+///
+/// A JSON-Mmap table leads the document when [`SaveOptions::mmap`] is
+/// [`MmapMode::On`](crate::api::MmapMode::On), or — by default — for the
+/// `.pmat`, `.jmat`, `.bmmap` and `.jmmap` files written as JSON or BJData.
 ///
 /// # Errors
 ///
@@ -656,6 +702,18 @@ pub fn save(path: &str, v: &Value, o: &SaveOptions) -> Result<()> {
     if so.format == Format::Auto {
         so.format = Format::Bjdata;
     }
+
+    // a table when asked for, or by default for the mmap file names (C++
+    // `save`'s table test)
+    so.mmap = if o.mmap == MmapMode::On
+        || (o.mmap == MmapMode::Auto
+            && mmap_extension(path)
+            && matches!(so.format, Format::Json | Format::Bjdata))
+    {
+        MmapMode::On
+    } else {
+        MmapMode::Off
+    };
 
     std::fs::write(path, save_bytes(v, &so)?)?;
 
@@ -1695,5 +1753,136 @@ mod tests {
         assert_eq!(v.get("b").unwrap().as_array().unwrap().len(), 2);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_save_writes_the_table_the_mmap_files_ask_for() {
+        // C++ test_mmap.cpp's "no table unless asked for other names": the
+        // default writes a table for the mmap extensions only, MmapOn forces
+        // it, MmapOff suppresses it
+        let v = Value::map(vec![
+            ("name".to_string(), Value::string("scan")),
+            ("count".to_string(), Value::integer(7, DType::Int64)),
+        ]);
+
+        let dir = std::env::temp_dir().join(format!("jdai-mmap-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let has_table = |p: &str, json: bool| {
+            let bytes = std::fs::read(p).unwrap();
+            let mut t = MmapTable::default();
+            let mut docbase = 0;
+            mmap::inline_table(&bytes, json, &mut t, &mut docbase, None).is_ok()
+        };
+
+        // the mmap extensions get the table by default, in their own format:
+        // .pmat and .bmmap are BJData, .jmat and .jmmap JSON
+        for (name, json) in [
+            ("a.pmat", false),
+            ("b.jmat", true),
+            ("c.bmmap", false),
+            ("d.jmmap", true),
+        ] {
+            let p = dir.join(name);
+            let p = p.to_str().unwrap();
+            save(p, &v, &SaveOptions::default()).unwrap();
+            assert!(has_table(p, json), "{name} has its table");
+
+            // the document reads back whole and keyed through the table
+            let back = load(p, &LoadOptions::default()).unwrap();
+            assert_eq!(back.get("name").unwrap().as_str().unwrap(), "scan");
+            let bytes = std::fs::read(p).unwrap();
+            let lo = LoadOptions {
+                keys: vec!["count".to_string()],
+                ..Default::default()
+            };
+            let got = load_bytes(&bytes, &lo).unwrap();
+            assert_eq!(got.get("count").unwrap().as_i64().unwrap(), 7);
+        }
+
+        // a plain name: no table
+        let p = dir.join("plain.json");
+        let p = p.to_str().unwrap();
+        save(p, &v, &SaveOptions::default()).unwrap();
+        assert!(!has_table(p, true));
+
+        // MmapOff suppresses the table even for the mmap names
+        let p = dir.join("off.pmat");
+        let p = p.to_str().unwrap();
+        save(
+            p,
+            &v,
+            &SaveOptions {
+                mmap: MmapMode::Off,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!has_table(p, false));
+
+        // MmapOn forces it where the default leaves it out
+        let p = dir.join("on.json");
+        let p = p.to_str().unwrap();
+        save(
+            p,
+            &v,
+            &SaveOptions {
+                mmap: MmapMode::On,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(has_table(p, true));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_table_on_request_reads_back_keyed() {
+        // the locators the writers record name the members they wrote: a
+        // keyed read lands on each, and the whole document reads back too
+        let v = Value::map(vec![
+            ("name".to_string(), Value::string("scan")),
+            ("a.b".to_string(), Value::string("dotted")),
+            ("count".to_string(), Value::integer(7, DType::Int64)),
+        ]);
+
+        for (format, json) in [(Format::Json, true), (Format::Bjdata, false)] {
+            let bytes = save_bytes(
+                &v,
+                &SaveOptions {
+                    format,
+                    mmap: MmapMode::On,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            let mut t = MmapTable::default();
+            let mut docbase = 0;
+            assert!(mmap::inline_table(&bytes, json, &mut t, &mut docbase, None).is_ok());
+            assert!(t.find("$").is_some(), "the document is located");
+            assert!(t.find("$.name").is_some(), "the member is located");
+            // the dotted name is one member, quoted
+            assert!(t.find("$['a.b']").is_some(), "the dotted member is located");
+
+            let lo = LoadOptions {
+                format,
+                keys: vec!["name".to_string(), "a.b".to_string(), "missing".to_string()],
+                ..Default::default()
+            };
+            let got = load_bytes(&bytes, &lo).unwrap();
+            assert_eq!(got.as_object().unwrap().len(), 2);
+            assert_eq!(got.get("name").unwrap().as_str().unwrap(), "scan");
+            assert_eq!(got.get("a.b").unwrap().as_str().unwrap(), "dotted");
+
+            let lo = LoadOptions {
+                format,
+                ..Default::default()
+            };
+            let back = load_bytes(&bytes, &lo).unwrap();
+            assert_eq!(back.get("name").unwrap().as_str().unwrap(), "scan");
+            assert_eq!(back.get("count").unwrap().as_i64().unwrap(), 7);
+        }
     }
 }

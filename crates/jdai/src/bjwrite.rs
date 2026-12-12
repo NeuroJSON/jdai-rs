@@ -12,6 +12,7 @@
 
 use crate::dtype::{f32_to_half, DType};
 use crate::error::{Error, Result};
+use crate::mmap::{self, MmapEntry, MmapTable};
 use crate::ndops;
 use crate::value::{Kind, NdArray, Order, Value};
 
@@ -280,14 +281,50 @@ struct BjWriter<'a> {
     o: &'a WriteOptions,
     cur: Vec<u8>,
     big: bool,
+    /// Where the written value starts in `cur`: the locators count from it
+    /// (C++ `BjWriter::origin`).
+    origin: usize,
+    /// Container nesting (C++ `BjWriter::level`; the locators are recorded at
+    /// the levels the document is read at).
+    level: usize,
+    /// The path of the top-level member or root-list container being written
+    /// (C++ `BjWriter::member`).
+    member: String,
+    /// Collect the JSON-Mmap locators of the written value (C++
+    /// `WriteOptions::locate`).
+    loc: Option<&'a mut MmapTable>,
 }
 
 impl<'a> BjWriter<'a> {
-    fn new(o: &'a WriteOptions, cur: Vec<u8>) -> BjWriter<'a> {
+    fn new(o: &'a WriteOptions, cur: Vec<u8>, loc: Option<&'a mut MmapTable>) -> BjWriter<'a> {
         // UBJSON is big-endian on every target jdai-rs runs on; the C++ writer
         // asks the host, which is little-endian here, so swap is the same test
         let big = o.ubjson;
-        BjWriter { o, cur, big }
+        let origin = cur.len();
+        let member = String::new();
+        BjWriter {
+            o,
+            cur,
+            big,
+            origin,
+            level: 0,
+            member,
+            loc,
+        }
+    }
+
+    /// A locator from `cur[a]` to `cur[b]` (C++ `BjWriter::locate`).
+    fn locate(&mut self, path: &str, a: usize, b: usize) {
+        if let Some(loc) = self.loc.as_mut() {
+            loc.entries.push(MmapEntry {
+                path: path.to_string(),
+                start: (a - self.origin) as u64 + 1,
+                length: (b - a) as u64,
+                before: 0,
+                after: 0,
+                fields: 4,
+            });
+        }
     }
 
     fn put(&mut self, c: u8) {
@@ -1216,12 +1253,29 @@ impl<'a> BjWriter<'a> {
         }
 
         self.put(b'[');
+        self.level += 1;
 
-        for it in items {
+        for (k, it) in items.iter().enumerate() {
             self.pad(self.payload_header(it));
-            self.any(it)?;
+
+            if self.loc.is_some()
+                && self.level == 1
+                && (it.is_array() || it.is_object() || it.is_ndarray())
+            {
+                // the containers in a root list: each one located (records,
+                // rows; not single numbers)
+                let member = mmap::mmap_item("$", k as u64);
+                self.member = member.clone();
+                let a = self.cur.len();
+                self.any(it)?;
+                let b = self.cur.len();
+                self.locate(&member, a, b);
+            } else {
+                self.any(it)?;
+            }
         }
 
+        self.level -= 1;
         self.put(b']');
         Ok(())
     }
@@ -1251,6 +1305,7 @@ impl<'a> BjWriter<'a> {
         }
 
         self.put(b'{');
+        self.level += 1;
 
         for (k, val) in members {
             if self.o.align > 1 && aligned_member(k) {
@@ -1261,9 +1316,34 @@ impl<'a> BjWriter<'a> {
             }
 
             self.key(k);
-            self.any(val)?;
+
+            if self.loc.is_some() && (self.level == 1 || (self.level == 2 && mmap::payload_key(k)))
+            {
+                let path = if self.level == 1 {
+                    mmap::mmap_member("$", k)
+                } else {
+                    mmap::mmap_member(&self.member, k)
+                };
+                let a = self.cur.len();
+
+                if self.level == 1 {
+                    self.member = path.clone();
+                }
+
+                self.any(val)?;
+                let b = self.cur.len();
+
+                // a payload member deeper down is located only when large
+                // enough to be worth reading alone
+                if self.level == 1 || b as u64 - a as u64 >= mmap::PAYLOAD_LOCATOR_MIN {
+                    self.locate(&path, a, b);
+                }
+            } else {
+                self.any(val)?;
+            }
         }
 
+        self.level -= 1;
         self.put(b'}');
         Ok(())
     }
@@ -1562,7 +1642,7 @@ pub fn soa_eligible(v: &Value, o: &WriteOptions) -> bool {
         return false;
     }
 
-    let mut w = BjWriter::new(o, Vec::new());
+    let mut w = BjWriter::new(o, Vec::new(), None);
     w.soa(v)
 }
 
@@ -1584,11 +1664,34 @@ pub fn dump(v: &Value, o: &WriteOptions) -> Result<Vec<u8>> {
 ///
 /// As [`dump`]; `out` is left unchanged when the write fails.
 pub fn dump_to(v: &Value, out: &mut Vec<u8>, o: &WriteOptions) -> Result<()> {
-    let mut w = BjWriter::new(o, Vec::new());
+    let mut w = BjWriter::new(o, Vec::new(), None);
     w.pad(w.payload_header(v));
     w.any(v)?;
     out.extend_from_slice(&w.cur);
     Ok(())
+}
+
+/// The bytes and the JSON-Mmap locators of a value (C++ `dump_bjdata` with
+/// `WriteOptions::locate`): the document itself, every member of the top
+/// level, every container of a root list, and the payload members of those
+/// containers when large enough to be worth reading alone.
+///
+/// # Errors
+///
+/// As [`dump`].
+pub fn dump_located(v: &Value, o: &WriteOptions) -> Result<(Vec<u8>, MmapTable)> {
+    let mut loc = MmapTable::default();
+    let cur = {
+        let mut w = BjWriter::new(o, Vec::new(), Some(&mut loc));
+        w.pad(w.payload_header(v));
+        let a = w.cur.len();
+        w.any(v)?;
+        let b = w.cur.len();
+        w.locate("$", a, b);
+        w.cur
+    }; // the writer ends here, and with it the borrow of the table
+
+    Ok((cur, loc))
 }
 
 #[cfg(test)]

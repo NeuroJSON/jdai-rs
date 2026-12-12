@@ -13,6 +13,7 @@
 
 use crate::dtype::DType;
 use crate::error::{Error, Result};
+use crate::mmap::{self, MmapEntry, MmapTable};
 use crate::ryu;
 use crate::value::{NdArray, Order, Value};
 
@@ -716,9 +717,49 @@ pub fn parse_one_at(
 struct Writer<'a> {
     o: &'a JsonWriteOptions,
     out: String,
+    /// Where the written value starts in `out`: the locators count from it
+    /// (C++ `JsonWriter::origin`).
+    origin: usize,
+    /// The path of the top-level member or root-list container being written
+    /// (C++ `JsonWriter::member`).
+    member: String,
+    /// Collect the JSON-Mmap locators of the written value (C++
+    /// `JsonWriteOptions::locate`).
+    loc: Option<&'a mut MmapTable>,
 }
 
 impl<'a> Writer<'a> {
+    fn new(o: &'a JsonWriteOptions, loc: Option<&'a mut MmapTable>) -> Writer<'a> {
+        let origin = 0;
+        let member = if loc.is_some() {
+            "$".to_string()
+        } else {
+            String::new()
+        };
+        Writer {
+            o,
+            out: String::new(),
+            origin,
+            member,
+            loc,
+        }
+    }
+
+    /// A locator from `out[a]` to `out[b]` (the white space around it is
+    /// measured once the write is done; C++ `JsonWriter::locate`).
+    fn locate(&mut self, path: &str, a: usize, b: usize) {
+        if let Some(loc) = self.loc.as_mut() {
+            loc.entries.push(MmapEntry {
+                path: path.to_string(),
+                start: (a - self.origin) as u64 + 1,
+                length: (b - a) as u64,
+                before: 0,
+                after: 0,
+                fields: 4,
+            });
+        }
+    }
+
     fn newline(&mut self, level: usize) {
         if self.o.indent.is_empty() {
             return;
@@ -972,7 +1013,22 @@ impl<'a> Writer<'a> {
                     }
 
                     self.newline(level + 1);
-                    self.any(it, level + 1)?;
+
+                    if self.loc.is_some()
+                        && level == 0
+                        && (it.is_array() || it.is_object() || it.is_ndarray())
+                    {
+                        // the containers in a root list: each one located
+                        // (records, rows; not single numbers)
+                        let member = mmap::mmap_item("$", k as u64);
+                        self.member = member.clone();
+                        let a = self.out.len();
+                        self.any(it, level + 1)?;
+                        let b = self.out.len();
+                        self.locate(&member, a, b);
+                    } else {
+                        self.any(it, level + 1)?;
+                    }
                 }
 
                 if !items.is_empty() {
@@ -997,7 +1053,30 @@ impl<'a> Writer<'a> {
                         self.out.push(' ');
                     }
 
-                    self.any(val, level + 1)?;
+                    if self.loc.is_some() && (level == 0 || (level == 1 && mmap::payload_key(key)))
+                    {
+                        let path = if level == 0 {
+                            mmap::mmap_member("$", key)
+                        } else {
+                            mmap::mmap_member(&self.member, key)
+                        };
+                        let a = self.out.len();
+
+                        if level == 0 {
+                            self.member = path.clone();
+                        }
+
+                        self.any(val, level + 1)?;
+                        let b = self.out.len();
+
+                        // a payload member deeper down is located only when
+                        // large enough to be worth reading alone
+                        if level == 0 || (b - a) as u64 >= mmap::PAYLOAD_LOCATOR_MIN {
+                            self.locate(&path, a, b);
+                        }
+                    } else {
+                        self.any(val, level + 1)?;
+                    }
                 }
 
                 if !members.is_empty() {
@@ -1025,10 +1104,7 @@ impl<'a> Writer<'a> {
 /// [`Error::Malformed`] for an N-D array or an extension, which have no JSON
 /// form of their own.
 pub fn dump(v: &Value, o: &JsonWriteOptions) -> Result<String> {
-    let mut w = Writer {
-        o,
-        out: String::new(),
-    };
+    let mut w = Writer::new(o, None);
     w.any(v, 0)?;
 
     if o.final_newline {
@@ -1036,6 +1112,52 @@ pub fn dump(v: &Value, o: &JsonWriteOptions) -> Result<String> {
     }
 
     Ok(w.out)
+}
+
+/// The JSON text of a value and its JSON-Mmap locators (C++ `dump_json` with
+/// `JsonWriteOptions::locate`): the document itself, every member of the top
+/// level, every container of a root list, and the payload members of those
+/// containers when large enough to be worth reading alone.
+///
+/// # Errors
+///
+/// As [`dump`].
+pub fn dump_located(v: &Value, o: &JsonWriteOptions) -> Result<(String, MmapTable)> {
+    let mut loc = MmapTable::default();
+    let mut out = {
+        let mut w = Writer::new(o, Some(&mut loc));
+        let a = w.out.len();
+        w.any(v, 0)?;
+        w.locate("$", a, w.out.len());
+        w.out
+    }; // the writer ends here, and with it the borrow of the table
+
+    // the white space around each value: room an in-place update may use
+    let bytes = out.as_bytes();
+
+    for e in &mut loc.entries {
+        let s = e.start as usize;
+        let t = s + e.length as usize;
+        let mut b = 0usize;
+        let mut f = 0usize;
+
+        while s - b > 0 && is_ws(bytes[s - b - 1]) {
+            b += 1;
+        }
+
+        while t + f < bytes.len() && is_ws(bytes[t + f]) {
+            f += 1;
+        }
+
+        e.before = b as u64;
+        e.after = f as u64;
+    }
+
+    if o.final_newline {
+        out.push('\n');
+    }
+
+    Ok((out, loc))
 }
 
 #[cfg(test)]

@@ -471,7 +471,17 @@ pub fn table_for_document(loc: &MmapTable, docsize: u64, align: usize) -> Result
 /// The table of a document of `docsize` bytes laid out with locators `loc`:
 /// the whole file's size (table, separators extra, document) in
 /// ReferenceFileBytes. C++ `api.cpp`'s `table_for`.
-fn table_for(loc: &MmapTable, docsize: u64, j: bool, extra: u64, shift: u64) -> Result<Vec<u8>> {
+///
+/// # Errors
+///
+/// As [`table_bytes`].
+pub fn table_for(
+    loc: &MmapTable,
+    docsize: u64,
+    j: bool,
+    extra: u64,
+    shift: u64,
+) -> Result<Vec<u8>> {
     let mut t = MmapTable::default();
     t.meta
         .push(("MmapVersion".to_string(), Value::string("0.5")));
