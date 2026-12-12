@@ -1,0 +1,15 @@
+[package]
+name = "jdai-bench"
+description = "Save/load benchmark of jdai-rs, byte-compatible with the C++ bench_jdai harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "jdai-bench"
+path = "src/main.rs"
+
+[dependencies]
+jdai = { workspace = true }

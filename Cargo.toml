@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/jdai", "crates/jdai-codecs", "crates/jdai-mmap", "crates/jdaiconv"]
+members = [
+    "crates/jdai",
+    "crates/jdai-codecs",
+    "crates/jdai-mmap",
+    "crates/jdaiconv",
+    "crates/jdai-bench",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +19,7 @@ repository = "https://github.com/NeuroJSON/jdai-rs"
 jdai = { path = "crates/jdai", version = "0.1.0" }
 jdai-codecs = { path = "crates/jdai-codecs", version = "0.1.0" }
 jdai-mmap = { path = "crates/jdai-mmap", version = "0.1.0" }
+jdai-bench = { path = "crates/jdai-bench", version = "0.1.0" }
 
 [profile.release]
 opt-level = 3
