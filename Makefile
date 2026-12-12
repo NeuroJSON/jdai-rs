@@ -1,0 +1,42 @@
+# Copyright (c) 2026 Qianqian Fang. All rights reserved.
+# Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
+
+# jdai-rs is built with Cargo (see README.md); this Makefile only formats and
+# checks the sources, as the jdi Makefile does for the C++ side:
+#   make pretty    cargo fmt --all, in place — run it before every commit
+#   make check     the quality gate: fmt --check, clippy -D warnings, tests
+# The CI's format job runs `make pretty` and fails when it changes anything.
+#
+# The toolchain: cargo needs the rustfmt and clippy components. The system
+# cargo here was built without them, and the home directory is read-only, so
+# rustup cannot add them; the workspace toolchain under TOOLCHAIN_HOME has
+# them and is used when the plain cargo has no fmt. Point TOOLCHAIN_HOME at
+# another toolchain root (a directory with rustup/ and cargo-home/), or set
+# RUSTUP_HOME and CARGO_HOME in the environment and put its bin on PATH.
+
+SYSTEM_HAS_FMT := $(shell cargo fmt --version >/dev/null 2>&1 && echo yes)
+TOOLCHAIN_HOME ?= /drives/bixi1/users/fangq/scratchpad/claude-6000/jdai-rs-scratch
+
+ifneq ($(SYSTEM_HAS_FMT),yes)
+  ifneq ($(wildcard $(TOOLCHAIN_HOME)/cargo-home/bin/cargo),)
+    export RUSTUP_HOME := $(TOOLCHAIN_HOME)/rustup
+    export CARGO_HOME := $(TOOLCHAIN_HOME)/cargo-home
+    export PATH := $(TOOLCHAIN_HOME)/cargo-home/bin:$(PATH)
+  endif
+endif
+
+.PHONY: pretty check fmt clippy test
+
+pretty:
+	cargo fmt --all
+
+fmt:
+	cargo fmt --all -- --check
+
+clippy:
+	cargo clippy --all-targets -- -D warnings
+
+test:
+	cargo test --workspace
+
+check: fmt clippy test
