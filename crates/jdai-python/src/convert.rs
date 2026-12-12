@@ -398,7 +398,7 @@ fn from_py(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult<Valu
     // scalar is no ndarray, so anything with __array__ (a numpy scalar, a
     // PyTorch/JAX/CuPy tensor on the host, ...) goes through asarray here too.
     if let Ok(arr) = ob.downcast::<numpy::PyUntypedArray>() {
-        return ndarray_to_value(arr);
+        return ndarray_to_value(arr, py, depth);
     }
 
     if ob.hasattr("__array__")? {
@@ -407,16 +407,19 @@ fn from_py(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult<Valu
         let arr = asarray.call1((ob,))?;
 
         if let Ok(arr) = arr.downcast::<numpy::PyUntypedArray>() {
-            return ndarray_to_value(arr);
+            return ndarray_to_value(arr, py, depth);
         }
     }
 
-    // int / float (a bool was handled above; PyInt covers int and its subclasses)
+    // int / float (a bool was handled above; PyInt covers int and its subclasses).
+    // The float is a PyFloat downcast, not an extract::<f64>: a Decimal converts
+    // to an f64, and that would turn it into a float before the Decimal check
+    // below could keep it as the bignum text it is.
     if let Ok(i) = ob.downcast::<pyo3::types::PyInt>() {
         return int_to_value(i);
     }
-    if let Ok(f) = ob.extract::<f64>() {
-        return Ok(Value::number(DType::Double, f));
+    if let Ok(f) = ob.downcast::<pyo3::types::PyFloat>() {
+        return Ok(Value::number(DType::Double, f.extract::<f64>()?));
     }
 
     // list / tuple
@@ -546,12 +549,30 @@ fn int_to_value(i: &Bound<'_, pyo3::types::PyInt>) -> PyResult<Value> {
 /// A numpy array as a jdai N-D array: its dtype maps to an element type, its
 /// shape to the dims, and — when it is C- or F-contiguous — its bytes are used
 /// in place; any other strides are copied into row-major order. A 0-d array
-/// becomes the scalar it holds (or a one-element array when complex).
-fn ndarray_to_value(arr: &Bound<'_, numpy::PyUntypedArray>) -> PyResult<Value> {
+/// becomes the scalar it holds (or a one-element array when complex). An array
+/// of text, objects or byte strings — no element type jdai has — becomes the
+/// list of its elements, as the C++ binding does.
+fn ndarray_to_value(
+    arr: &Bound<'_, numpy::PyUntypedArray>,
+    py: Python<'_>,
+    depth: usize,
+) -> PyResult<Value> {
     let shape = arr.shape();
     let strides = arr.strides();
     let descr = arr.dtype();
     let (kind, itemsize) = (descr.kind(), descr.itemsize());
+
+    // not a numeric kind (unicode 'U', object 'O', byte string 'S', void 'V'):
+    // the list it holds, element by element
+    if !matches!(kind, b'b' | b'i' | b'u' | b'f' | b'c' | b'h') {
+        if let Ok(tolist) = arr.getattr("tolist") {
+            let l = tolist.call0()?;
+
+            if let Ok(list) = l.downcast::<pyo3::types::PyList>() {
+                return from_py(list.as_any(), py, depth + 1);
+            }
+        }
+    }
 
     let (dtype, complex) = jdai_dtype(kind, itemsize).ok_or_else(|| {
         pyo3::exceptions::PyTypeError::new_err(format!(
