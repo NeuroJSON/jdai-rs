@@ -901,6 +901,18 @@ pub fn load(path: &str, o: &LoadOptions) -> Result<Value> {
 /// outlives the file handle. Only BJData and UBJSON have typed arrays; a JSON
 /// file's document reads as [`load`] does.
 ///
+/// # The views alias the file
+///
+/// As C++'s zero-copy load does, the returned arrays are views into the mapped
+/// file, so they mirror it: if the file changes while a view is alive — an
+/// [`update`] or [`save`] to the same path, or another process writing it — the
+/// array's bytes change with it, and truncating or removing the file under a
+/// live mapping can fault on access. The caller must not modify the file while
+/// a zero-copy view of it is alive. This is the contract C++'s mapping carries;
+/// the port keeps it rather than adding a lock, a copy or a refusal to hide it,
+/// so the behaviour matches the C++ jdai library exactly. Use [`load`] (which
+/// copies) when the file may change underneath.
+///
 /// # Errors
 ///
 /// [`Error::Io`](crate::error::Error) when the file cannot be opened or
