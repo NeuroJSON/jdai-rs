@@ -302,40 +302,52 @@ struct StackShortest {
 /// `[-]D[.DDDD]e[+-]XX`) into a stack buffer, with the place value of the first
 /// significant digit. A double needs at most 17 of them.
 fn parse_into(s: &str, digits: &mut [u8; 24]) -> StackShortest {
-    let (mantissa, exp) = match s.find(['e', 'E']) {
-        Some(i) => (&s[..i], &s[i + 1..]),
-        None => (s, ""),
-    };
-
-    let neg = mantissa.starts_with('-');
-    let mantissa = if neg { &mantissa[1..] } else { mantissa };
-    let (int, frac) = match mantissa.find('.') {
-        Some(i) => (&mantissa[..i], &mantissa[i + 1..]),
-        None => (mantissa, ""),
-    };
-
+    // one pass over the bytes (str searches, trims and an integer parse per
+    // number cost more than formatting it): the sign, the digits of the
+    // mantissa, how many stand before the point, then the exponent
+    let b = s.as_bytes();
+    let neg = b.first() == Some(&b'-');
+    let mut i = usize::from(neg);
     let mut nd = 0usize;
-    let push = |b: u8, digits: &mut [u8; 24], nd: &mut usize| {
-        if b.is_ascii_digit() && *nd < digits.len() {
-            digits[*nd] = b;
-            *nd += 1;
+    let mut int_digits = 0i32;
+    let mut point = false;
+
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_digit() {
+            if nd < digits.len() {
+                digits[nd] = c;
+                nd += 1;
+            }
+            if !point {
+                int_digits += 1;
+            }
+        } else if c == b'.' {
+            point = true;
+        } else if c == b'e' || c == b'E' {
+            break;
         }
-    };
-    for b in int.bytes() {
-        push(b, digits, &mut nd);
-    }
-    for b in frac.bytes() {
-        push(b, digits, &mut nd);
+        i += 1;
     }
 
-    let mut e10 = if exp.is_empty() {
-        int.bytes().filter(|b| b.is_ascii_digit()).count() as i32 - 1
+    let mut e10 = if i >= b.len() {
+        int_digits - 1
     } else {
         // the exponent of the first digit, as written; for ryu's and Rust's
         // exponential form the mantissa has one digit before the point, so this
         // is that digit's place value (C++ `shortest`'s `atoi(q + 1)`)
-        let v: i32 = exp.trim_start_matches(['+', '-']).parse().unwrap_or(0);
-        if exp.trim_start_matches('+').starts_with('-') {
+        i += 1;
+        let mut minus = false;
+        while i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            minus = b[i] == b'-';
+            i += 1;
+        }
+        let mut v = 0i32;
+        while i < b.len() && b[i].is_ascii_digit() {
+            v = v.saturating_mul(10).saturating_add((b[i] - b'0') as i32);
+            i += 1;
+        }
+        if minus {
             -v
         } else {
             v
