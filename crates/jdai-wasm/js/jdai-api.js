@@ -430,13 +430,40 @@ async function chunkedArray(wasm, r, locators, base, path, co) {
 
         const got = await r.readMany(ranges);
         stats.ranges += ranges.length;
+
+        // the tiles this fetch brings, each with its coded bytes
+        const tiles = [];
         got.forEach((buf, g) => {
             stats.fetched += buf.length;
             for (const c of members[g]) {
                 const at = z0 + index[c] - ranges[g][0];
-                remember(c, decode(c, buf.subarray(at, at + index[c + 1] - index[c])));
+                tiles.push({ c: c, b: buf.subarray(at, at + index[c + 1] - index[c]) });
             }
         });
+
+        if (co.pool) {
+            // decode the coded tiles in the worker pool, a constant here (its value
+            // is a number, read from the member's own bytes); the pool takes each
+            // tile's buffer, so the tiles must not share one after this
+            const pool = co.pool;
+            await Promise.all(
+                tiles.map(async (t) => {
+                    const [, ext] = origin(t.c);
+                    const numel = ext.reduce((x, y) => x * y, 1);
+                    stats.tiles++;
+                    if (t.b[0] !== 0x5b) {
+                        stats.constants++;
+                        remember(t.c, { value: Number(wasm.load(t.b, { format: 'bjdata', decode: false })) });
+                        return;
+                    }
+                    const out = await pool.decode(t.b, method, dtype, shuffle, numel);
+                    remember(t.c, { data: new Ctor(out.data, 0, numel) });
+                }),
+            );
+            return;
+        }
+
+        tiles.forEach((t) => remember(t.c, decode(t.c, t.b)));
     };
 
     // [lo, hi) as an N-D array (row-major, extent hi - lo)
@@ -517,11 +544,224 @@ async function chunkedArray(wasm, r, locators, base, path, co) {
     };
 }
 
+// ---- a pool of workers that decode chunks in parallel ----
+
+/** The code each worker runs (as a string: a Blob in browsers, eval in Node.js
+ *  worker_threads). It loads its own copy of the wasm-bindgen module and decodes
+ *  the chunks it is sent with chunk_decode, posting each result back. The module
+ *  is whatever `script` resolves to: the nodejs-target glue in Node.js (needed
+ *  synchronously on require), or a script that leaves the module on self in a
+ *  browser. */
+function poolWorker(node, script) {
+    let post, factory;
+
+    if (node) {
+        const wt = require('worker_threads');
+        post = (m, t) => wt.parentPort.postMessage(m, t);
+        wt.parentPort.on('message', (m) => handle(m));
+        factory = require(script);
+    } else {
+        post = (m, t) => self.postMessage(m, t);
+        self.onmessage = (e) => handle(e.data);
+        importScripts(script);
+        factory = self.jdai_wasm || self.module || self;
+    }
+
+    // the nodejs target is usable as soon as it is required; a web-target module
+    // whose default export is an init() that loads the .wasm is awaited first
+    const ready =
+        factory && typeof factory.default === 'function'
+            ? factory.default().then(() => factory)
+            : Promise.resolve(factory);
+    ready.then(
+        () => post({ ready: true }),
+        (e) => post({ ready: false, error: String((e && e.message) || e) }),
+    );
+
+    const now = typeof performance !== 'undefined' ? () => performance.now() : () => Date.now();
+
+    async function handle(m) {
+        const M = await ready;
+        try {
+            const t = now();
+            const out = M.chunk_decode(new Uint8Array(m.bytes), m.method, m.dtype, m.shuffle, m.numel);
+            // a clean, transferable copy of the result (chunk_decode hands back a
+            // view over the module's linear memory)
+            const buf = out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+            post({ id: m.id, data: buf, ms: now() - t }, [buf]);
+        } catch (e) {
+            post({ id: m.id, error: String((e && e.message) || e) });
+        }
+    }
+}
+
+/**
+ * A pool of workers that decode the chunks of chunked arrays in parallel, each
+ * with its own copy of the WebAssembly module: pass it to chunked(path,
+ * { pool }). opts:
+ *   script     the module's .js (a URL in browsers, a path in Node.js); default:
+ *              the nodejs-target jdai_wasm.js next to this file in Node.js
+ *   workers    how many (default: the cores, at most 8)
+ * close() ends the workers.
+ */
+async function pool(opts) {
+    opts = opts || {};
+    const node =
+        typeof window === 'undefined' &&
+        typeof process === 'object' &&
+        !!(process.versions && process.versions.node) &&
+        typeof importScripts === 'undefined';
+
+    // this file is an ES module, so there is no require() here; the node-only
+    // pieces (the core count, the module's directory, the Worker) are imported
+    // when — and only when — running under Node.js, leaving a browser bundle
+    // without them. (The worker's own code is a string evaluated in a CommonJS
+    // context, where require is available to it.)
+    let Worker = null,
+        cores;
+    if (node) {
+        const [os, wt] = await Promise.all([import('os'), import('worker_threads')]);
+        cores = os.cpus().length;
+        Worker = wt.Worker;
+    } else {
+        cores = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
+    }
+    const n = Math.max(1, opts.workers || Math.min(8, cores));
+    let script = opts.script;
+
+    if (node) {
+        const path = await import('path');
+        if (script) {
+            script = path.resolve(script);
+        } else {
+            const url = await import('url');
+            const dir = path.dirname(url.fileURLToPath(import.meta.url));
+            script = path.join(dir, 'jdai_wasm.js');
+        }
+    } else if (!script) {
+        throw new Error("jdai.pool: give the URL of the module's .js (opts.script)");
+    }
+
+    const src =
+        '(' + poolWorker.toString() + ')(' + JSON.stringify(node) + ',' + JSON.stringify(script) + ');';
+    const workers = [],
+        busy = [],
+        jobs = new Map(); // jobs: id -> { resolve, reject, worker }
+    const dead = [];
+    let next = 1,
+        url = null,
+        closed = false;
+
+    if (!node) {
+        url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+    }
+
+    const started = [];
+
+    // a worker that stops: its jobs fail, and the others take the next ones
+    const lost = (k, why) => {
+        dead[k] = true;
+        for (const [id, job] of jobs) {
+            if (job.worker === k) {
+                jobs.delete(id);
+                job.reject(new Error('jdai.pool: a worker stopped (' + why + ')'));
+            }
+        }
+    };
+
+    for (let k = 0; k < n; k++) {
+        const w = node ? new Worker(src, { eval: true }) : new Worker(url);
+        dead.push(false);
+        const on = (m) => {
+            if (m.ready !== undefined) return;
+            const job = jobs.get(m.id);
+            busy[k]--;
+            if (!job) return;
+            jobs.delete(m.id);
+            if (m.error) job.reject(new Error(m.error));
+            else job.resolve(m);
+        };
+        started.push(
+            new Promise((resolve, reject) => {
+                const first = (m) => {
+                    if (m.ready === undefined) return;
+                    m.ready ? resolve() : reject(new Error('jdai.pool: ' + m.error));
+                };
+                if (node) {
+                    w.on('message', first);
+                    w.on('message', on);
+                    w.on('error', (e) => {
+                        reject(e);
+                        lost(k, e.message);
+                    });
+                    w.on('exit', (code) => lost(k, 'exit ' + code));
+                } else {
+                    w.addEventListener('message', (e) => {
+                        first(e.data);
+                        on(e.data);
+                    });
+                    w.addEventListener('error', (e) => {
+                        const msg = e.message || 'a worker failed';
+                        reject(new Error('jdai.pool: ' + msg));
+                        lost(k, msg);
+                    });
+                }
+            }),
+        );
+        workers.push(w);
+        busy.push(0);
+    }
+
+    try {
+        await Promise.all(started);
+    } catch (e) {
+        workers.forEach((w) => w.terminate());
+        throw e;
+    } finally {
+        if (url) URL.revokeObjectURL(url);
+    }
+
+    return {
+        size: n,
+        /** Decode one coded chunk (its BJData bytes, which are taken: their buffer
+         *  is transferred to the worker and back). */
+        decode: (bytes, method, dtype, shuffle, numel) =>
+            new Promise((resolve, reject) => {
+                let k = -1;
+                for (let j = 0; j < n; j++) {
+                    if (!dead[j] && (k < 0 || busy[j] < busy[k])) k = j;
+                }
+                if (closed || k < 0) {
+                    reject(new Error(closed ? 'jdai.pool: closed' : 'jdai.pool: no worker left'));
+                    return;
+                }
+                const id = next++;
+                jobs.set(id, { resolve: resolve, reject: reject, worker: k });
+                busy[k]++;
+                const buf =
+                    bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+                        ? bytes.buffer
+                        : bytes.slice().buffer;
+                workers[k].postMessage(
+                    { id: id, bytes: buf, method: method, dtype: dtype, shuffle: shuffle, numel: numel },
+                    [buf],
+                );
+            }),
+        close: () => {
+            closed = true;
+            workers.forEach((w) => w.terminate());
+            for (const job of jobs.values()) job.reject(new Error('jdai.pool: closed'));
+            jobs.clear();
+        },
+    };
+}
+
 /** The jdai JavaScript API over a loaded wasm-bindgen module: its functions,
  *  plus open() for partial reads through a JSON-Mmap table. */
 export function api(wasm) {
     return {
         NDArray,
+        pool,
         version: () => wasm.version(),
         /** The thread count; a number sets it. */
         threads: (n) => (n === undefined ? wasm.threads() : (wasm.set_threads(n), wasm.threads())),
@@ -548,5 +788,5 @@ export function api(wasm) {
     };
 }
 
-export { NDArray };
+export { NDArray, pool };
 export default api;

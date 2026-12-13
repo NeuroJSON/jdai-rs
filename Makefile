@@ -25,7 +25,7 @@ ifneq ($(SYSTEM_HAS_FMT),yes)
   endif
 endif
 
-.PHONY: pretty check fmt clippy test
+.PHONY: pretty check fmt clippy test wasm-test
 
 pretty:
 	cargo fmt --all
@@ -38,5 +38,12 @@ clippy:
 
 test:
 	cargo test --workspace
+
+# the worker pool's tests (crates/jdai-wasm/js/test/pool.mjs): the pool's job
+# dispatch, buffer transfer, error and close paths, against a stand-in module so
+# they run on any Node.js. The wasm-bindgen module itself needs Node 14+, so its
+# decode is covered by the Rust side's tests, not here.
+wasm-test:
+	node crates/jdai-wasm/js/test/pool.mjs
 
 check: fmt clippy test
