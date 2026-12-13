@@ -19,6 +19,7 @@ mod convert;
 mod options;
 mod regions;
 
+use ::jdai::bjwrite::SoA;
 use pyo3::prelude::*;
 
 // A jdai error, as the C++ binding's `JdaiError`: a `ValueError` subclass, so
@@ -229,7 +230,7 @@ fn loads(
 /// codec name, or a list of them. See the C++ binding's `save` for the rest.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (obj, path, format="auto", encode=true, compression=None, level=0, compress_min=300, annotate=false, shuffle=None, chunks=None, indent=None, float_digits=0, nonfinite="jdata", soa=None, soa_threshold=0.5, compact=false, mmap=None, r#enum=true, align=0))]
+#[pyo3(signature = (obj, path, format="auto", encode=true, compression=None, level=0, compress_min=300, annotate=false, shuffle=None, chunks=None, indent=None, float_digits=0, nonfinite="jdata", soa=SoA::Column, soa_threshold=0.5, compact=false, mmap=None, r#enum=true, align=0))]
 fn save(
     obj: &Bound<'_, PyAny>,
     path: &Bound<'_, PyAny>,
@@ -244,7 +245,7 @@ fn save(
     indent: Option<&Bound<'_, PyAny>>,
     float_digits: i32,
     nonfinite: &str,
-    soa: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = "options::soa_arg")] soa: SoA,
     soa_threshold: f64,
     compact: bool,
     mmap: Option<&Bound<'_, PyAny>>,
@@ -319,7 +320,7 @@ fn save(
 /// str). Options as for [`save`].
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (obj, format="bjdata", encode=true, compression=None, level=0, compress_min=300, annotate=false, shuffle=None, chunks=None, indent=None, float_digits=0, nonfinite="jdata", soa=None, soa_threshold=0.5, compact=false, mmap=None, r#enum=true, align=0))]
+#[pyo3(signature = (obj, format="bjdata", encode=true, compression=None, level=0, compress_min=300, annotate=false, shuffle=None, chunks=None, indent=None, float_digits=0, nonfinite="jdata", soa=SoA::Column, soa_threshold=0.5, compact=false, mmap=None, r#enum=true, align=0))]
 fn dumps(
     obj: &Bound<'_, PyAny>,
     format: &str,
@@ -333,7 +334,7 @@ fn dumps(
     indent: Option<&Bound<'_, PyAny>>,
     float_digits: i32,
     nonfinite: &str,
-    soa: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = "options::soa_arg")] soa: SoA,
     soa_threshold: f64,
     compact: bool,
     mmap: Option<&Bound<'_, PyAny>>,
@@ -417,7 +418,7 @@ fn encode(
         None,
         0,
         "jdata",
-        None,
+        SoA::Column,
         0.5,
         false,
         None,
@@ -448,7 +449,7 @@ fn decode(obj: &Bound<'_, PyAny>, order: &str, py: Python<'_>) -> PyResult<PyObj
 /// data (0: never).
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
-#[pyo3(signature = (path, key, obj, format="auto", encode=true, compression=None, level=0, compress_min=300, annotate=false, shuffle=None, chunks=None, indent=None, float_digits=0, nonfinite="jdata", soa=None, soa_threshold=0.5, compact=false, mmap=None, r#enum=true, align=0, repack=0.0))]
+#[pyo3(signature = (path, key, obj, format="auto", encode=true, compression=None, level=0, compress_min=300, annotate=false, shuffle=None, chunks=None, indent=None, float_digits=0, nonfinite="jdata", soa=SoA::Column, soa_threshold=0.5, compact=false, mmap=None, r#enum=true, align=0, repack=0.0))]
 fn update(
     path: &Bound<'_, PyAny>,
     key: &str,
@@ -464,7 +465,7 @@ fn update(
     indent: Option<&Bound<'_, PyAny>>,
     float_digits: i32,
     nonfinite: &str,
-    soa: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = "options::soa_arg")] soa: SoA,
     soa_threshold: f64,
     compact: bool,
     mmap: Option<&Bound<'_, PyAny>>,

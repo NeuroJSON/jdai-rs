@@ -230,13 +230,17 @@ fn chunks_arg(chunks: Option<&Bound<'_, PyAny>>, o: &mut SaveOptions) -> PyResul
 }
 
 /// The `soa` argument (None or False: off, True or 'col': columns, 'row': rows)
-/// as [`SoA`]. jdai's C++ default is 'col'; a Python `None` here (the argument
-/// omitted, which PyO3 cannot tell from an explicit `None`) therefore means
-/// columns, as the C++ default does.
-fn soa_arg(soa: Option<&Bound<'_, PyAny>>) -> PyResult<SoA> {
-    let Some(soa) = soa else {
-        return Ok(SoA::Column);
-    };
+/// as [`SoA`], the extractor of the argument in `save` / `dumps` / `update`.
+///
+/// The argument's default is the Rust expression `SoA::Column` (what the C++
+/// binding's `py::arg("soa") = "col"` default means), and an explicit `None`
+/// reaches this extractor as the Python `None` object, so "omitted" and
+/// "explicitly None" stay distinguishable — which an `Option` parameter cannot
+/// express, PyO3 handing both the same `None`.
+pub fn soa_arg(soa: &Bound<'_, PyAny>) -> PyResult<SoA> {
+    if soa.is_none() {
+        return Ok(SoA::Off);
+    }
 
     if let Ok(b) = soa.downcast::<PyBool>() {
         return Ok(if b.is_true() { SoA::Column } else { SoA::Off });
@@ -264,7 +268,7 @@ pub fn save_options(
     indent: Option<&Bound<'_, PyAny>>,
     float_digits: i32,
     nonfinite: &str,
-    soa: Option<&Bound<'_, PyAny>>,
+    soa: SoA,
     soa_threshold: f64,
     compact: bool,
     mmap: Option<&Bound<'_, PyAny>>,
@@ -309,7 +313,7 @@ pub fn save_options(
             ))
         }
     };
-    o.binary.soa = soa_arg(soa)?;
+    o.binary.soa = soa;
     o.binary.soa_threshold = soa_threshold;
     o.binary.compact = compact;
     o.binary.typed_list_min = 0; // a list stays a list (numpy arrays are the typed ones)
