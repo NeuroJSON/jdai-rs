@@ -882,7 +882,7 @@ pub unsafe extern "C" fn jdai_new_ndarray(
             slice::from_raw_parts(dims, ndim)
         };
         let mut a = NdArray::make(dt, dims_slice, order_from_c(order), complex != 0)?;
-        let n = a.numel() * dt.size();
+        let n = a.nbytes(); // both halves of a complex array
         if !data.is_null() && n > 0 {
             a.bytes_mut()[..n].copy_from_slice(slice::from_raw_parts(data, n));
         }
@@ -1390,3 +1390,27 @@ pub static JData: jdai_api = jdai_api {
     compress: Some(jdai_compress),
     decompress: Some(jdai_decompress),
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A complex array made through the C ABI keeps every element: the bytes
+    /// copied are numel x 2 x the element size, not half of them.
+    #[test]
+    fn a_complex_ndarray_copies_both_halves() {
+        let z: Vec<f64> = (0..24).map(|i| i as f64 + 1.0).collect();
+        let dims = [3u64, 4];
+        let t = (0..32).find(|&t| dtype_from_c(t) == DType::Double).unwrap();
+        unsafe {
+            let v = jdai_new_ndarray(t, 2, dims.as_ptr(), 1, 1, z.as_ptr() as *const u8);
+            assert!(!v.is_null());
+            let mut n = 0usize;
+            let p = jdai_nd_data(v, &mut n);
+            assert_eq!(n, 24 * 8);
+            let back = slice::from_raw_parts(p as *const f64, 24);
+            assert_eq!(back, &z[..]);
+            jdai_free(v);
+        }
+    }
+}
