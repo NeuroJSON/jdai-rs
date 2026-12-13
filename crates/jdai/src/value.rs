@@ -641,8 +641,10 @@ pub enum Value {
     Bool(bool),
     /// A number of an element type
     Number(Number),
-    /// A string
-    String(Arc<str>),
+    /// A string: the bytes as they were read. A JSON string that held bytes
+    /// that are not UTF-8 keeps them (as C++'s `std::string` does), so a round
+    /// trip is exact; [`Value::as_str`] reads it as text where it is UTF-8.
+    String(Arc<[u8]>),
     /// A list
     Array(Arc<Vec<Value>>),
     /// An object: members in insertion order
@@ -682,8 +684,15 @@ impl Value {
         Value::Object(Arc::new(members))
     }
 
-    /// A string.
+    /// A string, from text.
     pub fn string(s: impl AsRef<str>) -> Value {
+        Value::String(Arc::from(s.as_ref().as_bytes()))
+    }
+
+    /// A string, from its bytes as they were read — a JSON string that held
+    /// bytes that are not UTF-8 keeps them, so a round trip is exact (as C++'s
+    /// `std::string` does).
+    pub fn string_bytes(s: impl AsRef<[u8]>) -> Value {
         Value::String(Arc::from(s.as_ref()))
     }
 
@@ -934,7 +943,7 @@ impl Value {
     /// [`Error::Type`] for any other kind.
     pub fn as_str(&self) -> Result<&str> {
         match self {
-            Value::String(s) => Ok(s),
+            Value::String(s) => std::str::from_utf8(s).map_err(|_| self.wrong("a string")),
             _ => Err(self.wrong("a string")),
         }
     }
@@ -947,7 +956,7 @@ impl Value {
     /// [`Error::Type`] for any other kind.
     pub fn as_bytes(&self) -> Result<&[u8]> {
         match self {
-            Value::String(s) => Ok(s.as_bytes()),
+            Value::String(s) => Ok(s),
             Value::BigNum(s) => Ok(s),
             _ => Err(self.wrong("a string")),
         }
@@ -1173,7 +1182,7 @@ impl Value {
         match self {
             Value::Bool(b) => *b = false,
             Value::Number(n) => *n = Number::int(0, n.dtype()),
-            Value::String(s) => *s = Arc::from(""),
+            Value::String(s) => *s = Arc::from(&b""[..]),
             Value::BigNum(s) => *s = Arc::from(&b""[..]),
             Value::Array(a) => Arc::make_mut(a).clear(),
             Value::Object(o) => Arc::make_mut(o).clear(),
@@ -1244,7 +1253,7 @@ impl std::fmt::Debug for Value {
             Value::Null => f.write_str("null"),
             Value::Bool(b) => write!(f, "{b}"),
             Value::Number(n) => write!(f, "{n}"),
-            Value::String(s) => write!(f, "{:?}", &**s),
+            Value::String(s) => write!(f, "{:?}", String::from_utf8_lossy(s)),
             Value::BigNum(s) => write!(f, "BigNum({:?})", String::from_utf8_lossy(s)),
             Value::Array(a) => f.debug_list().entries(a.iter()).finish(),
             Value::Object(o) => {
@@ -1263,7 +1272,7 @@ impl std::fmt::Debug for Value {
 impl std::fmt::Display for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Value::String(s) => f.write_str(s),
+            Value::String(s) => f.write_str(&String::from_utf8_lossy(s)),
             Value::BigNum(s) => f.write_str(&String::from_utf8_lossy(s)),
             Value::Number(n) => f.write_str(&n.text()),
             _ => write!(f, "{:?}", self),
@@ -1490,7 +1499,7 @@ impl FromValue for String {
 impl FromValue for Arc<str> {
     fn from_value(v: &Value) -> Result<Arc<str>> {
         match v {
-            Value::String(s) => Ok(s.clone()),
+            Value::String(s) => Ok(Arc::from(String::from_utf8_lossy(s).as_ref())),
             _ => Err(v.wrong("a string")),
         }
     }

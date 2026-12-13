@@ -374,12 +374,16 @@ fn save_to_py(
 ) -> PyResult<PyObject> {
     let bytes = ::jdai::api::save_bytes(v, o).map_err(convert::jdai_err)?;
 
-    // JSON and YAML are text; the rest are bytes
+    // JSON and YAML are text; the rest are bytes. The text carries the raw bytes
+    // the writer produced (invalid UTF-8 kept as-is), so decode it with the same
+    // surrogateescape the C++ binding uses: the round trip is exact.
     if matches!(
         o.format,
         ::jdai::api::Format::Json | ::jdai::api::Format::Yaml
     ) {
-        Ok(String::from_utf8_lossy(&bytes).into_py(py))
+        Ok(convert::decode_surrogateescape(&bytes, py)?
+            .into_any()
+            .unbind())
     } else {
         Ok(pyo3::types::PyBytes::new_bound(py, &bytes)
             .into_any()

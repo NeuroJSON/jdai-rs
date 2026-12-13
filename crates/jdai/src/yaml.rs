@@ -560,7 +560,7 @@ impl Parser<'_> {
     /// number.
     fn scalar_key(&self, v: &Value, line: usize) -> Result<String> {
         if let Value::String(s) = v {
-            return Ok(s.to_string());
+            return Ok(String::from_utf8_lossy(s).into_owned());
         }
         if v.is_object() || v.is_array() || v.is_ndarray() {
             return Err(self.bad(
@@ -1551,7 +1551,7 @@ impl Parser<'_> {
                     at += 1;
                     let y = self.flow_value_after_colon(t, &mut at, line, depth + 1)?;
                     let key = if let Value::String(s) = &x {
-                        s.to_string()
+                        String::from_utf8_lossy(s).into_owned()
                     } else {
                         self.scalar_text(&x)?
                     };
@@ -1583,7 +1583,7 @@ impl Parser<'_> {
                 }
                 let k = self.flow(t, &mut at, line, depth + 1)?;
                 let key = if let Value::String(s) = &k {
-                    s.to_string()
+                    String::from_utf8_lossy(s).into_owned()
                 } else {
                     self.scalar_text(&k)?
                 };
@@ -2021,11 +2021,12 @@ impl YamlWriter<'_> {
             Value::Bool(b) => Ok(if *b { "true" } else { "false" }.into()),
             Value::Number(_) | Value::BigNum(_) => Ok(yaml_numbers(&json::dump(v, &self.j)?)),
             Value::String(s) => {
-                if plain_ok(s) {
-                    Ok(s.to_string())
+                let s = String::from_utf8_lossy(s);
+                if plain_ok(&s) {
+                    Ok(s.into_owned())
                 } else {
                     let mut r = String::new();
-                    quote(&mut r, s);
+                    quote(&mut r, &s);
                     Ok(r)
                 }
             }

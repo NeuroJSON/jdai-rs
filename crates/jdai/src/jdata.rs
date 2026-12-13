@@ -1693,20 +1693,23 @@ impl<'a, 'b> Decoder<'a, 'b> {
 
         if v.is_string() {
             if self.o.special_strings {
-                let s = v.as_str()?;
-
-                if (s.len() == 5 || s.len() == 6)
-                    && matches!(s, "_NaN_" | "_Inf_" | "-_Inf_" | "+_Inf_")
-                {
-                    *changed = true;
-                    return Ok(Value::number(
-                        DType::Double,
-                        match s {
-                            "_NaN_" => f64::NAN,
-                            "-_Inf_" => f64::NEG_INFINITY,
-                            _ => f64::INFINITY,
-                        },
-                    ));
+                // the special strings are ASCII; a string holding bytes that are
+                // not UTF-8 cannot be one of them, so it is kept as it is (C++
+                // compares the std::string and keeps the bytes)
+                if let Some(s) = v.as_bytes().ok().and_then(|b| std::str::from_utf8(b).ok()) {
+                    if (s.len() == 5 || s.len() == 6)
+                        && matches!(s, "_NaN_" | "_Inf_" | "-_Inf_" | "+_Inf_")
+                    {
+                        *changed = true;
+                        return Ok(Value::number(
+                            DType::Double,
+                            match s {
+                                "_NaN_" => f64::NAN,
+                                "-_Inf_" => f64::NEG_INFINITY,
+                                _ => f64::INFINITY,
+                            },
+                        ));
+                    }
                 }
             }
 

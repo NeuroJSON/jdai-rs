@@ -535,7 +535,7 @@ pub fn save_bytes(v: &Value, o: &SaveOptions) -> Result<Vec<u8>> {
     }
 
     match f {
-        Format::Json => Ok(json::dump(&e, &json_options(o))?.into_bytes()),
+        Format::Json => json::dump_bytes(&e, &json_options(o)),
         Format::Ubjson => {
             let mut w = o.binary.clone();
             w.ubjson = true;

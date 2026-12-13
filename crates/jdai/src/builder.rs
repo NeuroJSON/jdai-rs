@@ -219,11 +219,9 @@ impl Builder for ValueBuilder {
     }
 
     fn string(&mut self, s: &[u8]) -> Result<()> {
-        // the formats carry UTF-8 text; the crate's readers take invalid
-        // sequences lossily rather than failing the document
-        self.put(Value::String(Arc::from(
-            String::from_utf8_lossy(s).as_ref(),
-        )));
+        // the bytes are kept as they came: a string that held bytes that are
+        // not UTF-8 keeps them, so a round trip is exact (C++'s std::string)
+        self.put(Value::string_bytes(s));
         Ok(())
     }
 
@@ -318,7 +316,7 @@ pub fn emit(v: &Value, b: &mut dyn Builder) -> Result<()> {
                 b.real(n.as_f64(), t)?;
             }
         }
-        Value::String(s) => b.string(s.as_bytes())?,
+        Value::String(s) => b.string(s)?,
         Value::BigNum(s) => b.bignum(s)?,
         Value::Array(items) => {
             b.begin_array(items.len())?;

@@ -86,7 +86,13 @@ fn to_js_depth(v: &Value, depth: usize) -> JsValue {
         Kind::Null => JsValue::NULL,
         Kind::Bool => JsValue::from_bool(v.as_bool().unwrap_or(false)),
         Kind::Number => number_to_js(v),
-        Kind::String => JsValue::from_str(v.as_str().unwrap_or("")),
+        Kind::String => {
+            // a JS string is UTF-16 and has no surrogateescape, so the bytes a
+            // string holds that are not UTF-8 show as the replacement character
+            // (as they did when the parser decoded them lossily)
+            let bytes = v.as_bytes().unwrap_or(&[]);
+            JsValue::from_str(&String::from_utf8_lossy(bytes))
+        }
         Kind::BigNum => bignum_to_js(v),
         Kind::Array => {
             let a = Array::new();

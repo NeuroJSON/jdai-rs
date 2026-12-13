@@ -163,12 +163,14 @@ impl<'a> Reader<'a> {
 
     /// The text of the string whose opening quote is at `p`; `p` ends past the
     /// closing quote.
-    fn text(&self, pos: &mut usize) -> Result<String> {
+    fn text(&self, pos: &mut usize) -> Result<Vec<u8>> {
         let mut p = *pos + 1;
-        let mut out = String::with_capacity(self.s.len() / 2);
+        let mut out = Vec::with_capacity(self.s.len() / 2);
 
         loop {
-            // the run up to the next quote or escape, copied at once
+            // the run up to the next quote or escape, copied at once: the bytes
+            // are kept as they are, so a string that held bytes that are not
+            // UTF-8 round-trips exactly (C++'s std::string)
             let mut q = p;
             while q < self.s.len() && self.s[q] != b'"' && self.s[q] != b'\\' {
                 if self.s[q] < 0x20 {
@@ -177,7 +179,7 @@ impl<'a> Reader<'a> {
                 q += 1;
             }
 
-            out.push_str(&String::from_utf8_lossy(&self.s[p..q]));
+            out.extend_from_slice(&self.s[p..q]);
             p = q;
 
             if p >= self.s.len() {
@@ -198,12 +200,12 @@ impl<'a> Reader<'a> {
             p += 2;
 
             match e {
-                b'"' | b'\\' | b'/' => out.push(e as char),
-                b'b' => out.push('\u{8}'),
-                b'f' => out.push('\u{c}'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
+                b'"' | b'\\' | b'/' => out.push(e),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0C),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
                 b'u' => {
                     let cp = self
                         .hex4(p)
@@ -440,7 +442,7 @@ impl<'a> Reader<'a> {
         }
 
         let v = match self.s[p] {
-            b'"' => Value::string(self.text(&mut p)?),
+            b'"' => Value::string_bytes(self.text(&mut p)?),
             b'{' => self.object(&mut p)?,
             b'[' => self.array(&mut p)?,
             b'-' | b'0'..=b'9' => self.number(&mut p)?,
@@ -538,7 +540,7 @@ impl<'a> Reader<'a> {
                 return Err(self.bad(p, "a member name was expected"));
             }
 
-            let key = self.text(&mut p)?;
+            let key = String::from_utf8_lossy(&self.text(&mut p)?).into_owned();
             p = self.skip(p);
 
             if p >= self.s.len() || self.s[p] != b':' {
@@ -624,12 +626,15 @@ impl<'a> Reader<'a> {
 }
 
 /// Appends `cp` as UTF-8.
-fn push_utf8(out: &mut String, cp: u32) {
+fn push_utf8(out: &mut Vec<u8>, cp: u32) {
     match char::from_u32(cp) {
-        Some(c) => out.push(c),
+        Some(c) => {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        }
         // a surrogate that was never joined: the C++ writes it out as it is,
         // which UTF-8 cannot hold, so it becomes the replacement character
-        None => out.push('\u{fffd}'),
+        None => out.extend_from_slice("\u{fffd}".as_bytes()),
     }
 }
 
@@ -863,7 +868,10 @@ pub fn parse_one_at(
 /// The writer.
 struct Writer<'a> {
     o: &'a JsonWriteOptions,
-    out: String,
+    /// The bytes written so far. A buffer, not a `String`: a string value that
+    /// held bytes that are not UTF-8 writes them out as they are (as C++'s
+    /// `std::string` output does), so a round trip is exact.
+    out: Vec<u8>,
     /// Where the written value starts in `out`: the locators count from it
     /// (C++ `JsonWriter::origin`).
     origin: usize,
@@ -885,11 +893,27 @@ impl<'a> Writer<'a> {
         };
         Writer {
             o,
-            out: String::new(),
+            out: Vec::new(),
             origin,
             member,
             loc,
         }
+    }
+
+    /// Append UTF-8 text.
+    fn ws(&mut self, s: &str) {
+        self.out.extend_from_slice(s.as_bytes());
+    }
+
+    /// Append one ASCII character.
+    fn wc(&mut self, c: char) {
+        debug_assert!(c.is_ascii());
+        self.out.push(c as u8);
+    }
+
+    /// Append raw bytes, valid UTF-8 or not.
+    fn wb(&mut self, b: &[u8]) {
+        self.out.extend_from_slice(b);
     }
 
     /// A locator from `out[a]` to `out[b]` (the white space around it is
@@ -912,17 +936,17 @@ impl<'a> Writer<'a> {
             return;
         }
 
-        self.out.push('\n');
+        self.wc('\n');
         for _ in 0..level {
-            self.out.push_str(&self.o.indent);
+            self.ws(&self.o.indent);
         }
     }
 
     fn nonfinite(&mut self, d: f64) {
         match self.o.nonfinite {
-            NonFinite::Null | NonFinite::Auto => self.out.push_str("null"),
+            NonFinite::Null | NonFinite::Auto => self.ws("null"),
             NonFinite::JData => {
-                self.out.push_str(if d.is_nan() {
+                self.ws(if d.is_nan() {
                     "\"_NaN_\""
                 } else if d > 0.0 {
                     "\"_Inf_\""
@@ -931,7 +955,7 @@ impl<'a> Writer<'a> {
                 });
             }
             NonFinite::Literal => {
-                self.out.push_str(if d.is_nan() {
+                self.ws(if d.is_nan() {
                     "NaN"
                 } else if d > 0.0 {
                     "Infinity"
@@ -948,8 +972,11 @@ impl<'a> Writer<'a> {
             return;
         }
 
-        if !self.out[start..].contains(['.', 'e', 'E']) {
-            self.out.push_str(".0");
+        if !self.out[start..]
+            .iter()
+            .any(|&b| b == b'.' || b == b'e' || b == b'E')
+        {
+            self.ws(".0");
         }
     }
 
@@ -966,7 +993,7 @@ impl<'a> Writer<'a> {
         // a whole number a double holds exactly: its integer digits, whatever
         // the number of digits asks for
         if d == d.floor() && d.abs() < 9007199254740992.0 && !(d == 0.0 && d.is_sign_negative()) {
-            self.out.push_str(&(d as i64).to_string());
+            self.ws(&(d as i64).to_string());
             self.point(start);
             return;
         }
@@ -977,12 +1004,12 @@ impl<'a> Writer<'a> {
             } else {
                 ryu::real_f64(d)
             };
-            self.out.push_str(&t);
+            self.ws(&t);
         } else {
             // a double has at most 17 significant digits: more would only print
             // noise
             let n = std::cmp::min(self.o.float_digits, 17) as usize;
-            self.out.push_str(&ryu::printf_g(d, n));
+            self.ws(&ryu::printf_g(d, n));
         }
 
         self.point(start);
@@ -993,55 +1020,53 @@ impl<'a> Writer<'a> {
         let t = v.dtype();
 
         if t.is_signed() {
-            self.out
-                .push_str(&v.as_i64().unwrap_or_default().to_string());
+            self.ws(&v.as_i64().unwrap_or_default().to_string());
         } else if t.is_integer() || t == DType::Byte {
-            self.out
-                .push_str(&v.as_u64().unwrap_or_default().to_string());
+            self.ws(&v.as_u64().unwrap_or_default().to_string());
         } else {
             let d = v.as_double().unwrap_or_default();
             self.real(d, t != DType::Double);
         }
     }
 
-    /// A JSON string literal, with its quotes.
-    fn string(&mut self, s: &str) {
-        self.out.push('"');
+    /// A JSON string literal, with its quotes. The bytes go out as they are
+    /// except for the ASCII escapes, so a string that held bytes that are not
+    /// UTF-8 keeps them (a round trip is exact, as C++'s `std::string` does).
+    fn string(&mut self, s: &[u8]) {
+        self.wc('"');
         let mut run = 0usize;
 
-        for (k, c) in s.char_indices() {
-            let esc: Option<&str> = match c {
-                '"' => Some("\\\""),
-                '\\' => Some("\\\\"),
-                '\u{8}' => Some("\\b"),
-                '\u{c}' => Some("\\f"),
-                '\n' => Some("\\n"),
-                '\r' => Some("\\r"),
-                '\t' => Some("\\t"),
-                '/' if self.o.escape_slash => Some("\\/"),
-                // only the ASCII controls are escaped: jdai's writer works on
-                // bytes, so a two-byte C1 control goes out as it is
-                _ if c < '\u{20}' => Some(""),
+        for (k, &b) in s.iter().enumerate() {
+            let esc: Option<&str> = match b {
+                b'"' => Some("\\\""),
+                b'\\' => Some("\\\\"),
+                0x08 => Some("\\b"),
+                0x0C => Some("\\f"),
+                b'\n' => Some("\\n"),
+                b'\r' => Some("\\r"),
+                b'\t' => Some("\\t"),
+                b'/' if self.o.escape_slash => Some("\\/"),
+                // only the ASCII controls are escaped: every other byte — a
+                // UTF-8 continuation, a C1 control, a byte that is not UTF-8 at
+                // all — goes out as it is
+                0x00..=0x1F => Some(""),
                 _ => None,
             };
 
-            let esc = match esc {
-                Some(e) => e,
-                None => continue,
-            };
+            let Some(esc) = esc else { continue };
 
-            self.out.push_str(&s[run..k]);
-            run = k + c.len_utf8();
+            self.wb(&s[run..k]);
+            run = k + 1;
 
             if esc.is_empty() {
-                self.out.push_str(&format!("\\u{:04x}", c as u32));
+                self.ws(&format!("\\u{:04x}", b));
             } else {
-                self.out.push_str(esc);
+                self.ws(esc);
             }
         }
 
-        self.out.push_str(&s[run..]);
-        self.out.push('"');
+        self.wb(&s[run..]);
+        self.wc('"');
     }
 
     /// One element of an N-D array, in memory order.
@@ -1050,36 +1075,30 @@ impl<'a> Writer<'a> {
         let q = &a.bytes()[k * es..k * es + a.dtype.size()];
 
         match a.dtype {
-            DType::Bool => self.out.push_str(if q[0] != 0 { "true" } else { "false" }),
-            DType::Int8 => self.out.push_str(&i64::from(q[0] as i8).to_string()),
-            DType::Int16 => self
-                .out
-                .push_str(&i64::from(i16::from_le_bytes([q[0], q[1]])).to_string()),
+            DType::Bool => self.ws(if q[0] != 0 { "true" } else { "false" }),
+            DType::Int8 => self.ws(&i64::from(q[0] as i8).to_string()),
+            DType::Int16 => self.ws(&i64::from(i16::from_le_bytes([q[0], q[1]])).to_string()),
             DType::Int32 => {
-                self.out
-                    .push_str(&i64::from(i32::from_le_bytes([q[0], q[1], q[2], q[3]])).to_string());
+                self.ws(&i64::from(i32::from_le_bytes([q[0], q[1], q[2], q[3]])).to_string());
             }
             DType::Int64 => {
-                self.out.push_str(
+                self.ws(
                     &i64::from_le_bytes([q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]])
                         .to_string(),
                 );
             }
-            DType::UInt8 | DType::Byte => self.out.push_str(&u64::from(q[0]).to_string()),
-            DType::UInt16 => self
-                .out
-                .push_str(&u64::from(u16::from_le_bytes([q[0], q[1]])).to_string()),
+            DType::UInt8 | DType::Byte => self.ws(&u64::from(q[0]).to_string()),
+            DType::UInt16 => self.ws(&u64::from(u16::from_le_bytes([q[0], q[1]])).to_string()),
             DType::UInt32 => {
-                self.out
-                    .push_str(&u64::from(u32::from_le_bytes([q[0], q[1], q[2], q[3]])).to_string());
+                self.ws(&u64::from(u32::from_le_bytes([q[0], q[1], q[2], q[3]])).to_string());
             }
             DType::UInt64 => {
-                self.out.push_str(
+                self.ws(
                     &u64::from_le_bytes([q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]])
                         .to_string(),
                 );
             }
-            DType::Char => self.string(&String::from_utf8_lossy(q)),
+            DType::Char => self.string(q),
             _ => {
                 let d = a.get(k);
                 self.real(d, a.dtype != DType::Double);
@@ -1090,13 +1109,13 @@ impl<'a> Writer<'a> {
     /// A list nested `level` deep, indented from `indent`, walked in memory
     /// order.
     fn nested(&mut self, a: &NdArray, level: usize, indent: usize, k: &mut usize) {
-        self.out.push('[');
+        self.wc('[');
         let len = a.dims[level] as usize;
         let inner = level + 1 == a.dims.len();
 
         for i in 0..len {
             if i != 0 {
-                self.out.push(',');
+                self.wc(',');
             }
 
             if inner {
@@ -1112,7 +1131,7 @@ impl<'a> Writer<'a> {
             self.newline(indent);
         }
 
-        self.out.push(']');
+        self.wc(']');
     }
 
     /// An N-D array as nested lists in row-major order.
@@ -1125,8 +1144,7 @@ impl<'a> Writer<'a> {
 
         // a 1-D char array is text
         if a0.dtype == DType::Char && a0.dims.len() == 1 {
-            let text = String::from_utf8_lossy(a0.bytes()).into_owned();
-            self.string(&text);
+            self.string(a0.bytes());
             return Ok(());
         }
 
@@ -1146,17 +1164,17 @@ impl<'a> Writer<'a> {
     /// Any value.
     fn any(&mut self, v: &Value, level: usize) -> Result<()> {
         match v {
-            Value::Null => self.out.push_str("null"),
-            Value::Bool(b) => self.out.push_str(if *b { "true" } else { "false" }),
+            Value::Null => self.ws("null"),
+            Value::Bool(b) => self.ws(if *b { "true" } else { "false" }),
             Value::Number(_) => self.number(v),
             Value::String(s) => self.string(s),
-            Value::BigNum(s) => self.out.push_str(&String::from_utf8_lossy(s)),
+            Value::BigNum(s) => self.ws(&String::from_utf8_lossy(s)),
             Value::Array(items) => {
-                self.out.push('[');
+                self.wc('[');
 
                 for (k, it) in items.iter().enumerate() {
                     if k != 0 {
-                        self.out.push(',');
+                        self.wc(',');
                     }
 
                     self.newline(level + 1);
@@ -1182,22 +1200,22 @@ impl<'a> Writer<'a> {
                     self.newline(level);
                 }
 
-                self.out.push(']');
+                self.wc(']');
             }
             Value::Object(members) => {
-                self.out.push('{');
+                self.wc('{');
 
                 for (k, (key, val)) in members.iter().enumerate() {
                     if k != 0 {
-                        self.out.push(',');
+                        self.wc(',');
                     }
 
                     self.newline(level + 1);
-                    self.string(key);
-                    self.out.push(':');
+                    self.string(key.as_bytes());
+                    self.wc(':');
 
                     if !self.o.indent.is_empty() {
-                        self.out.push(' ');
+                        self.wc(' ');
                     }
 
                     if self.loc.is_some() && (level == 0 || (level == 1 && mmap::payload_key(key)))
@@ -1230,7 +1248,7 @@ impl<'a> Writer<'a> {
                     self.newline(level);
                 }
 
-                self.out.push('}');
+                self.wc('}');
             }
             Value::Nd(a) => self.ndarray(a, level)?,
             Value::Ext(_) => {
@@ -1251,11 +1269,24 @@ impl<'a> Writer<'a> {
 /// [`Error::Malformed`] for an N-D array or an extension, which have no JSON
 /// form of their own.
 pub fn dump(v: &Value, o: &JsonWriteOptions) -> Result<String> {
+    Ok(String::from_utf8_lossy(&dump_bytes(v, o)?).into_owned())
+}
+
+/// The JSON **bytes** of a value: a string value that held bytes that are not
+/// UTF-8 keeps them, so a round trip is exact (as C++'s `std::string` output
+/// does). [`dump`] is the same bytes read as text, lossily for the few bytes
+/// that are not UTF-8.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] for an N-D array or an extension, which have no JSON
+/// form of their own.
+pub fn dump_bytes(v: &Value, o: &JsonWriteOptions) -> Result<Vec<u8>> {
     let mut w = Writer::new(o, None);
     w.any(v, 0)?;
 
     if o.final_newline {
-        w.out.push('\n');
+        w.out.push(b'\n');
     }
 
     Ok(w.out)
@@ -1280,7 +1311,7 @@ pub fn dump_located(v: &Value, o: &JsonWriteOptions) -> Result<(String, MmapTabl
     }; // the writer ends here, and with it the borrow of the table
 
     // the white space around each value: room an in-place update may use
-    let bytes = out.as_bytes();
+    let bytes = out.as_slice();
 
     for e in &mut loc.entries {
         let s = e.start as usize;
@@ -1301,10 +1332,10 @@ pub fn dump_located(v: &Value, o: &JsonWriteOptions) -> Result<(String, MmapTabl
     }
 
     if o.final_newline {
-        out.push('\n');
+        out.push(b'\n');
     }
 
-    Ok((out, loc))
+    Ok((String::from_utf8_lossy(&out).into_owned(), loc))
 }
 
 #[cfg(test)]

@@ -20,7 +20,7 @@ use numpy::npyffi::{
 };
 use numpy::{PyArrayDescrMethods, PyUntypedArrayMethods};
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyDict, PyString};
+use pyo3::types::{PyBytes, PyCapsule, PyDict, PyString};
 use std::os::raw::{c_int, c_void};
 use std::ptr;
 
@@ -107,7 +107,7 @@ fn jdai_dtype(kind: u8, itemsize: usize) -> Option<(DType, bool)> {
 /// string's address and holds the `Arc` with it, so an address cannot be
 /// reused by another string while its entry stands (the C++ `ToPython`'s
 /// `string` cache, which keeps its entries for the converter's life).
-type StrCache = std::collections::HashMap<usize, (std::sync::Arc<str>, PyObject)>;
+type StrCache = std::collections::HashMap<usize, (std::sync::Arc<[u8]>, PyObject)>;
 
 /// A jdai value as the Python object it reads as.
 pub fn value_to_py(v: &Value, py: Python<'_>) -> PyResult<PyObject> {
@@ -139,7 +139,7 @@ fn convert(v: &Value, py: Python<'_>, depth: usize, cache: &mut StrCache) -> PyR
             if let Value::String(s) = v {
                 interned_str(s, py, cache)?.into_any().unbind()
             } else {
-                PyString::new_bound(py, v.as_str().map_err(jdai_err)?)
+                decode_surrogateescape(v.as_bytes().map_err(jdai_err)?, py)?
                     .into_any()
                     .unbind()
             }
@@ -178,11 +178,72 @@ fn convert(v: &Value, py: Python<'_>, depth: usize, cache: &mut StrCache) -> PyR
     Ok(out)
 }
 
-/// A string as the Python `str` of its storage: the same `Arc<str>` gives the
+/// Raw bytes as a Python `str` with the `surrogateescape` error handler: bytes
+/// that are not UTF-8 become the surrogate escapes U+DC80..U+DCFF, which
+/// encode back to the same bytes, so a string jdai read out of a file round
+/// trips exactly (as the C++ binding's does).
+pub(crate) fn decode_surrogateescape<'py>(
+    b: &[u8],
+    py: Python<'py>,
+) -> PyResult<Bound<'py, PyString>> {
+    let errors = std::ffi::CString::new("surrogateescape")
+        .map_err(|_| pyo3::exceptions::PyUnicodeError::new_err("jdai: a bad errors handler"))?;
+    // SAFETY: `b` is live for the call and `PyUnicode_DecodeUTF8` reads only
+    // its `length` bytes; it returns a new reference to a str, which
+    // `from_owned_ptr` takes ownership of below.
+    let obj = unsafe {
+        pyo3::ffi::PyUnicode_DecodeUTF8(
+            b.as_ptr() as *const std::ffi::c_char,
+            b.len() as pyo3::ffi::Py_ssize_t,
+            errors.as_ptr(),
+        )
+    };
+    if obj.is_null() {
+        return Err(pyo3::exceptions::PyUnicodeError::new_err(
+            "jdai: the string could not be decoded",
+        ));
+    }
+    // SAFETY: obj is a new reference to the str PyUnicode_DecodeUTF8 made.
+    let bound: Bound<'py, PyAny> = unsafe { Bound::from_owned_ptr(py, obj) };
+    bound
+        .downcast_into::<PyString>()
+        .map_err(|_| pyo3::exceptions::PyUnicodeError::new_err("jdai: not a string"))
+}
+
+/// A Python `str` as bytes with the `surrogateescape` error handler: a lone
+/// surrogate escape (U+DC80..U+DCFF — a byte that was not UTF-8 when it was
+/// read) goes back to that same byte, so the round trip is exact (as the C++
+/// binding's does). Ordinary text encodes as its UTF-8.
+fn encode_surrogateescape(s: &Bound<'_, PyString>) -> PyResult<Vec<u8>> {
+    let py = s.py();
+    let encoding = std::ffi::CString::new("utf-8")
+        .map_err(|_| pyo3::exceptions::PyUnicodeError::new_err("jdai: a bad encoding"))?;
+    let errors = std::ffi::CString::new("surrogateescape")
+        .map_err(|_| pyo3::exceptions::PyUnicodeError::new_err("jdai: a bad errors handler"))?;
+    // SAFETY: `s` is a live str; PyUnicode_AsEncodedString returns a new
+    // reference to a bytes object, which `from_owned_ptr` takes ownership of.
+    let obj = unsafe {
+        pyo3::ffi::PyUnicode_AsEncodedString(s.as_ptr(), encoding.as_ptr(), errors.as_ptr())
+    };
+    if obj.is_null() {
+        return Err(pyo3::exceptions::PyUnicodeError::new_err(
+            "jdai: the string could not be encoded",
+        ));
+    }
+    // SAFETY: obj is a new reference to the bytes object the call above made.
+    let bound: Bound<'_, PyAny> = unsafe { Bound::from_owned_ptr(py, obj) };
+    let bytes = bound
+        .downcast_into::<PyBytes>()
+        .map_err(|_| pyo3::exceptions::PyUnicodeError::new_err("jdai: not bytes"))?;
+    Ok(bytes.as_bytes().to_vec())
+}
+
+/// A string as the Python `str` of its bytes: the same `Arc<[u8]>` gives the
 /// same object within one conversion, so an enumeration read back holds its
-/// keys once each (as the C++ binding's cache does).
+/// keys once each (as the C++ binding's cache does). The bytes are decoded with
+/// `surrogateescape`, so bytes that are not UTF-8 survive the round trip.
 fn interned_str<'py>(
-    s: &std::sync::Arc<str>,
+    s: &std::sync::Arc<[u8]>,
     py: Python<'py>,
     cache: &mut StrCache,
 ) -> PyResult<Bound<'py, PyString>> {
@@ -195,7 +256,7 @@ fn interned_str<'py>(
         });
     }
 
-    let ps = PyString::new_bound(py, s.as_ref());
+    let ps = decode_surrogateescape(s, py)?;
     cache.insert(key, (s.clone(), ps.clone().into_any().unbind()));
     Ok(ps)
 }
@@ -491,12 +552,12 @@ fn from_py(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult<Valu
         return Ok(Value::Bool(b.is_true()));
     }
 
-    // str. jdai stores text as UTF-8; a Python str holding a lone surrogate
-    // (bytes that were not UTF-8, which the C++ binding keeps via
-    // surrogateescape) has no UTF-8 form, so it goes in as the replacement
-    // character rather than failing the whole document.
+    // str. jdai stores text as the bytes it was given: a Python str is encoded
+    // with `surrogateescape`, so a lone surrogate (bytes that were not UTF-8,
+    // which the C++ binding keeps the same way) goes back to those bytes and
+    // the round trip is exact.
     if let Ok(s) = ob.downcast::<PyString>() {
-        return Ok(Value::string(s.to_string_lossy()));
+        return Ok(Value::string_bytes(encode_surrogateescape(s)?));
     }
 
     // an Extension (our own class)

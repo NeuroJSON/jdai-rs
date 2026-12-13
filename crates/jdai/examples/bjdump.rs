@@ -48,7 +48,7 @@ fn dump(v: &Value, out: &mut String) {
             out.push_str("string ");
             out.push_str(&s.len().to_string());
             out.push(' ');
-            out.push_str(&hex(s.as_bytes()));
+            out.push_str(&hex(&s[..]));
             out.push('\n');
         }
         Value::BigNum(s) => {

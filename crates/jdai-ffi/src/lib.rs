@@ -595,7 +595,7 @@ pub unsafe extern "C" fn jdai_get_string(v: *const jdai_value, len: *mut usize) 
     guard(ptr::null(), || match borrow(v) {
         Some(v) => {
             let bytes: &[u8] = match v {
-                Value::String(s) => s.as_bytes(),
+                Value::String(s) => &s[..],
                 Value::BigNum(b) => b,
                 _ => return Err(Error::bad("jdai_get_string: not a string")),
             };
