@@ -21,7 +21,7 @@
 use crate::api::{Format, LoadOptions};
 use crate::error::{Error, Result};
 use crate::mmap::{self, MmapTable};
-use crate::value::Value;
+use crate::value::{Key, Value};
 
 /// The bytes of a replacement record up to its value (C++ `api.cpp`'s
 /// `record_prefix`): the JSON text of the record's header, or its BJData bytes
@@ -264,7 +264,7 @@ fn object_member(v: &mut Value, j: usize) -> &mut Value {
     let Value::Object(o) = v else {
         unreachable!("walked an object")
     };
-    let o: &mut Vec<(String, Value)> = std::sync::Arc::make_mut(o);
+    let o: &mut Vec<(Key, Value)> = std::sync::Arc::make_mut(o);
     &mut o[j].1
 }
 
@@ -287,7 +287,7 @@ fn walk_stubs(
 ) -> Result<()> {
     struct Walk<'a> {
         lookup: &'a mut dyn FnMut(u64, &str, &mut Value) -> Result<bool>,
-        steps: Vec<(Option<String>, u64)>,
+        steps: Vec<(Option<Key>, u64)>,
         base: String,
     }
 
@@ -297,7 +297,12 @@ fn walk_stubs(
 
             for st in &self.steps {
                 s = match &st.0 {
-                    Some(name) => mmap::mmap_member(&s, name),
+                    Some(name) => match std::str::from_utf8(name.as_bytes()) {
+                        Ok(ks) => mmap::mmap_member(&s, ks),
+                        // a member name that is not UTF-8 has no text path; the
+                        // empty path matches no locator, so the stub is not found
+                        Err(_) => String::new(),
+                    },
                     None => mmap::mmap_item(&s, st.1),
                 };
             }
@@ -322,7 +327,7 @@ fn walk_stubs(
 
             // the children to go into, collected first so no borrow of `v` is
             // held while the recursion replaces a stub inside it
-            let kids: Vec<(Option<String>, u64)> = if v.is_object() {
+            let kids: Vec<(Option<Key>, u64)> = if v.is_object() {
                 v.as_object()
                     .unwrap()
                     .iter()
@@ -437,11 +442,16 @@ pub fn resolve_moved(
     let docend = data_after(f, p, docbase, t);
     let json = matches!(f, Format::Json | Format::Yaml);
     let mut roots = Roots::new();
-    let names: Vec<String> = doc.as_object()?.iter().map(|(k, _)| k.clone()).collect();
+    let names: Vec<Key> = doc.as_object()?.iter().map(|(k, _)| k.clone()).collect();
 
     for (k, name) in names.iter().enumerate() {
         let v = object_member(doc, k).clone();
-        let path = mmap::mmap_member("$", name);
+        // the locator path is text: a member name that is not UTF-8 has no text
+        // path (no locator was written for it), so the empty path matches none
+        let path = match std::str::from_utf8(name.as_bytes()) {
+            Ok(ks) => mmap::mmap_member("$", ks),
+            Err(_) => String::new(),
+        };
 
         if let Some(ref_) = stub_ref(&v)? {
             // the record the table locates, when its bytes are the record's own
@@ -646,7 +656,7 @@ mod tests {
         assert_eq!(replacement_record(&Value::integer(1, DType::Int64)), None);
         // two members only: _DataInfo_ and _DataRecord_
         let three = Value::map(vec![
-            ("_DataInfo_".to_string(), Value::map(vec![])),
+            ("_DataInfo_".to_string(), Value::object()),
             ("_DataRecord_".to_string(), Value::Null),
             ("x".to_string(), Value::Null),
         ]);

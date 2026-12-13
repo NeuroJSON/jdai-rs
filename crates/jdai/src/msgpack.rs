@@ -26,7 +26,7 @@
 use crate::bjdata::ReadOptions;
 use crate::dtype::{half_to_f32, DType};
 use crate::error::{Error, Result};
-use crate::value::{Kind, NdArray, Order, Value};
+use crate::value::{Key, Kind, NdArray, Order, Value};
 
 /// The element types the typed N-D array forms name, by their marker
 /// (0xca..0xd3).
@@ -232,31 +232,30 @@ impl MpReader<'_> {
     }
 
     /// A map key: text, or a number, boolean or nil as its text.
-    fn map_key(&mut self) -> Result<String> {
+    fn map_key(&mut self) -> Result<Key> {
         let at = self.at;
         let kv = self.value()?;
         let key;
 
         if kv.is_string() {
-            // a key is a Rust String here (as JSON keys are), so bytes that are
-            // not UTF-8 become U+FFFD rather than failing the whole document
-            key = String::from_utf8_lossy(kv.as_bytes().unwrap_or(&[])).into_owned();
+            // the key keeps its bytes: a msgpack str that holds bytes which are
+            // not UTF-8 round-trips exactly, as C++'s std::string does
+            key = Key::from(kv.as_bytes().unwrap_or(&[]));
         } else if kv.is_number() {
             let t = kv.dtype();
-
-            if t.is_integer() {
-                key = if t.is_signed() {
-                    kv.as_i64()?.to_string()
+            key = if t.is_integer() {
+                if t.is_signed() {
+                    Key::from(kv.as_i64()?.to_string())
                 } else {
-                    kv.as_u64()?.to_string()
-                };
+                    Key::from(kv.as_u64()?.to_string())
+                }
             } else {
-                key = g17(kv.as_double()?);
-            }
+                Key::from(g17(kv.as_double()?))
+            };
         } else if kv.is_bool() {
-            key = if kv.as_bool()? { "true" } else { "false" }.to_string();
+            key = Key::from(if kv.as_bool()? { "true" } else { "false" });
         } else if kv.is_null() {
-            key = "null".to_string();
+            key = Key::from("null");
         } else {
             return Err(Error::malformed(
                 "msgpack: a map key must be text, a number, a boolean or nil",
@@ -580,12 +579,9 @@ impl MpWriter {
         }
     }
 
-    /// Text: the fix str when it fits, else the 8, 16 or 32 bit form.
-    fn str(&mut self, s: &str) {
-        self.str_bytes(s.as_bytes());
-    }
-
-    /// The same header over raw bytes (BigNum payloads need not be UTF-8).
+    /// Text: the fix str when it fits, else the 8, 16 or 32 bit form, over raw
+    /// bytes (a msgpack str -- an object key or a string value -- keeps the
+    /// bytes it was given, so one that is not UTF-8 round-trips exactly).
     fn str_bytes(&mut self, b: &[u8]) {
         self.head(b.len() as u64, 0xA0, 31, 0xDA, 0xDB, 0xD9);
         self.out.extend_from_slice(b);
@@ -863,7 +859,7 @@ impl MpWriter {
                 self.head(members.len() as u64, 0x80, 15, 0xDE, 0xDF, 0);
 
                 for (k, val) in members {
-                    self.str(k);
+                    self.str_bytes(k.as_bytes());
                     self.any(val)?;
                 }
             }

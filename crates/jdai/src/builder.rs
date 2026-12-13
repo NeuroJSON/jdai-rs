@@ -56,7 +56,7 @@ use jdai_codecs::parallel::on_threads;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::jdata::{self, DecodeOptions, OrderMode};
-use crate::value::{NdArray, Order, Value};
+use crate::value::{Key, NdArray, Order, Value};
 
 /// What the parsers call for each value they read (C++ `jdai::Builder`).
 ///
@@ -129,7 +129,7 @@ pub trait Builder {
 /// the member name whose value comes next (C++ `ValueBuilder::Frame`).
 struct Frame {
     v: Value,
-    key: String,
+    key: Key,
 }
 
 /// Builds [`Value`] trees from the events (each root kept, in order), as C++
@@ -233,7 +233,7 @@ impl Builder for ValueBuilder {
     fn begin_array(&mut self, hint: usize) -> Result<()> {
         let mut frame = Frame {
             v: Value::array(),
-            key: String::new(),
+            key: Key::default(),
         };
         Self::reserve(&mut frame, hint);
         self.stack.push(frame);
@@ -252,7 +252,7 @@ impl Builder for ValueBuilder {
     fn begin_object(&mut self, hint: usize) -> Result<()> {
         let mut frame = Frame {
             v: Value::object(),
-            key: String::new(),
+            key: Key::default(),
         };
         Self::reserve(&mut frame, hint);
         self.stack.push(frame);
@@ -271,7 +271,7 @@ impl Builder for ValueBuilder {
             ));
         }
 
-        frame.key = String::from_utf8_lossy(k).into_owned();
+        frame.key = Key::from(k);
         Ok(())
     }
 
@@ -869,7 +869,7 @@ mod tests {
 
         let want = Value::map(vec![
             (
-                "name".into(),
+                "name",
                 Value::list(vec![
                     Value::list(vec![
                         Value::integer(1, DType::Int64),
@@ -882,7 +882,7 @@ mod tests {
                 ]),
             ),
             (
-                "nd".into(),
+                "nd",
                 Value::nd(typed_bytes(
                     DType::Int16,
                     vec![2, 2],
@@ -928,8 +928,8 @@ mod tests {
 
         // C++ Value::append adds the member without looking for an existing one
         let want = Value::map(vec![
-            ("k".into(), Value::integer(1, DType::Int64)),
-            ("k".into(), Value::integer(2, DType::Int64)),
+            ("k", Value::integer(1, DType::Int64)),
+            ("k", Value::integer(2, DType::Int64)),
         ]);
         assert_eq!(b.roots()[0], want);
     }
@@ -953,9 +953,9 @@ mod tests {
     #[test]
     fn emit_replays_a_value_as_events() {
         let v = Value::map(vec![
-            ("a".into(), Value::integer(7, DType::Int32)),
+            ("a", Value::integer(7, DType::Int32)),
             (
-                "b".into(),
+                "b",
                 Value::nd(typed_bytes(
                     DType::Double,
                     vec![2],
@@ -963,8 +963,8 @@ mod tests {
                     vec![0u8; 16],
                 )),
             ),
-            ("c".into(), Value::extension(3, vec![9])),
-            ("d".into(), Value::bignum(b"123456789012345678901234567890")),
+            ("c", Value::extension(3, vec![9])),
+            ("d", Value::bignum(b"123456789012345678901234567890")),
         ]);
 
         let mut b = ValueBuilder::default();

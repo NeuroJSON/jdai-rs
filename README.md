@@ -50,7 +50,10 @@ the same API:
   interface, built with `cargo build -p jdai-ffi`.
 - **Python** (`crates/jdai-python`) — a PyO3 extension module, built with
   `maturin build -p jdai-python` (or `cargo build` and the `.so` renamed), with
-  numpy arrays for the typed N-D arrays.
+  numpy arrays for the typed N-D arrays. Strings and object keys keep bytes
+  that are not UTF-8: they cross as `surrogateescape`-decoded `str` and encode
+  back to the same bytes, so a document with such a key or value round-trips
+  exactly, as C++'s `std::string` does.
 - **WebAssembly** (`crates/jdai-wasm`) — a wasm-bindgen module:
 
   ```sh
@@ -67,7 +70,11 @@ the same API:
   complex }`. The generated module needs a current runtime — Node.js 18 or
   later, or a current browser, as the C++ build's does. The `.xz` container
   is left out where liblzma's C cannot build, as the C++ build's
-  `JDAI_NO_LZMA` leaves it out.
+  `JDAI_NO_LZMA` leaves it out. A JavaScript string is UTF-16 and has no
+  `surrogateescape`, so a string or object key holding bytes that are not UTF-8
+  is converted lossily (to U+FFFD) crossing into JS — the one binding that does
+  not keep those bytes exactly; the Python (`surrogateescape`) and C ABI
+  (raw bytes) ones do.
 
   `js/jdai-api.js` is the JavaScript layer over the module, the counterpart
   of the C++ `bindings/wasm/jdai-api.js`: it adds `open()` for partial reads

@@ -104,9 +104,16 @@ fn to_js_depth(v: &Value, depth: usize) -> JsValue {
         Kind::Object => {
             let o = Object::new();
             for (k, val) in v.as_object().unwrap_or(&[]) {
-                // an object key is a string; a failed set cannot happen to one
-                // we just made
-                let _ = Reflect::set(&o, &JsValue::from_str(k), &to_js_depth(val, depth + 1));
+                // an object key is a JS string (UTF-16). JS has no
+                // surrogateescape, so a key that is not UTF-8 is converted
+                // lossily here -- a documented limit of the wasm binding, which
+                // the Python binding (surrogateescape) and the C++ one (bytes)
+                // do not have. A failed set cannot happen to one we just made.
+                let _ = Reflect::set(
+                    &o,
+                    &JsValue::from_str(&k.to_str_lossy()),
+                    &to_js_depth(val, depth + 1),
+                );
             }
             o.into()
         }

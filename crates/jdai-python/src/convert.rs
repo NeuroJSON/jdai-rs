@@ -12,7 +12,7 @@
 //! the exception, becoming Python `bytes` / `str` as jdai intends.
 
 use jdai::dtype::DType;
-use jdai::value::{Kind, NdArray, Order, Value};
+use jdai::value::{Key, Kind, NdArray, Order, Value};
 use numpy::npyffi::{
     flags::{NPY_ARRAY_OWNDATA, NPY_ARRAY_WRITEABLE},
     types::npy_intp,
@@ -155,7 +155,10 @@ fn convert(v: &Value, py: Python<'_>, depth: usize, cache: &mut StrCache) -> PyR
         Kind::Object => {
             let dict = PyDict::new_bound(py);
             for (k, val) in v.as_object().map_err(jdai_err)? {
-                dict.set_item(k, convert(val, py, depth + 1, cache)?)?;
+                // the key's bytes decode with surrogateescape, the mirror of
+                // the str -> bytes encoding on the way in
+                let key = decode_surrogateescape(k.as_bytes(), py)?;
+                dict.set_item(key, convert(val, py, depth + 1, cache)?)?;
             }
             dict.into_any().unbind()
         }
@@ -511,23 +514,24 @@ pub fn py_to_value(ob: &Bound<'_, PyAny>, py: Python<'_>) -> PyResult<Value> {
 }
 
 /// A dict key as jdai's member name, as JSON does and the C++ binding's
-/// `key()`: a str stays, a bool becomes "true"/"false", None "null", and an
-/// int or float Python's `str()` of it.
-fn key_to_string(ob: &Bound<'_, PyAny>) -> PyResult<String> {
+/// `key()`: a str keeps its bytes (surrogateescape, the mirror of the decode
+/// on the way out), a bool becomes "true"/"false", None "null", and an int or
+/// float Python's `str()` of it.
+fn key_to_key(ob: &Bound<'_, PyAny>) -> PyResult<Key> {
     if let Ok(s) = ob.downcast::<PyString>() {
-        return Ok(s.to_string_lossy().into_owned());
+        return Ok(Key::from(encode_surrogateescape(s)?));
     }
 
     if let Ok(b) = ob.downcast::<pyo3::types::PyBool>() {
-        return Ok(if b.is_true() { "true" } else { "false" }.to_string());
+        return Ok(Key::from(if b.is_true() { "true" } else { "false" }));
     }
 
     if ob.is_none() {
-        return Ok("null".to_string());
+        return Ok(Key::from("null"));
     }
 
     if ob.downcast::<pyo3::types::PyInt>().is_ok() || ob.extract::<f64>().is_ok() {
-        return Ok(ob.str()?.to_str()?.to_string());
+        return Ok(Key::from(ob.str()?.to_str()?));
     }
 
     Err(pyo3::exceptions::PyTypeError::new_err(format!(
@@ -643,7 +647,7 @@ fn from_py(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult<Valu
     if let Ok(dict) = ob.downcast::<PyDict>() {
         let mut members = Vec::with_capacity(dict.len());
         for (k, val) in dict.iter() {
-            let key = key_to_string(&k)?;
+            let key = key_to_key(&k)?;
             members.push((key, from_py(&val, py, depth + 1)?));
         }
 

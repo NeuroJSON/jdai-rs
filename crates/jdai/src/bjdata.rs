@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::dtype::{half_to_f32, DType};
 use crate::error::{Error, Result};
 use crate::mmap::{mmap_item, mmap_member, MmapEntry, MmapTable};
-use crate::value::{Buffer, NdArray, Order, Owner, Value};
+use crate::value::{Buffer, Key, NdArray, Order, Owner, Value};
 
 /// The deepest nesting a document may have, as C++ `ReadOptions::max_depth`.
 pub const MAX_DEPTH: usize = 1024;
@@ -139,7 +139,7 @@ type Uniform = (DType, bool, Vec<u64>, Vec<Vec<usize>>);
 /// One field of a structure-of-arrays schema, or one element of an array field.
 #[derive(Clone)]
 struct Field {
-    name: String,
+    name: Key,
     /// 'f' a fixed number, 'T'/'Z' a boolean or null, 'S'/'H' fixed text,
     /// 'd' a dictionary index, 'O' an offset-table index, '{' members, '[' elements
     kind: u8,
@@ -160,7 +160,7 @@ struct Field {
 }
 
 impl Field {
-    fn new(name: impl Into<String>) -> Field {
+    fn new(name: impl Into<Key>) -> Field {
         Field {
             name: name.into(),
             kind: 0,
@@ -276,9 +276,11 @@ impl Reader<'_> {
 
     /// An object member's key, with the no-ops before it skipped; `typed` is the
     /// object's value type, or 0 when it has none.
-    fn member_key(&mut self, typed: u8) -> Result<String> {
+    fn member_key(&mut self, typed: u8) -> Result<Key> {
         self.skip_noop();
-        let key = self.text()?;
+        // the key keeps its bytes: a BJData/UBJSON object key that holds bytes
+        // which are not UTF-8 round-trips exactly, as C++'s std::string does
+        let key = Key::from(self.text_bytes()?);
 
         if typed == 0 {
             self.value_after_key()?;
@@ -331,19 +333,9 @@ impl Reader<'_> {
         Ok(c as u64)
     }
 
-    fn text(&mut self) -> Result<String> {
-        let len = self.count()?;
-        self.need(len)?;
-        let q = self.at;
-        self.at += len as usize;
-        // a key or a field name: a Rust String, so bytes that are not UTF-8
-        // become U+FFFD (object keys are Strings here, as C++'s Members are not
-        // -- see the byte-preserving `text_bytes` for values)
-        Ok(String::from_utf8_lossy(&string_at(self.p, q, len as usize)).into_owned())
-    }
-
-    /// A length-prefixed run of bytes as they are (a `H` bignum or JData byte
-    /// stream need not be UTF-8)
+    /// A length-prefixed run of bytes as they are: an object key, a SoA field
+    /// name, a `H` bignum or a JData byte stream need not be UTF-8, and the
+    /// bytes are kept exactly as the file holds them.
     fn text_bytes(&mut self) -> Result<Vec<u8>> {
         let len = self.count()?;
         self.need(len)?;
@@ -782,8 +774,21 @@ impl Reader<'_> {
 
             for _ in 0..k {
                 let key = self.member_key(t)?;
-                let sub = mmap_member(&self.path, &key);
-                let v = self.located(&sub, t)?;
+                // the locator path is text: a member name that is not UTF-8 has
+                // no text path, so it is read inline (a locator cannot match it)
+                let v = match std::str::from_utf8(key.as_bytes()) {
+                    Ok(ks) => {
+                        let sub = mmap_member(&self.path, ks);
+                        self.located(&sub, t)?
+                    }
+                    Err(_) => {
+                        if t != 0 {
+                            self.value_of(t)?
+                        } else {
+                            self.value()?
+                        }
+                    }
+                };
                 m.push((key, v));
             }
 
@@ -799,8 +804,13 @@ impl Reader<'_> {
             }
 
             let key = self.member_key(0)?;
-            let sub = mmap_member(&self.path, &key);
-            let v = self.located(&sub, 0)?;
+            let v = match std::str::from_utf8(key.as_bytes()) {
+                Ok(ks) => {
+                    let sub = mmap_member(&self.path, ks);
+                    self.located(&sub, 0)?
+                }
+                Err(_) => self.value()?,
+            };
             m.push((key, v));
         }
 
@@ -903,7 +913,7 @@ impl Reader<'_> {
         let mut fs = Vec::new();
 
         while self.peek()? != b'}' {
-            let mut f = Field::new(self.text()?);
+            let mut f = Field::new(self.text_bytes()?);
             self.type_spec(&mut f)?;
             fs.push(f);
         }
@@ -1411,7 +1421,7 @@ impl Reader<'_> {
                 tag.set("dims", Value::nd(d));
                 tag.set("order", Value::Bool(order == Order::ColMajor));
                 tag.set("soa_row", Value::Bool(!columnar));
-                m.push(("\x01SoA".to_string(), tag));
+                m.push((Key::from("\x01SoA"), tag));
             }
 
             for (k, f) in fs.iter().enumerate() {

@@ -143,19 +143,27 @@ def test_invalid_utf8_round_trips_in_every_format():
     assert jdai.loads(out, format="json") == arr
 
 
-def test_invalid_utf8_object_key_is_lossy():
-    # An object key is a Rust String here (as a JSON key is), so a key holding
-    # bytes that are not UTF-8 cannot survive exactly -- it comes back lossy.
-    # The value beside it is kept. (C++'s std::string key keeps the bytes;
-    # jdai-rs does not, by design.)
-    v = {"a\udcffb": "x\udcfey"}
+def test_invalid_utf8_object_keys_round_trip_exactly():
+    # An object key keeps its bytes (as C++'s std::string key does): a key
+    # holding bytes that are not UTF-8 survives the round trip exactly, and two
+    # keys differing only in that byte stay distinct -- a lossy comparison
+    # would make "a\xff" and "a\xfe" equal and collapse them. The Python side
+    # decodes and encodes keys with surrogateescape, the mirror of values.
+    v = {
+        "a\udcff": 1,  # top level, holds 0xff
+        "a\udcfe": 2,  # top level, adjacent, differs only in that byte (0xfe)
+        "n": {"x\udcffy": 3, "xy": 4},  # nested, beside a valid key
+    }
     for fmt in ("bjdata", "ubjson", "msgpack", "json"):
         out = jdai.dumps(v, format=fmt)
         back = jdai.loads(out, format=fmt)
-        assert len(back) == 1, fmt
-        assert list(back.values()) == ["x\udcfey"], fmt
-        # the key does not survive: a Rust String cannot hold the byte
-        assert list(back.keys())[0] != "a\udcffb", fmt
+        assert back == v, fmt
+        assert list(back.keys()) == ["a\udcff", "a\udcfe", "n"], fmt
+        assert back["a\udcff"] == 1 and back["a\udcfe"] == 2, fmt
+        assert back["n"]["x\udcffy"] == 3 and back["n"]["xy"] == 4, fmt
+        # the raw bytes are in the file, not U+FFFD
+        raw = out if isinstance(out, bytes) else out.encode("utf-8", "surrogateescape")
+        assert b"\xff" in raw and b"\xfe" in raw, fmt
 
 
 def test_unpaired_surrogate_escapes_read_as_replacement_characters():

@@ -14,7 +14,7 @@ use crate::dtype::{f32_to_half, DType};
 use crate::error::{Error, Result};
 use crate::mmap::{self, MmapEntry, MmapTable};
 use crate::ndops;
-use crate::value::{Kind, NdArray, Order, Value};
+use crate::value::{Key, Kind, NdArray, Order, Value};
 
 /// How binary documents are written, as C++ `jdai::WriteOptions`.
 #[derive(Clone, Debug)]
@@ -223,7 +223,7 @@ fn dtype_from_marker(m: u8) -> Option<DType> {
 /// One field of a structure-of-arrays schema.
 #[derive(Clone, Debug)]
 struct SoaField {
-    name: String,
+    name: Key,
     kind: SoaKind,
     /// The element type of a number or fixed array.
     dt: DType,
@@ -249,7 +249,7 @@ enum SoaKind {
 }
 
 impl SoaField {
-    fn new(name: String) -> SoaField {
+    fn new(name: Key) -> SoaField {
         SoaField {
             name,
             kind: SoaKind::Num,
@@ -1065,7 +1065,7 @@ impl<'a> BjWriter<'a> {
 
     /// The field kinds for the columns of values (one column per key); `None` if
     /// they do not qualify.
-    fn soa_fields(&self, cols: &[Vec<&Value>], names: &[String]) -> Option<Vec<SoaField>> {
+    fn soa_fields(&self, cols: &[Vec<&Value>], names: &[Key]) -> Option<Vec<SoaField>> {
         let mut out = Vec::with_capacity(names.len());
 
         for (fi, name) in names.iter().enumerate() {
@@ -1326,38 +1326,47 @@ impl<'a> BjWriter<'a> {
         let indexed = self.indexed_chunks(members);
 
         for (k, val) in members {
-            if self.o.align > 1 && aligned_member(k) {
+            if self.o.align > 1 && aligned_member(k.as_bytes()) {
                 let h = self.payload_header(val);
                 if h != 0 {
-                    self.pad(self.count_bytes(k.len() as u64) + k.len() + h);
+                    self.pad(self.count_bytes(k.as_bytes().len() as u64) + k.as_bytes().len() + h);
                 }
             }
 
             self.key(k.as_bytes());
 
-            if self.loc.is_some() && (self.level == 1 || (self.level == 2 && mmap::payload_key(k)))
-            {
-                let path = if self.level == 1 {
-                    mmap::mmap_member("$", k)
-                } else {
-                    mmap::mmap_member(&self.member, k)
-                };
-                let a = self.cur.len();
+            // The locator path is text (a JSON-Mmap table is JSON), so a member
+            // whose name is not UTF-8 has no text path and gets no locator: it
+            // is read with the rest of the document. Its name bytes in the
+            // document are kept as they are; only the optional locator is skipped.
+            match std::str::from_utf8(k.as_bytes()) {
+                Ok(ks)
+                    if self.loc.is_some()
+                        && (self.level == 1 || (self.level == 2 && mmap::payload_key(ks))) =>
+                {
+                    let path = if self.level == 1 {
+                        mmap::mmap_member("$", ks)
+                    } else {
+                        mmap::mmap_member(&self.member, ks)
+                    };
+                    let a = self.cur.len();
 
-                if self.level == 1 {
-                    self.member = path.clone();
+                    if self.level == 1 {
+                        self.member = path.clone();
+                    }
+
+                    self.member_value(k, val, indexed)?;
+                    let b = self.cur.len();
+
+                    // a payload member deeper down is located only when large
+                    // enough to be worth reading alone
+                    if self.level == 1 || b as u64 - a as u64 >= mmap::PAYLOAD_LOCATOR_MIN {
+                        self.locate(&path, a, b);
+                    }
                 }
-
-                self.member_value(k, val, indexed)?;
-                let b = self.cur.len();
-
-                // a payload member deeper down is located only when large
-                // enough to be worth reading alone
-                if self.level == 1 || b as u64 - a as u64 >= mmap::PAYLOAD_LOCATOR_MIN {
-                    self.locate(&path, a, b);
+                _ => {
+                    self.member_value(k, val, indexed)?;
                 }
-            } else {
-                self.member_value(k, val, indexed)?;
             }
         }
 
@@ -1369,7 +1378,7 @@ impl<'a> BjWriter<'a> {
     /// Whether an annotation is a chunked array with an index to fill in:
     /// `_ArrayChunkIndex_` (uint64, one more entry than chunks) before an
     /// `_ArrayZipData_` list (C++ `BjWriter::indexed_chunks`).
-    fn indexed_chunks(&self, members: &[(String, Value)]) -> bool {
+    fn indexed_chunks(&self, members: &[(Key, Value)]) -> bool {
         if self.big {
             return false;
         }
@@ -1401,7 +1410,7 @@ impl<'a> BjWriter<'a> {
     /// One member of an annotation: the index and the chunk list of a chunked
     /// array written by their special forms, anything else as it lies
     /// (C++ `BjWriter::member_value`).
-    fn member_value(&mut self, name: &str, v: &Value, indexed: bool) -> Result<()> {
+    fn member_value(&mut self, name: &Key, v: &Value, indexed: bool) -> Result<()> {
         if indexed && name == "_ArrayChunkIndex_" {
             self.chunk_index(v);
         } else if indexed && name == "_ArrayZipData_" {
@@ -1552,8 +1561,8 @@ impl<'a> BjWriter<'a> {
 
 /// Whether a member's array is aligned: not those of JData annotations (sizes,
 /// compressed bytes, indices), except the plain data of `_ArrayData_`.
-fn aligned_member(key: &str) -> bool {
-    !(key.len() >= 3 && key.starts_with('_') && key.ends_with('_') && key != "_ArrayData_")
+fn aligned_member(key: &[u8]) -> bool {
+    !(key.len() >= 3 && key.starts_with(b"_") && key.ends_with(b"_") && key != b"_ArrayData_")
 }
 
 /// Whether the value tree carries the record mark (it does not yet, so this is
@@ -1580,7 +1589,7 @@ fn uniform(items: &[Value], t: &mut DType) -> bool {
 }
 
 /// The members' keys when `v` is an object of at least one member.
-fn keys_of(v: &Value) -> Option<Vec<String>> {
+fn keys_of(v: &Value) -> Option<Vec<Key>> {
     let m = v.as_object().ok()?;
     if m.is_empty() {
         return None;
@@ -1590,7 +1599,7 @@ fn keys_of(v: &Value) -> Option<Vec<String>> {
 }
 
 /// Whether `v` is an object with exactly these keys, in this order.
-fn same_keys(v: &Value, keys: &[String]) -> bool {
+fn same_keys(v: &Value, keys: &[Key]) -> bool {
     let m = match v.as_object() {
         Ok(m) => m,
         Err(_) => return false,
@@ -2059,12 +2068,12 @@ mod tests {
     #[test]
     fn a_text_field_with_a_null_stays_a_list_of_objects() {
         let somenull = Value::list(vec![
-            Value::map(vec![("s".into(), Value::string("a"))]),
-            Value::map(vec![("s".into(), Value::Null)]),
+            Value::map(vec![("s", Value::string("a"))]),
+            Value::map(vec![("s", Value::Null)]),
         ]);
         let allnull = Value::list(vec![
-            Value::map(vec![("z".into(), Value::Null)]),
-            Value::map(vec![("z".into(), Value::Null)]),
+            Value::map(vec![("z", Value::Null)]),
+            Value::map(vec![("z", Value::Null)]),
         ]);
 
         for v in [&somenull, &allnull] {
@@ -2085,9 +2094,9 @@ mod tests {
 
         for k in 0..4 {
             recs.push(Value::map(vec![
-                ("n".into(), Value::integer(vals[k], types[k])),
+                ("n", Value::integer(vals[k], types[k])),
                 (
-                    "x".into(),
+                    "x",
                     Value::Number(Number::float(0.5 * k as f64, DType::Double)),
                 ),
             ]));
@@ -2115,11 +2124,8 @@ mod tests {
 
         // a negative value beside one above INT64_MAX: no common type
         let wide = Value::list(vec![
-            Value::map(vec![("n".into(), Value::integer(-1, DType::Int8))]),
-            Value::map(vec![(
-                "n".into(),
-                Value::uinteger(1u64 << 63, DType::UInt64),
-            )]),
+            Value::map(vec![("n", Value::integer(-1, DType::Int8))]),
+            Value::map(vec![("n", Value::uinteger(1u64 << 63, DType::UInt64))]),
         ]);
         assert!(!soa_eligible(&wide, &WriteOptions::default()));
     }
@@ -2143,7 +2149,7 @@ mod tests {
                 .iter()
                 .map(|v| {
                     Value::map(vec![(
-                        "n".into(),
+                        "n",
                         Value::uinteger(
                             *v,
                             if *v <= 255 {
@@ -2169,8 +2175,8 @@ mod tests {
 
         // the signed ladder: -300 beside a uint8 takes int16, -3 billion int32
         let mixed = Value::list(vec![
-            Value::map(vec![("n".into(), Value::integer(-300, DType::Int16))]),
-            Value::map(vec![("n".into(), Value::integer(7, DType::UInt8))]),
+            Value::map(vec![("n", Value::integer(-300, DType::Int16))]),
+            Value::map(vec![("n", Value::integer(7, DType::UInt8))]),
         ]);
         let back = rd(&d(&mixed));
         assert_eq!(
@@ -2180,9 +2186,9 @@ mod tests {
 
         // a float beside integers: no common type, the records stay objects
         let flt = Value::list(vec![
-            Value::map(vec![("n".into(), Value::integer(1, DType::UInt8))]),
+            Value::map(vec![("n", Value::integer(1, DType::UInt8))]),
             Value::map(vec![(
-                "n".into(),
+                "n",
                 Value::Number(Number::float(0.5, DType::Double)),
             )]),
         ]);
@@ -2192,9 +2198,9 @@ mod tests {
     #[test]
     fn a_logical_field_writes_as_letters_and_back() {
         let recs = Value::list(vec![
-            Value::map(vec![("b".into(), Value::Bool(true))]),
-            Value::map(vec![("b".into(), Value::Bool(false))]),
-            Value::map(vec![("b".into(), Value::Null)]),
+            Value::map(vec![("b", Value::Bool(true))]),
+            Value::map(vec![("b", Value::Bool(false))]),
+            Value::map(vec![("b", Value::Null)]),
         ]);
         assert!(soa_eligible(&recs, &WriteOptions::default()));
 
@@ -2225,9 +2231,9 @@ mod tests {
             Value::nd(a)
         };
         let recs = Value::list(vec![
-            Value::map(vec![("b".into(), mk([1, 0]))]),
-            Value::map(vec![("b".into(), mk([0, 1]))]),
-            Value::map(vec![("b".into(), Value::Null)]),
+            Value::map(vec![("b", mk([1, 0]))]),
+            Value::map(vec![("b", mk([0, 1]))]),
+            Value::map(vec![("b", Value::Null)]),
         ]);
         assert!(soa_eligible(&recs, &WriteOptions::default()));
 
@@ -2244,8 +2250,8 @@ mod tests {
     #[test]
     fn a_number_field_takes_zero_bytes_for_a_null() {
         let recs = Value::list(vec![
-            Value::map(vec![("n".into(), Value::integer(7, DType::UInt8))]),
-            Value::map(vec![("n".into(), Value::Null)]),
+            Value::map(vec![("n", Value::integer(7, DType::UInt8))]),
+            Value::map(vec![("n", Value::Null)]),
         ]);
         assert!(soa_eligible(&recs, &WriteOptions::default()));
 
@@ -2259,7 +2265,7 @@ mod tests {
 
     #[test]
     fn a_text_field_becomes_a_dictionary_fixed_or_offset_column() {
-        let rec = |s: &str| Value::map(vec![("s".into(), Value::string(s))]);
+        let rec = |s: &str| Value::map(vec![("s", Value::string(s))]);
 
         // two values among four records: a dictionary of two, one index byte each
         let dict = Value::list(vec![rec("alpha"), rec("beta"), rec("alpha"), rec("beta")]);
@@ -2315,8 +2321,8 @@ mod tests {
     fn an_object_field_becomes_a_nested_schema() {
         let rec = |x: i64| {
             Value::map(vec![(
-                "p".into(),
-                Value::map(vec![("x".into(), Value::integer(x, DType::UInt8))]),
+                "p",
+                Value::map(vec![("x", Value::integer(x, DType::UInt8))]),
             )])
         };
         let recs = Value::list(vec![rec(1), rec(2)]);
@@ -2369,12 +2375,12 @@ mod tests {
         // members with different keys: no nested schema, the records stay objects
         let bad = Value::list(vec![
             Value::map(vec![(
-                "p".into(),
-                Value::map(vec![("x".into(), Value::integer(1, DType::UInt8))]),
+                "p",
+                Value::map(vec![("x", Value::integer(1, DType::UInt8))]),
             )]),
             Value::map(vec![(
-                "p".into(),
-                Value::map(vec![("y".into(), Value::integer(2, DType::UInt8))]),
+                "p",
+                Value::map(vec![("y", Value::integer(2, DType::UInt8))]),
             )]),
         ]);
         assert!(!soa_eligible(&bad, &WriteOptions::default()));
@@ -2383,7 +2389,7 @@ mod tests {
     #[test]
     fn nested_records_write_their_dimensions() {
         // a rectangular nesting of records: the dims go between # and the columns
-        let rec = |x: i64| Value::map(vec![("x".into(), Value::integer(x, DType::UInt8))]);
+        let rec = |x: i64| Value::map(vec![("x", Value::integer(x, DType::UInt8))]);
         let nested = Value::list(vec![
             Value::list(vec![rec(1), rec(2)]),
             Value::list(vec![rec(3), rec(4)]),
@@ -2419,13 +2425,13 @@ mod tests {
     fn records_that_do_not_qualify_stay_lists_of_objects() {
         // different keys between the records
         let diff = Value::list(vec![
-            Value::map(vec![("a".into(), Value::integer(1, DType::UInt8))]),
-            Value::map(vec![("b".into(), Value::integer(2, DType::UInt8))]),
+            Value::map(vec![("a", Value::integer(1, DType::UInt8))]),
+            Value::map(vec![("b", Value::integer(2, DType::UInt8))]),
         ]);
         assert!(!soa_eligible(&diff, &WriteOptions::default()));
 
         // an empty object: no keys to build a schema from
-        let empty = Value::list(vec![Value::map(vec![]), Value::map(vec![])]);
+        let empty = Value::list(vec![Value::object(), Value::object()]);
         assert!(!soa_eligible(&empty, &WriteOptions::default()));
 
         // a list whose items are not objects: not records either
@@ -2725,7 +2731,7 @@ mod tests {
 
         for (k, want) in doc.as_object().unwrap() {
             let got = back
-                .get(k)
+                .get_key(k)
                 .unwrap_or_else(|| panic!("member {k} is missing"));
             if k == "bools" {
                 // booleans read back as lists of booleans
@@ -2764,8 +2770,8 @@ mod tests {
 
         // SoA off keeps the objects as a list of objects
         let recs = Value::list(vec![
-            Value::map(vec![("a".into(), Value::integer(1, DType::UInt8))]),
-            Value::map(vec![("a".into(), Value::integer(2, DType::UInt8))]),
+            Value::map(vec![("a", Value::integer(1, DType::UInt8))]),
+            Value::map(vec![("a", Value::integer(2, DType::UInt8))]),
         ]);
         let soaoff = WriteOptions {
             soa: SoA::Off,
@@ -2863,10 +2869,10 @@ mod tests {
 
     #[test]
     fn aligned_members_skip_the_jdata_annotations() {
-        assert!(aligned_member("a"));
-        assert!(aligned_member("_ArrayData_"));
-        assert!(!aligned_member("_ArrayType_"));
-        assert!(!aligned_member("_ArraySize_"));
-        assert!(aligned_member("__")); // too short to be an annotation
+        assert!(aligned_member(b"a"));
+        assert!(aligned_member(b"_ArrayData_"));
+        assert!(!aligned_member(b"_ArrayType_"));
+        assert!(!aligned_member(b"_ArraySize_"));
+        assert!(aligned_member(b"__")); // too short to be an annotation
     }
 }

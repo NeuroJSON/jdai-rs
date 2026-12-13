@@ -1082,7 +1082,7 @@ mod tests {
         unsafe { crate::jdai_free(v) };
 
         // an object
-        let v = own(Value::map(vec![]));
+        let v = own(Value::object());
         // SAFETY: v is live.
         let t = unsafe { jdai_to_dlpack(v) };
         assert!(t.is_null());

@@ -633,6 +633,134 @@ impl std::fmt::Display for Number {
     }
 }
 
+/// An object's member name: the key's bytes as they are. This is the C++
+/// `std::string` key's equal — it holds bytes that are not UTF-8, so a document
+/// with such a key round-trips exactly and writes byte-identically.
+///
+/// Equality and hashing are on the **raw bytes**, never on a lossy conversion
+/// (which would make `a\xff` and `a\xfe` compare equal). The only lossy view is
+/// [`Key::to_str_lossy`], for display and the few places that genuinely need a
+/// Rust `&str`; there is no `Deref` to `str`, so a key can never turn lossy by
+/// accident.
+#[derive(Clone, Default)]
+pub struct Key(Arc<[u8]>);
+
+impl Key {
+    /// The key's bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The key as text, bytes that are not UTF-8 becoming U+FFFD. The one lossy
+    /// view of a key; prefer [`Key::as_bytes`], or compare keys directly.
+    pub fn to_str_lossy(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.0)
+    }
+}
+
+impl From<&str> for Key {
+    fn from(s: &str) -> Key {
+        Key(Arc::from(s.as_bytes()))
+    }
+}
+
+impl From<String> for Key {
+    fn from(s: String) -> Key {
+        Key(Arc::from(s.into_bytes()))
+    }
+}
+
+impl From<&[u8]> for Key {
+    fn from(s: &[u8]) -> Key {
+        Key(Arc::from(s))
+    }
+}
+
+impl From<Vec<u8>> for Key {
+    fn from(s: Vec<u8>) -> Key {
+        Key(s.into())
+    }
+}
+
+impl From<Arc<[u8]>> for Key {
+    fn from(s: Arc<[u8]>) -> Key {
+        Key(s)
+    }
+}
+
+/// Equality on the raw bytes.
+impl PartialEq for Key {
+    fn eq(&self, o: &Key) -> bool {
+        self.0 == o.0
+    }
+}
+
+impl Eq for Key {}
+
+/// Hashing on the raw bytes, consistent with [`PartialEq`].
+impl std::hash::Hash for Key {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+/// Comparison with text compares the bytes, so `k == key` works for a
+/// `key: &str` and a `k: &Key`.
+impl PartialEq<str> for Key {
+    fn eq(&self, o: &str) -> bool {
+        self.0.as_ref() == o.as_bytes()
+    }
+}
+
+impl PartialEq<&str> for Key {
+    fn eq(&self, o: &&str) -> bool {
+        self.0.as_ref() == o.as_bytes()
+    }
+}
+
+impl PartialEq<String> for Key {
+    fn eq(&self, o: &String) -> bool {
+        self.0.as_ref() == o.as_bytes()
+    }
+}
+
+impl PartialEq<&String> for Key {
+    fn eq(&self, o: &&String) -> bool {
+        self.0.as_ref() == o.as_bytes()
+    }
+}
+
+impl PartialEq<Key> for str {
+    fn eq(&self, o: &Key) -> bool {
+        self.as_bytes() == o.0.as_ref()
+    }
+}
+
+impl PartialEq<Key> for &str {
+    fn eq(&self, o: &Key) -> bool {
+        self.as_bytes() == o.0.as_ref()
+    }
+}
+
+impl PartialEq<Key> for String {
+    fn eq(&self, o: &Key) -> bool {
+        self.as_bytes() == o.0.as_ref()
+    }
+}
+
+/// Debug and Display are the lossy view — the bytes are the truth.
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.to_str_lossy())
+    }
+}
+
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.to_str_lossy())
+    }
+}
+
 /// A value of any of jdai's formats: null, boolean, number, string, list,
 /// object, N-D array, extension or big number.
 ///
@@ -654,8 +782,9 @@ pub enum Value {
     String(Arc<[u8]>),
     /// A list
     Array(Arc<Vec<Value>>),
-    /// An object: members in insertion order
-    Object(Arc<Vec<(String, Value)>>),
+    /// An object: members in insertion order. A member's name is a [`Key`], the
+    /// key's bytes as they are (a non-UTF-8 key round-trips, as C++'s keeps it).
+    Object(Arc<Vec<(Key, Value)>>),
     /// A typed N-D array
     Nd(Arc<NdArray>),
     /// A BJData extension (`E`)
@@ -686,9 +815,13 @@ impl Value {
         Value::Object(Arc::new(Vec::new()))
     }
 
-    /// An object of these members, in this order.
-    pub fn map(members: Vec<(String, Value)>) -> Value {
-        Value::Object(Arc::new(members))
+    /// An object of these members, in this order. The key may be anything that
+    /// turns into a [`Key`] without loss (`&str`, `String`, the bytes) -- the
+    /// conversion is the bytes themselves, never a lossy one.
+    pub fn map<K: Into<Key>>(members: Vec<(K, Value)>) -> Value {
+        Value::Object(Arc::new(
+            members.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+        ))
     }
 
     /// A string, from text.
@@ -986,7 +1119,7 @@ impl Value {
     /// # Errors
     ///
     /// [`Error::Type`] for any other kind.
-    pub fn as_object(&self) -> Result<&[(String, Value)]> {
+    pub fn as_object(&self) -> Result<&[(Key, Value)]> {
         match self {
             Value::Object(o) => Ok(o),
             _ => Err(self.wrong("an object")),
@@ -1029,6 +1162,15 @@ impl Value {
     /// A member's value, or `None` when there is no such member (or the value
     /// is not an object).
     pub fn get(&self, key: &str) -> Option<&Value> {
+        match self {
+            Value::Object(o) => o.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    /// A member's value by its name's raw bytes: the same lookup as
+    /// [`Value::get`], for a name held as a [`Key`] (which need not be UTF-8).
+    pub fn get_key(&self, key: &Key) -> Option<&Value> {
         match self {
             Value::Object(o) => o.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
@@ -1091,7 +1233,7 @@ impl Value {
             let o = Arc::make_mut(o);
             match o.iter().position(|(k, _)| k == key) {
                 Some(i) => o[i].1 = v,
-                None => o.push((key.to_string(), v)),
+                None => o.push((key.into(), v)),
             }
         }
     }
@@ -2068,7 +2210,7 @@ mod tests {
         assert_eq!(Value::array().size(), 0);
         assert_eq!(Value::list(vec![Value::integer(1, DType::Int64)]).size(), 1);
         assert_eq!(Value::object().size(), 0);
-        assert_eq!(Value::map(vec![("a".into(), Value::Null)]).size(), 1);
+        assert_eq!(Value::map(vec![("a", Value::Null)]).size(), 1);
         assert_eq!(Value::string("s").as_str().unwrap(), "s");
 
         // a number of an integer element type stays an integer, and of a floating
@@ -2103,7 +2245,7 @@ mod tests {
 
     #[test]
     fn a_member_can_be_replaced_and_removed() {
-        let mut v = Value::map(vec![("a".into(), Value::integer(1, DType::Int64))]);
+        let mut v = Value::map(vec![("a", Value::integer(1, DType::Int64))]);
         v.set("a", Value::integer(2, DType::Int64));
         v.set("b", Value::Null);
         assert_eq!(v.at("a").unwrap().as_i64().unwrap(), 2);
@@ -2146,7 +2288,7 @@ mod tests {
         v.clear();
         assert_eq!(v.size(), 0);
 
-        let mut v = Value::map(vec![("a".into(), Value::Null)]);
+        let mut v = Value::map(vec![("a", Value::Null)]);
         v.clear();
         assert_eq!(v.size(), 0);
 

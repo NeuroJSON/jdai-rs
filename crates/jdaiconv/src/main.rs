@@ -237,7 +237,8 @@ fn print_tree(v: &Value, name: &str, level: usize, maxlevel: usize) {
         let members = v.as_object().unwrap_or_default();
 
         for (k, val) in members.iter().take(LIMIT) {
-            print_tree(val, k, level + 1, maxlevel);
+            // a tree print is a display: a key that is not UTF-8 is shown lossily
+            print_tree(val, &k.to_str_lossy(), level + 1, maxlevel);
         }
 
         if members.len() > LIMIT {

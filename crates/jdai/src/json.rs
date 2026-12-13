@@ -15,7 +15,7 @@ use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::mmap::{self, MmapEntry, MmapTable};
 use crate::ryu;
-use crate::value::{NdArray, Order, Value};
+use crate::value::{Key, NdArray, Order, Value};
 
 /// How JSON text is read.
 #[derive(Clone, Debug, PartialEq)]
@@ -531,7 +531,7 @@ impl<'a> Reader<'a> {
             return Ok(Value::object());
         }
 
-        let mut members: Vec<(String, Value)> = Vec::new();
+        let mut members: Vec<(Key, Value)> = Vec::new();
 
         loop {
             p = self.skip(p);
@@ -540,7 +540,7 @@ impl<'a> Reader<'a> {
                 return Err(self.bad(p, "a member name was expected"));
             }
 
-            let key = String::from_utf8_lossy(&self.text(&mut p)?).into_owned();
+            let key = Key::from(self.text(&mut p)?);
             p = self.skip(p);
 
             if p >= self.s.len() || self.s[p] != b':' {
@@ -548,17 +548,23 @@ impl<'a> Reader<'a> {
             }
 
             p += 1;
-            if self.table.is_some() {
+            let v = if self.table.is_some() {
                 let colon = p;
                 p = self.skip(p);
-                let sub = mmap::mmap_member(&self.path, &key);
                 let before = (p - colon) as u64;
-                let v = self.located(&mut p, &sub, before)?;
-                members.push((key, v));
+                // the locator path is text: a member whose name is not UTF-8 is
+                // read inline, with no locator row
+                match std::str::from_utf8(key.as_bytes()) {
+                    Ok(ks) => {
+                        let sub = mmap::mmap_member(&self.path, ks);
+                        self.located(&mut p, &sub, before)?
+                    }
+                    Err(_) => self.value(&mut p)?,
+                }
             } else {
-                let v = self.value(&mut p)?;
-                members.push((key, v));
-            }
+                self.value(&mut p)?
+            };
+            members.push((key, v));
             p = self.skip(p);
 
             if p < self.s.len() && self.s[p] == b',' {
@@ -1218,29 +1224,37 @@ impl<'a> Writer<'a> {
                         self.wc(' ');
                     }
 
-                    if self.loc.is_some() && (level == 0 || (level == 1 && mmap::payload_key(key)))
-                    {
-                        let path = if level == 0 {
-                            mmap::mmap_member("$", key)
-                        } else {
-                            mmap::mmap_member(&self.member, key)
-                        };
-                        let a = self.out.len();
+                    // The locator path is text, so a member whose name is not
+                    // UTF-8 gets no locator (it is read with the document); its
+                    // name bytes above are kept as they are.
+                    match std::str::from_utf8(key.as_bytes()) {
+                        Ok(ks)
+                            if self.loc.is_some()
+                                && (level == 0 || (level == 1 && mmap::payload_key(ks))) =>
+                        {
+                            let path = if level == 0 {
+                                mmap::mmap_member("$", ks)
+                            } else {
+                                mmap::mmap_member(&self.member, ks)
+                            };
+                            let a = self.out.len();
 
-                        if level == 0 {
-                            self.member = path.clone();
+                            if level == 0 {
+                                self.member = path.clone();
+                            }
+
+                            self.any(val, level + 1)?;
+                            let b = self.out.len();
+
+                            // a payload member deeper down is located only when
+                            // large enough to be worth reading alone
+                            if level == 0 || (b - a) as u64 >= mmap::PAYLOAD_LOCATOR_MIN {
+                                self.locate(&path, a, b);
+                            }
                         }
-
-                        self.any(val, level + 1)?;
-                        let b = self.out.len();
-
-                        // a payload member deeper down is located only when
-                        // large enough to be worth reading alone
-                        if level == 0 || (b - a) as u64 >= mmap::PAYLOAD_LOCATOR_MIN {
-                            self.locate(&path, a, b);
+                        _ => {
+                            self.any(val, level + 1)?;
                         }
-                    } else {
-                        self.any(val, level + 1)?;
                     }
                 }
 

@@ -98,7 +98,7 @@ fn dump(v: &Value, out: &mut String) {
 
             for (k, x) in members.iter() {
                 out.push_str("key ");
-                out.push_str(&k.len().to_string());
+                out.push_str(&k.as_bytes().len().to_string());
                 out.push(' ');
                 out.push_str(&hex(k.as_bytes()));
                 out.push('\n');

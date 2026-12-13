@@ -23,7 +23,7 @@ use crate::chunks::Grid;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::ndops;
-use crate::value::{try_zeroed_vec, NdArray, Order, Value};
+use crate::value::{try_zeroed_vec, Key, NdArray, Order, Value};
 
 /// One node's slot in a parallel decode: the decoded array, or `None` for a
 /// byte stream, once its worker is done (an `Err` carries the failure).
@@ -837,8 +837,10 @@ impl<'a, 'b> Decoder<'a, 'b> {
     /// that rules out most objects.
     fn keyword_member(v: &Value) -> bool {
         v.as_object().is_ok_and(|m| {
-            m.iter()
-                .any(|(n, _)| n.len() >= 11 && (n.starts_with('_') || n.starts_with('x')))
+            m.iter().any(|(n, _)| {
+                let b = n.as_bytes();
+                b.len() >= 11 && (b.starts_with(b"_") || b.starts_with(b"x"))
+            })
         })
     }
 
@@ -1938,7 +1940,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
     fn any_members(&self, v: &Value, changed: &mut bool) -> Result<Value> {
         *changed = false;
         let m = v.as_object()?;
-        let mut out: Option<Vec<(String, Value)>> = None;
+        let mut out: Option<Vec<(Key, Value)>> = None;
 
         for (k, (name, x)) in m.iter().enumerate() {
             let mut c = false;
@@ -2457,7 +2459,9 @@ impl Encoder<'_> {
         }
 
         let limit = (n as f64 * self.o.enum_ratio) as usize;
-        let mut index: HashMap<String, u32> = HashMap::new();
+        // the enum table is keyed by the strings' raw bytes, so a string that
+        // is not UTF-8 is enumerated like any other (C++'s std::string keys)
+        let mut index: HashMap<Box<[u8]>, u32> = HashMap::new();
         let mut keys: Vec<usize> = Vec::new();
         let mut codes = vec![0u32; n];
 
@@ -2467,7 +2471,7 @@ impl Encoder<'_> {
                 continue;
             }
 
-            let Some(s) = x.as_str().ok() else {
+            let Some(s) = x.as_bytes().ok() else {
                 return Ok(None);
             };
 
@@ -2482,7 +2486,7 @@ impl Encoder<'_> {
 
             keys.push(k);
             // 1-based: code 0 means null (C++ stores keys.size() after the push)
-            index.insert(s.to_string(), keys.len() as u32);
+            index.insert(s.to_vec().into_boxed_slice(), keys.len() as u32);
             codes[k] = keys.len() as u32;
         }
 
@@ -2609,7 +2613,7 @@ impl Encoder<'_> {
         }
 
         if let Ok(obj) = v.as_object() {
-            let mut m: Option<Vec<(String, Value)>> = None;
+            let mut m: Option<Vec<(Key, Value)>> = None;
 
             for (k, (name, x)) in obj.iter().enumerate() {
                 // a _ByteStream_ member's payload goes out as it is (Base64
@@ -2643,8 +2647,10 @@ impl Encoder<'_> {
 /// either of the two escapes some writers use for the underscore) and a
 /// non-complex one-byte-per-element, non-Char array. Its payload is written
 /// as it is, never annotated (C++ `byte_stream`).
-fn byte_stream_member(name: &str, x: &Value) -> bool {
-    (name == "_ByteStream_" || name == "x0x5F_ByteStream_" || name == "x_ByteStream_")
+fn byte_stream_member(name: &Key, x: &Value) -> bool {
+    (name.as_bytes() == b"_ByteStream_"
+        || name.as_bytes() == b"x0x5F_ByteStream_"
+        || name.as_bytes() == b"x_ByteStream_")
         && x.as_ndarray()
             .is_ok_and(|a| !a.complex && a.dtype.size() == 1 && a.dtype != DType::Char)
 }
@@ -2987,7 +2993,7 @@ fn splice_encoded(
     }
 
     if let Ok(m) = v.as_object() {
-        let mut out: Option<Vec<(String, Value)>> = None;
+        let mut out: Option<Vec<(Key, Value)>> = None;
 
         for (k, (name, x)) in m.iter().enumerate() {
             let nx = splice_encoded(x, done, at, o)?;

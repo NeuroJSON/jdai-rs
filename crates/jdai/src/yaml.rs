@@ -27,7 +27,7 @@
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::json::{self, JsonReadOptions, JsonWriteOptions, NonFinite};
-use crate::value::{Kind, NdArray, Order, Value};
+use crate::value::{Key, Kind, NdArray, Order, Value};
 use std::collections::BTreeMap;
 
 // ----------------------------------------------------------------------
@@ -879,7 +879,7 @@ impl Parser<'_> {
 
         // the merged keys first, then the mapping's own (as PyYAML orders them);
         // an own key that was merged keeps the merged key's place
-        let mut merged: Vec<(String, Value)> = Vec::new();
+        let mut merged: Vec<(Key, Value)> = Vec::new();
         for mg in &merges {
             let src: Vec<Value> = if let Value::Array(a) = mg {
                 a.to_vec()
@@ -916,7 +916,7 @@ impl Parser<'_> {
                 }
             }
             if !have {
-                merged.push((k, val));
+                merged.push((k.into(), val));
             }
         }
 
@@ -2005,12 +2005,18 @@ impl YamlWriter<'_> {
         Ok(true)
     }
 
-    fn key_text(&self, k: &str) -> Result<String> {
-        if plain_ok(k) {
-            return Ok(k.to_string());
+    fn key_text(&self, k: &Key) -> Result<String> {
+        // YAML is a text serialization: a key that is not UTF-8 cannot be
+        // represented in it, so its bytes are converted lossily here (string
+        // values are handled the same way below).
+        let k = k.to_str_lossy();
+
+        if plain_ok(&k) {
+            return Ok(k.into_owned());
         }
+
         let mut r = String::new();
-        quote(&mut r, k);
+        quote(&mut r, &k);
         Ok(r)
     }
 
@@ -2620,8 +2626,8 @@ mod tests {
                 ]),
             ]),
         ));
-        let r1 = Value::map(vec![("id".into(), Value::integer(1, DType::Int64))]);
-        let r2 = Value::map(vec![("id".into(), Value::integer(2, DType::Int64))]);
+        let r1 = Value::map(vec![("id", Value::integer(1, DType::Int64))]);
+        let r2 = Value::map(vec![("id", Value::integer(2, DType::Int64))]);
         m.push(("recs".into(), Value::list(vec![r1, r2])));
         m.push(("empty".into(), Value::list(vec![])));
         m.push(("mat".into(), Value::nd(a)));

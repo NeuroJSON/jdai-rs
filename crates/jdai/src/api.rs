@@ -1387,7 +1387,7 @@ fn set_at(v: &mut Value, steps: &[crate::mmap::MmapStep], val: Value) -> Result<
     let i = match m.iter().position(|(k, _)| k == &s.name) {
         Some(i) => i,
         None => {
-            m.push((s.name.clone(), Value::Null));
+            m.push((s.name.clone().into(), Value::Null));
             m.len() - 1
         }
     };

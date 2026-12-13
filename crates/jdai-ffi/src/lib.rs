@@ -858,7 +858,7 @@ pub extern "C" fn jdai_new_array() -> *mut jdai_value {
 
 #[no_mangle]
 pub extern "C" fn jdai_new_object() -> *mut jdai_value {
-    own(Value::map(Vec::new()))
+    own(Value::object())
 }
 
 /// An N-D array; `data` (numel elements, interleaved pairs when complex) is copied,
