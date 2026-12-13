@@ -543,6 +543,10 @@ pub fn save_bytes(v: &Value, o: &SaveOptions) -> Result<Vec<u8>> {
             Format::Bjdata => {
                 let (doc, loc) = bjwrite::dump_located(&e, &o.binary)?;
                 let mut out = mmap::table_for_document(&loc, doc.len() as u64, o.binary.align)?;
+                // room for the whole document up front: extending a small table
+                // buffer to the document's size would otherwise grow it by
+                // doubling, copying the (large) payload on the way
+                out.reserve(doc.len());
                 out.extend_from_slice(&doc);
                 Ok(out)
             }
@@ -580,6 +584,9 @@ fn json_with_table(e: &Value, o: &SaveOptions) -> Result<Vec<u8>> {
     let jo = json_options(o);
     let (doc, loc) = json::dump_located(e, &jo)?;
     let mut out = mmap::table_for(&loc, doc.len() as u64, true, 2, 1)?;
+    // room for the document and the two newlines up front, so appending them
+    // does not grow the buffer by doubling
+    out.reserve(doc.len() + 2);
     out.extend_from_slice(b"\n");
     out.extend_from_slice(doc.as_bytes());
     out.extend_from_slice(b"\n");
