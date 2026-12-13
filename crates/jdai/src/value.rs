@@ -147,6 +147,24 @@ fn touch_pages(p: &mut [u8]) {
     });
 }
 
+/// Zero reused memory on jdai's threads.
+fn fill_zero(p: &mut [u8]) {
+    let n = p.len();
+    let nt = std::cmp::min(jdai_codecs::parallel::threads(), n >> 20);
+
+    if nt <= 1 {
+        p.fill(0);
+        return;
+    }
+
+    let chunk = n.div_ceil(nt).div_ceil(4096) * 4096;
+    std::thread::scope(|s| {
+        for c in p.chunks_mut(chunk) {
+            s.spawn(move || c.fill(0));
+        }
+    });
+}
+
 /// Copy `src` into `dst` (the same length) on jdai's threads when it is
 /// large: one thread copying 32 MiB into fresh memory spends most of its time
 /// in page faults that several threads take in parallel.
@@ -171,15 +189,23 @@ impl Buffer {
     /// `n` zeroed bytes in a large block, its pages faulted in; `None` below
     /// [`LARGE`] or when the mapping fails (then the caller falls back to an
     /// ordinary vector, and an impossible size surfaces as its error).
-    fn large(n: usize, touch: bool) -> Option<Buffer> {
+    fn large(n: usize, zeroed: bool) -> Option<Buffer> {
         if n < LARGE {
             return None;
         }
 
-        let mut a = jdai_mmap::AnonBuf::zeroed(n).ok()?;
+        // the spare mapping a dropped large buffer left, when it fits (its
+        // pages are in already; cleared when zeros are asked for), else a
+        // fresh one, its pages faulted in when zeros are asked for (a copy
+        // into it faults them itself, in parallel)
+        let (mut a, fresh) = jdai_mmap::AnonBuf::reuse_or_zeroed(n).ok()?;
 
-        if touch {
-            touch_pages(a.as_mut_bytes());
+        if zeroed {
+            if fresh {
+                touch_pages(a.as_mut_bytes());
+            } else {
+                fill_zero(a.as_mut_bytes());
+            }
         }
 
         Some(Buffer::Large(a))
@@ -1796,6 +1822,27 @@ impl FromValue for NdArray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_zeroed_buffer_is_zeros_even_after_a_dirty_one_was_dropped() {
+        // large buffers reuse the mapping a dropped one left: zeroed() must
+        // clear it, copy_of() must overwrite all of it
+        for _ in 0..3 {
+            let mut d = Buffer::zeroed(5 << 20);
+            assert!(matches!(d, Buffer::Large(_)) || cfg!(target_arch = "wasm32"));
+            assert!(d.iter().all(|&x| x == 0));
+            d.as_mut_slice().fill(0xAB);
+            drop(d);
+        }
+        let src: Vec<u8> = (0..(5usize << 20)).map(|k| (k % 251) as u8).collect();
+        let mut d = Buffer::zeroed(5 << 20);
+        d.as_mut_slice().fill(0xCD);
+        drop(d);
+        let c = Buffer::copy_of(&src);
+        assert!(c.as_slice() == &src[..]);
+        drop(c);
+        assert!(Buffer::try_zeroed(5 << 20).unwrap().iter().all(|&x| x == 0));
+    }
 
     #[test]
     fn the_kinds_and_their_names() {
