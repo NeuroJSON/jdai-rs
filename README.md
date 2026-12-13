@@ -18,7 +18,7 @@ MessagePack and member-read paths, slower on zstd, lz4 and raw BJData save;
 |---|---|
 | `crates/jdai` | the library: value model, JSON/BJData/UBJSON/MessagePack, JData, JSON-Mmap |
 | `crates/jdai-codecs` | the codecs: deflate/zlib, zstd, lz4, lzma, xz, labelac, base64, shuffle |
-| `crates/jdai-mmap` | read-only file mapping — the workspace's one home for `mmap`'s unsafe, behind a safe `MappedFile` |
+| `crates/jdai-mmap` | file mapping — the workspace's one home for `mmap`'s unsafe, behind a safe `MappedFile`; the mapping is private and writable (copy-on-write), as C++ jdai's |
 | `crates/jdaiconv` | command-line converter (port of `tools/jdaiconv.cpp`) |
 | `crates/jdai-ffi` | the C ABI (port of `include/jdai/jdai.h`), for C, Fortran and MATLAB callers |
 | `crates/jdai-python` | the PyO3 module (port of `bindings/python`), with numpy arrays for the N-D arrays |
