@@ -2143,9 +2143,8 @@ impl Encoder<'_> {
                 return Ok(Value::string(String::from_utf8_lossy(&z)));
             }
 
-            return Ok(Value::string(String::from_utf8_lossy(&base64::encode(
-                &z, 1,
-            ))));
+            // Base64 text is ASCII: stored as it is, without a UTF-8 pass
+            return Ok(Value::string_bytes(base64::encode(&z, 1)));
         }
 
         let mut b = NdArray::make(DType::UInt8, &[z.len() as u64], Order::RowMajor, false)?;

@@ -89,7 +89,21 @@ pub fn encode(p: &[u8], mode: i32) -> Vec<u8> {
 
 /// Encode whole triples (4*ntri characters out of 3*ntri bytes).
 fn triples(p: &[u8], dst: &mut Vec<u8>) {
-    for t in p.chunks_exact(3) {
+    // 16 triples at a time through a stack block, appended at once (a push
+    // per character checked the capacity 4 times a triple)
+    let mut blocks = p.chunks_exact(48);
+    for blk in &mut blocks {
+        let mut o = [0u8; 64];
+        for (t, c) in blk.chunks_exact(3).zip(o.chunks_exact_mut(4)) {
+            let v = (t[0] as u32) << 16 | (t[1] as u32) << 8 | t[2] as u32;
+            c[0] = B64[(v >> 18) as usize & 63];
+            c[1] = B64[(v >> 12) as usize & 63];
+            c[2] = B64[(v >> 6) as usize & 63];
+            c[3] = B64[v as usize & 63];
+        }
+        dst.extend_from_slice(&o);
+    }
+    for t in blocks.remainder().chunks_exact(3) {
         let v = (t[0] as u32) << 16 | (t[1] as u32) << 8 | t[2] as u32;
         dst.push(B64[(v >> 18) as usize & 63]);
         dst.push(B64[(v >> 12) as usize & 63]);

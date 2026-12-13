@@ -1080,8 +1080,18 @@ impl<'a> Writer<'a> {
     fn string(&mut self, s: &[u8]) {
         self.wc('"');
         let mut run = 0usize;
+        let mut k = 0usize;
 
-        for (k, &b) in s.iter().enumerate() {
+        while k < s.len() {
+            // skip 8 bytes at a time while none needs an escape (no quote,
+            // backslash, control byte, or slash when slashes are escaped)
+            if k + 8 <= s.len() && !needs_escape8(&s[k..k + 8], self.o.escape_slash) {
+                k += 8;
+                continue;
+            }
+            let at = k;
+            let b = s[at];
+            k += 1;
             let esc: Option<&str> = match b {
                 b'"' => Some("\\\""),
                 b'\\' => Some("\\\\"),
@@ -1100,8 +1110,8 @@ impl<'a> Writer<'a> {
 
             let Some(esc) = esc else { continue };
 
-            self.wb(&s[run..k]);
-            run = k + 1;
+            self.wb(&s[run..at]);
+            run = at + 1;
 
             if esc.is_empty() {
                 self.ws(&format!("\\u{:04x}", b));
@@ -1395,9 +1405,64 @@ pub fn dump_located(v: &Value, o: &JsonWriteOptions) -> Result<(Vec<u8>, MmapTab
     Ok((out, loc))
 }
 
+/// Whether any of 8 bytes needs an escape in a JSON string: a quote, a
+/// backslash, a byte below 0x20, or a slash when slashes are escaped (the
+/// zero-byte test on each pattern; no false negatives, so a clear word is
+/// copied as it is).
+fn needs_escape8(w: &[u8], slash: bool) -> bool {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let w = u64::from_le_bytes(w.try_into().expect("8 bytes"));
+    let zero = |x: u64| x.wrapping_sub(ONES) & !x & HIGH;
+    let ctl = w.wrapping_sub(ONES * 0x20) & !w & HIGH;
+    let mut hit = ctl | zero(w ^ (ONES * b'"' as u64)) | zero(w ^ (ONES * b'\\' as u64));
+    if slash {
+        hit |= zero(w ^ (ONES * b'/' as u64));
+    }
+    hit != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strings_are_escaped_at_every_offset() {
+        // the writer skips 8 plain bytes at a time: each escapable byte at
+        // each offset must still be escaped, and the text read back as it was
+        for slash in [false, true] {
+            let o = JsonWriteOptions {
+                escape_slash: slash,
+                ..Default::default()
+            };
+            for n in 0..24usize {
+                for special in [b'"', b'\\', b'\n', 0x01, 0x1F, b'/', 0xC3] {
+                    let mut t: Vec<u8> = (0..n).map(|k| b'a' + (k % 26) as u8).collect();
+                    t.push(special);
+                    t.extend_from_slice(b"0123456789abcdef");
+                    let out = dump_bytes(&Value::string_bytes(&t), &o).unwrap();
+                    let back = parse_bytes(&out, &JsonReadOptions::default()).unwrap();
+                    assert_eq!(back, Value::string_bytes(&t), "n={n} byte={special:#x}");
+                    let raw = out[1..out.len() - 1]
+                        .iter()
+                        .filter(|&&b| b == special)
+                        .count();
+                    match special {
+                        // an escaped quote keeps its quote byte; the round trip checks it
+                        b'\n' | 0x01 | 0x1F => {
+                            assert_eq!(raw, 0, "n={n} {special:#x} escaped")
+                        }
+                        b'/' => assert_eq!(
+                            out.windows(2).any(|w| w == b"\\/"),
+                            slash,
+                            "n={n} slash escaped only when asked"
+                        ),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn strings_end_at_the_right_byte_whatever_their_alignment() {
