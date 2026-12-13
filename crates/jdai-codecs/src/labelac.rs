@@ -43,6 +43,12 @@ const LANES: usize = 256; // the encoder's most lanes (at least 1)
 const LANE_BITS: u32 = 13; // labelac's encoder: a lane per 2^13 positions
 const SPARSE_LANE_BITS: u32 = 11; // slabelac's: a lane per 2^11
 const BLOCK_BITS: u32 = 2; // slabelac's blocks: 4 x 4 x 4
+const DENSE_SYMBOLS: u32 = 256; // larger alphabets keep a context's counts sparse
+/// slabelac's coarse pass codes K + 1 symbols (the labels and "mixed"), each
+/// with a frequency of at least 1 out of KM: K = 65536 does not fit, and the
+/// table the C++ makes from it (its unsigned arithmetic wrapping) decodes to
+/// zeros. So slabelac takes at most 65535 labels; labelac takes 65536.
+const SPARSE_MAX_SYMBOLS: u64 = MAX_SYMBOLS - 1;
 
 /// Appends `v` as an LEB128 varint.
 fn put_varint(out: &mut Vec<u8>, mut v: u64) {
@@ -98,10 +104,164 @@ where
     Ok(())
 }
 
+/// A context's counts for a large alphabet, and its quantized table: the C++
+/// `Row`. A count of 1 stays 1 when halved, and many distinct labels make
+/// about as many contexts, each meeting only a few symbols: so only the counts
+/// other than 1 are kept (k per context would grow as the square of the
+/// labels: 16384 labels took 8 GB, 65536 would need 64 GB). Its table holds
+/// those symbols (and the one given the rounding rest), with their
+/// frequencies and their starts' excess over `d` per symbol before them;
+/// every other symbol has frequency `d`. The same numbers as a full table, by
+/// the same integer arithmetic, so the streams are unchanged.
+#[derive(Default)]
+struct Row {
+    sym: Vec<u32>,  // the symbols counted, ascending
+    cnt: Vec<u64>,  // their counts
+    tsym: Vec<u32>, // the table's symbols
+    tfr: Vec<u32>,  // and frequencies
+    texc: Vec<u64>, // their starts minus d per symbol before them
+    d: u32,         // every other symbol's frequency
+}
+
+impl Row {
+    /// Symbol s's count, 1 when not counted yet, raised by inc.
+    fn add(&mut self, s: u32, inc: u64) {
+        match self.sym.binary_search(&s) {
+            Ok(i) => self.cnt[i] += inc,
+            Err(i) => {
+                self.sym.insert(i, s);
+                self.cnt.insert(i, 1 + inc);
+            }
+        }
+    }
+
+    /// The table of k symbols for total tot; returns the symbol given the
+    /// rounding rest. The arithmetic wraps and truncates as the C++'s
+    /// unsigned arithmetic does: slabelac's coarse pass of 65536 labels has
+    /// k = 65537 > KM, so KM - k wraps there, and the stream is what the C++
+    /// writes from it.
+    fn table(&mut self, k: u32, tot: u64) -> u32 {
+        let mut mx: u64 = 1;
+        let mut b: u32 = 0;
+
+        for (i, &c) in self.cnt.iter().enumerate() {
+            // the first of the largest counts (0 when all are 1)
+            if c > mx {
+                mx = c;
+                b = self.sym[i];
+            }
+        }
+
+        let scale = KM.wrapping_sub(u64::from(k));
+        let dd = 1 + scale / tot;
+        let mut sum = (u64::from(k) - self.sym.len() as u64).wrapping_mul(dd);
+        self.d = dd as u32;
+        self.tsym.clear();
+        self.tfr.clear();
+
+        if mx == 1 && self.sym.first() != Some(&0) {
+            // symbol 0, uncounted, takes the rest: an entry of its own
+            self.tsym.push(0);
+            self.tfr.push(self.d);
+        }
+
+        for (i, &s) in self.sym.iter().enumerate() {
+            let fr = (1 + self.cnt[i].wrapping_mul(scale) / tot) as u32;
+            self.tsym.push(s);
+            self.tfr.push(fr);
+            sum = sum.wrapping_add(u64::from(fr));
+        }
+
+        self.texc.resize(self.tsym.len(), 0);
+        let mut exc: u64 = 0;
+
+        for i in 0..self.tsym.len() {
+            if self.tsym[i] == b {
+                self.tfr[i] = self.tfr[i].wrapping_add(KM.wrapping_sub(sum) as u32);
+            }
+
+            self.texc[i] = exc;
+            exc = exc.wrapping_add(u64::from(self.tfr[i].wrapping_sub(self.d)));
+        }
+
+        b
+    }
+
+    /// Symbol s's frequency and start.
+    fn fs(&self, s: u32) -> (u32, u32) {
+        let i = self.tsym.partition_point(|&t| t < s);
+        let exc = if i < self.tsym.len() {
+            self.texc[i]
+        } else {
+            match (self.texc.last(), self.tfr.last()) {
+                (Some(&e), Some(&f)) => {
+                    e.wrapping_add(u64::from(f)).wrapping_sub(u64::from(self.d))
+                }
+                _ => 0,
+            }
+        };
+        let st = (u64::from(s) * u64::from(self.d)).wrapping_add(exc) as u32;
+        let f = if i < self.tsym.len() && self.tsym[i] == s {
+            self.tfr[i]
+        } else {
+            self.d
+        };
+        (f, st)
+    }
+
+    /// The symbol whose [start, start + f) holds slot (of k symbols).
+    fn find(&self, k: u32, slot: u32) -> u32 {
+        let d = u64::from(self.d);
+        let slot = u64::from(slot);
+        // the table entries starting at or before slot
+        let mut lo_i = 0usize;
+        let mut hi = self.tsym.len();
+
+        while lo_i < hi {
+            let mid = (lo_i + hi) / 2;
+
+            if (u64::from(self.tsym[mid]) * d).wrapping_add(self.texc[mid]) <= slot {
+                lo_i = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+
+        let mut b: u64 = 0;
+        let mut base: u64 = 0;
+
+        if lo_i > 0 {
+            let j = lo_i - 1;
+            let s0 = (u64::from(self.tsym[j]) * d).wrapping_add(self.texc[j]);
+            let end = s0.wrapping_add(u64::from(self.tfr[j]));
+
+            if slot < end {
+                return self.tsym[j];
+            }
+
+            b = u64::from(self.tsym[j]) + 1;
+            base = end;
+        }
+
+        if d == 0 {
+            return k - 1; // (only a wrapped table; the C++ divides by zero here)
+        }
+
+        b = b.wrapping_add(slot.wrapping_sub(base) / d);
+        if b < u64::from(k) {
+            b as u32
+        } else {
+            k - 1
+        }
+    }
+}
+
 /// The adaptive counts of the contexts met so far, and their quantized
 /// tables: the C++ `Model`.
 struct Model {
     k: u32,
+    large: bool,      // k > DENSE_SYMBOLS: sparse counts in rows
+    rows: Vec<Row>,   // (large) each context's sparse counts, else counts/freq/start:
     counts: Vec<u64>, // k counts per context, in order of first use
     total: Vec<u64>,  // each context's total count
     freq: Vec<u32>,   // k quantized frequencies and starts per context
@@ -120,6 +280,8 @@ impl Model {
         let ids = u64::from(k) * u64::from(k) * u64::from(k);
         Self {
             k,
+            large: k > DENSE_SYMBOLS,
+            rows: Vec::new(),
             counts: Vec::new(),
             total: Vec::new(),
             freq: Vec::new(),
@@ -150,15 +312,25 @@ impl Model {
 
         let c = self.total.len() as u32;
         let k = self.k as usize;
-        // a new context starts at 1 for every symbol (the C++ resize fills 1)
-        self.counts.resize(self.counts.len() + k, 1);
-        let row = &mut self.counts[c as usize * k..][..k];
-        row[l as usize] += KVOTE;
-        row[u as usize] += KVOTE;
-        row[f as usize] += KVOTE;
+
+        if self.large {
+            let mut row = Row::default();
+            row.add(l, KVOTE);
+            row.add(u, KVOTE);
+            row.add(f, KVOTE);
+            self.rows.push(row);
+        } else {
+            // a new context starts at 1 for every symbol (the C++ resize fills 1)
+            self.counts.resize(self.counts.len() + k, 1);
+            let row = &mut self.counts[c as usize * k..][..k];
+            row[l as usize] += KVOTE;
+            row[u as usize] += KVOTE;
+            row[f as usize] += KVOTE;
+            self.freq.resize(self.freq.len() + k, 0);
+            self.start.resize(self.start.len() + k, 0);
+        }
+
         self.total.push(k as u64 + 3 * KVOTE);
-        self.freq.resize(self.freq.len() + k, 0);
-        self.start.resize(self.start.len() + k, 0);
         self.big.push(0);
         self.dirty.push(1);
         self.mark.push(0);
@@ -179,6 +351,12 @@ impl Model {
         }
 
         self.dirty[c as usize] = 0;
+
+        if self.large {
+            self.big[c as usize] = self.rows[c as usize].table(self.k, self.total[c as usize]);
+            return;
+        }
+
         let k = self.k as usize;
         let row = &self.counts[c as usize * k..][..k];
         let tot = self.total[c as usize];
@@ -209,9 +387,25 @@ impl Model {
         self.big[c as usize] = b; // (the largest count also has the largest frequency)
     }
 
+    /// Symbol s's frequency and start in context c's table.
+    fn fs(&self, c: u32, s: u32) -> (u32, u32) {
+        if self.large {
+            self.rows[c as usize].fs(s)
+        } else {
+            let i = c as usize * self.k as usize + s as usize;
+            (self.freq[i], self.start[i])
+        }
+    }
+
     fn add(&mut self, c: u32, s: u32, plane: u64) {
         let k = self.k as usize;
-        self.counts[c as usize * k + s as usize] += KINC;
+
+        if self.large {
+            self.rows[c as usize].add(s, KINC);
+        } else {
+            self.counts[c as usize * k + s as usize] += KINC;
+        }
+
         self.total[c as usize] += KINC;
 
         if self.mark[c as usize] != plane {
@@ -221,15 +415,35 @@ impl Model {
     }
 
     /// After a plane: halve every touched context while its total is above
-    /// KLIMIT.
+    /// KLIMIT, and until every count is 1 (with k = 65536 symbols the total
+    /// never gets below the limit: the old loop never ended).
     fn settle(&mut self) {
         let k = self.k as usize;
+        let kk = u64::from(self.k);
 
         for &c in &self.touched {
-            let row = &mut self.counts[c as usize * k..][..k];
             self.dirty[c as usize] = 1;
 
-            while self.total[c as usize] > KLIMIT {
+            if self.large {
+                let r = &mut self.rows[c as usize];
+
+                while self.total[c as usize] > KLIMIT && self.total[c as usize] != kk {
+                    let mut tot = kk - r.sym.len() as u64;
+
+                    for v in r.cnt.iter_mut() {
+                        *v = (*v + 1) >> 1;
+                        tot += *v;
+                    }
+
+                    self.total[c as usize] = tot;
+                }
+
+                continue;
+            }
+
+            let row = &mut self.counts[c as usize * k..][..k];
+
+            while self.total[c as usize] > KLIMIT && self.total[c as usize] != kk {
                 let mut tot: u64 = 0;
 
                 for v in row.iter_mut() {
@@ -402,7 +616,6 @@ where
     let mut m = Model::new(k);
     let layer = g.layer as usize;
     let nx = g.nx as usize;
-    let kk = k as usize;
 
     for t in 0..g.planes {
         // the plane's contexts and symbols, in coding order; the counts are
@@ -422,8 +635,9 @@ where
             );
             m.table(c);
             let s = sym[e];
-            fq.push(m.freq[c as usize * kk + s as usize]);
-            st.push(m.start[c as usize * kk + s as usize]);
+            let (f, b) = m.fs(c, s);
+            fq.push(f);
+            st.push(b);
             got.push((c, s));
             Ok(())
         })?;
@@ -618,19 +832,34 @@ where
             r.lane = if r.lane + 1 == nlanes { 0 } else { r.lane + 1 };
             let slot = (*xs & 0xFFFF) as u32;
             let mut s = m.big[c as usize]; // nearly always the one inside a region
-            let sr = &m.start[c as usize * kk..][..kk];
-            let fr = &m.freq[c as usize * kk..][..kk];
+            let (fs, ss);
 
-            if slot < sr[s as usize] || slot - sr[s as usize] >= fr[s as usize] {
-                s = 0;
+            if m.large {
+                let row = &m.rows[c as usize];
+                let (mut f0, mut s0) = row.fs(s);
 
-                while s + 1 < k && sr[(s + 1) as usize] <= slot {
-                    s += 1;
+                if slot < s0 || slot - s0 >= f0 {
+                    s = row.find(k, slot);
+                    (f0, s0) = row.fs(s);
                 }
+
+                (fs, ss) = (f0, s0);
+            } else {
+                let sr = &m.start[c as usize * kk..][..kk];
+                let fr = &m.freq[c as usize * kk..][..kk];
+
+                if slot < sr[s as usize] || slot - sr[s as usize] >= fr[s as usize] {
+                    s = 0;
+
+                    while s + 1 < k && sr[(s + 1) as usize] <= slot {
+                        s += 1;
+                    }
+                }
+
+                (fs, ss) = (fr[s as usize], sr[s as usize]);
             }
 
-            *xs = u64::from(fr[s as usize]) * (*xs >> 16) + u64::from(slot)
-                - u64::from(sr[s as usize]);
+            *xs = u64::from(fs) * (*xs >> 16) + u64::from(slot) - u64::from(ss);
 
             if *xs < KLOW {
                 if r.at + 2 > r.n {
@@ -801,6 +1030,12 @@ pub fn slabelac_compress(p: &[u8], es: usize, nx: u64, ny: u64) -> Result<Vec<u8
         return Ok(out);
     }
 
+    if u64::from(k) > SPARSE_MAX_SYMBOLS {
+        return Err(BadData(
+            "slabelac: 65536 distinct values do not fit its coarse pass (at most 65535; labelac takes 65536)".into(),
+        ));
+    }
+
     let g = Shape::new(nx, ny, sym.len() as u64);
     let b = BLOCK_BITS;
     let bl = Blocks::new(b, g);
@@ -866,6 +1101,15 @@ pub fn slabelac_decompress(p: &[u8], limit: usize) -> Result<Vec<u8>> {
 
     if h.k == 1 {
         return values_of(None, &h);
+    }
+
+    if h.k > SPARSE_MAX_SYMBOLS {
+        // what C++ jdai 0.2.1 writes for 65536 labels cannot be decoded: an
+        // error, not an array of zeros
+        return Err(BadData(
+            "slabelac: a stream of 65536 distinct values (its coarse pass cannot be decoded)"
+                .into(),
+        ));
     }
 
     let mut at = h.at;
@@ -1052,5 +1296,109 @@ mod tests {
         // a truncated varint is an error
         let mut at = 0;
         assert!(get_varint(&[0x80], &mut at).is_err());
+    }
+
+    /// A pseudo-random symbol sequence (xorshift), skewed toward small symbols
+    /// so that counts grow, halve and fall back to 1.
+    fn skewed(n: usize, k: u32, mut x: u64) -> Vec<u32> {
+        (0..n)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let r = (x % u64::from(k)) as u32;
+                if i % 3 == 0 {
+                    r
+                } else {
+                    r % (1 + k / 16)
+                }
+            })
+            .collect()
+    }
+
+    /// A large alphabet's sparse rows give every symbol the frequency and
+    /// start a full table of k counts gives, and find() the symbol a dense
+    /// search finds: the same stream, by the same integer arithmetic.
+    #[test]
+    fn sparse_rows_match_the_dense_tables() {
+        for k in [257u32, 300, 1000, 5000] {
+            let mut sparse = Model::new(k);
+            let mut dense = Model::new(k);
+            dense.large = false;
+            assert!(sparse.large);
+            let syms = skewed(20000, k, 0x9E37_79B9 + u64::from(k));
+
+            for (t, w) in syms.chunks(97).enumerate() {
+                let mut got = Vec::new();
+
+                for (j, &s) in w.iter().enumerate() {
+                    let (l, u, f) = (s % 3, (s + j as u32) % 2, 0);
+                    let cs = sparse.context(l, u, f);
+                    let cd = dense.context(l, u, f);
+                    assert_eq!(cs, cd);
+                    sparse.table(cs);
+                    dense.table(cd);
+                    assert_eq!(sparse.big[cs as usize], dense.big[cd as usize]);
+
+                    for q in [0, s, k / 2, k - 1] {
+                        assert_eq!(sparse.fs(cs, q), dense.fs(cd, q), "k {k} symbol {q}");
+                    }
+
+                    let row = &sparse.rows[cs as usize];
+                    let st = &dense.start[cd as usize * k as usize..][..k as usize];
+
+                    for slot in (0..KM as u32).step_by(997) {
+                        let want = st.partition_point(|&b| b <= slot) as u32 - 1;
+                        assert_eq!(row.find(k, slot), want, "k {k} slot {slot}");
+                    }
+
+                    got.push((cs, s));
+                }
+
+                for &(c, s) in &got {
+                    sparse.add(c, s, t as u64 + 1);
+                    dense.add(c, s, t as u64 + 1);
+                }
+
+                sparse.settle();
+                dense.settle();
+                assert_eq!(sparse.total, dense.total);
+            }
+        }
+    }
+
+    /// 65536 distinct labels: the counts settle once every one is 1 (the
+    /// total never gets below the limit), and memory stays small; both used to
+    /// fail (an endless loop; 16384 labels took 8 GB). slabelac refuses them.
+    #[test]
+    fn the_largest_alphabet_round_trips() {
+        let k = 65536u32;
+        let mut v: Vec<u32> = (0..2 * k).map(|i| i % k).collect();
+        let mut x = 12345u64;
+
+        for i in (1..v.len()).rev() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            v.swap(i, (x % (i as u64 + 1)) as usize);
+        }
+
+        let p: Vec<u8> = v.iter().flat_map(|e| e.to_le_bytes()).collect();
+
+        let c = labelac_compress(&p, 4, 512, 16).expect("it compresses");
+        assert_eq!(labelac_decompress(&c, 0).expect("it decompresses"), p);
+        // slabelac's coarse pass would need 65537 symbols: refused, both ways
+        assert!(slabelac_compress(&p, 4, 512, 16).is_err());
+        let mut v2 = c.clone();
+        v2[0] = 2;
+        assert!(slabelac_decompress(&v2, 0).is_err());
+        // 65535 labels still fit it
+        let q: Vec<u8> = v
+            .iter()
+            .map(|&e| e.min(k - 2))
+            .flat_map(|e| e.to_le_bytes())
+            .collect();
+        let c = slabelac_compress(&q, 4, 512, 16).expect("it compresses");
+        assert_eq!(slabelac_decompress(&c, 0).expect("it decompresses"), q);
     }
 }
