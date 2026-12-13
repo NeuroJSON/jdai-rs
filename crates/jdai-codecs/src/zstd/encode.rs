@@ -592,9 +592,11 @@ fn encode_literals(out: &mut Vec<u8>, lit: &[u8]) {
     }
 
     let stream = |o: &mut Vec<u8>, q: &[u8]| {
-        let mut bw = BackWriter::new();
+        // room for the stream up front (codes are at most 11 bits); each
+        // code fits its length, so no mask
+        let mut bw = BackWriter::with_capacity(q.len() * 2 + 16);
         for &b in q.iter().rev() {
-            bw.put(code[b as usize] as u64, len[b as usize]);
+            bw.put_code(code[b as usize] as u64, len[b as usize]);
         }
         bw.finish();
         o.extend_from_slice(&bw.out);
@@ -1070,7 +1072,16 @@ impl<'a> Matcher<'a> {
             return;
         }
 
-        if self.next_insert < end {
+        if end - std::cmp::min(end, self.next_insert) <= 2 {
+            // one or two positions (the common call from find and the parse
+            // loop): directly, without setting up the windows below
+            while self.next_insert < end {
+                let h = self.hash(self.next_insert);
+                self.prev[self.next_insert & self.wmask as usize] = self.head[h];
+                self.head[h] = self.next_insert as u32 + 1;
+                self.next_insert += 1;
+            }
+        } else if self.next_insert < end {
             // the 4-byte words through windows (no range check per read), the
             // tables as plain slices, the ring index masked
             let start = self.next_insert;
@@ -1108,30 +1119,41 @@ impl<'a> Matcher<'a> {
 
     /// The longest match at `i` (ending by `end`); inserts `i` into the
     /// chains.
+    #[inline]
     fn find(&mut self, i: usize, end: usize, rep0: u32) -> (usize, u32) {
         let mut off = 0u32;
         if self.pr.depth == 1 {
             self.next_insert = std::cmp::max(self.next_insert, i); // skipped literals are not indexed
         }
-        self.insert_upto(i);
+        // usually a no-op (the previous find inserted up to here): not a call
+        if self.next_insert < i {
+            self.insert_upto(i);
+        }
         let mut best = 0usize;
         let maxlen = end - i;
+        let src = self.src;
+        let cur = super::bits::rd32(src, i);
 
-        if rep0 != 0 && (rep0 as usize) <= i {
-            let a = super::bits::rd32(self.src, i - rep0 as usize);
-            let b = super::bits::rd32(self.src, i);
-            if a == b {
-                best = Self::common(i, i - rep0 as usize, self.src, maxlen);
-                off = rep0;
-            }
+        if rep0 != 0 && (rep0 as usize) <= i && super::bits::rd32(src, i - rep0 as usize) == cur {
+            best = Self::common(i, i - rep0 as usize, src, maxlen);
+            off = rep0;
         }
 
-        if (best < self.pr.nice as usize) && best < maxlen {
+        // the hash of i, used for the search and then for inserting i (the
+        // same value insert_upto would compute again)
+        let h = ((cur.wrapping_mul(2654435761)) >> self.hshift) as usize;
+        let nice = self.pr.nice as usize;
+        let depth = self.pr.depth;
+
+        if best < nice && best < maxlen {
             // else nothing can be longer
             let wsize = 1usize << self.pr.wlog;
-            let mut cand = self.head[self.hash(i)];
+            let wmask = self.wmask as usize;
+            let head = &self.head[..];
+            let prev = &self.prev[..];
+            let mut cand = head[h];
 
-            for d in 0..self.pr.depth {
+            for _ in 0..depth {
                 if cand == 0 {
                     break;
                 }
@@ -1139,34 +1161,39 @@ impl<'a> Matcher<'a> {
                 if i - c > wsize || c >= i {
                     break;
                 }
-                if self.src[c + best] == self.src[i + best] {
-                    let a = super::bits::rd32(self.src, c);
-                    let b = super::bits::rd32(self.src, i);
-                    if a == b {
-                        let l = Self::common(i, c, self.src, maxlen);
-                        // a longer match, or as long and nearer
-                        if l > best {
-                            best = l;
-                            off = (i - c) as u32;
-                            if l >= self.pr.nice as usize || l == maxlen {
-                                break;
-                            }
+                if src[c + best] == src[i + best] && super::bits::rd32(src, c) == cur {
+                    let l = Self::common(i, c, src, maxlen);
+                    // a longer match, or as long and nearer
+                    if l > best {
+                        best = l;
+                        off = (i - c) as u32;
+                        if l >= nice || l == maxlen {
+                            break;
                         }
                     }
                 }
-                if self.pr.depth == 1 {
+                if depth == 1 {
                     break;
                 }
-                let nx = self.prev[c & self.wmask as usize];
+                let nx = prev[c & wmask];
                 if nx >= cand {
                     break; // the ring slot was reused: older entries are gone
                 }
                 cand = nx;
-                let _ = d;
             }
         }
 
-        self.insert_upto(i + 1);
+        // insert i (insert_upto(i + 1)), with the hash already in hand
+        let limit = if self.n >= 4 { self.n - 3 } else { 0 };
+        if self.next_insert == i && i < limit {
+            if depth != 1 {
+                self.prev[i & self.wmask as usize] = self.head[h];
+            }
+            self.head[h] = i as u32 + 1;
+            self.next_insert = i + 1;
+        } else {
+            self.insert_upto(i + 1);
+        }
         (
             if best >= self.pr.minmatch as usize {
                 best

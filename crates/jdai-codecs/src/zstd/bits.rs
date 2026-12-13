@@ -189,6 +189,31 @@ impl BackWriter {
         }
     }
 
+    /// A writer whose output has room for `n` bytes up front.
+    pub fn with_capacity(n: usize) -> BackWriter {
+        BackWriter {
+            out: Vec::with_capacity(n),
+            buf: 0,
+            cnt: 0,
+        }
+    }
+
+    /// `n` bits of a code `v` that already fits in them (a Huffman code: no
+    /// mask, and a zero-length code adds nothing by itself), the literal
+    /// stream's hot path.
+    #[inline]
+    pub fn put_code(&mut self, v: u64, n: i32) {
+        self.buf |= v << self.cnt; // v < 2^n, n <= 32 and cnt < 32: fits
+        self.cnt += n;
+        if self.cnt >= 32 {
+            let lo = self.buf as u32;
+            self.out.extend_from_slice(&lo.to_le_bytes());
+            self.buf >>= 32;
+            self.cnt -= 32;
+        }
+    }
+
+    #[inline]
     pub fn put(&mut self, v: u64, n: i32) {
         if n == 0 {
             return;
