@@ -20,7 +20,7 @@ use std::sync::Mutex;
 
 use crate::checksums::{adler32, adler32_combine, adler32_parallel, crc32};
 use crate::deflate::{deflate_raw, inflate_from, Inflater};
-use crate::parallel::{on_threads, threads};
+use crate::parallel::{each_task, on_threads, threads};
 use crate::shuffle::unshuffle_planes;
 use crate::{BadData, Result};
 
@@ -462,12 +462,11 @@ fn decode_segment(p: &[u8], starts: &[usize], j: usize, guess: usize, limit: usi
         std::cmp::min(if limit != 0 { limit } else { usize::MAX }, guess),
         4096,
     );
-    let mut f = Inflater::new(&p[start..], Vec::new(), 0, limit);
+    // zeroed by the allocator (fresh pages for a large buffer), not by a
+    // pass of writes as resizing an empty vector would do
+    let mut f = Inflater::new(&p[start..], vec![0u8; cap], 0, limit);
     f.base = start;
     f.stop = Some(stop);
-    if cap > f.out.len() {
-        f.out.resize(cap, 0);
-    }
     match f.run() {
         Ok(()) => Seg {
             final_: f.stopped_at.is_none(),
@@ -598,16 +597,8 @@ pub fn zlib_decompress_into(p: &[u8], dst: &mut [u8], shuffle: usize) -> Result<
         }
         let offset = &offset;
         let len = &len;
-        std::thread::scope(|s| {
-            let handles: Vec<_> = tasks
-                .into_iter()
-                .map(|(i0, slice)| {
-                    s.spawn(move || unshuffle_range(parts, offset, len, slice, shuffle, i0))
-                })
-                .collect();
-            for h in handles {
-                h.join().unwrap();
-            }
+        each_task(tasks, size, |(i0, slice)| {
+            unshuffle_range(parts, offset, len, slice, shuffle, i0)
         });
     } else {
         let parts = &r.parts;
@@ -618,21 +609,10 @@ pub fn zlib_decompress_into(p: &[u8], dst: &mut [u8], shuffle: usize) -> Result<
             tasks.push((&parts[k], head));
             rest = tail;
         }
-        std::thread::scope(|s| {
-            let handles: Vec<_> = tasks
-                .into_iter()
-                .map(|(part, slice)| {
-                    s.spawn(move || {
-                        if !part.is_empty() {
-                            slice.copy_from_slice(part);
-                        }
-                    })
-                })
-                .collect();
-            for h in handles {
-                h.join().unwrap();
-            }
-        });
+        // at most threads() workers, and none for one piece or a small output
+        // (C++: fork_join over min(pieces, threads)); a thread per piece cost
+        // more than the copy for a small array
+        each_task(tasks, size, |(part, slice)| slice.copy_from_slice(part));
     }
 
     let t = &p[2 + r.consumed..];

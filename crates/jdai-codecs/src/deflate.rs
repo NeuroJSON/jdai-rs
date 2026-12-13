@@ -103,6 +103,7 @@ impl<'a> BitReader<'a> {
 
     /// At least 8 input bytes left: top the buffer up to 56 or more bits with
     /// one load (as jdai's `refill_fast`).
+    #[inline(always)]
     fn refill_fast(&mut self) {
         let remaining = self.data.len() - self.p;
         if remaining >= 8 {
@@ -117,6 +118,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// `n` bits that are already in the buffer.
+    #[inline(always)]
     fn take(&mut self, n: usize) -> u32 {
         let v = (self.buf & ((1u64 << n) - 1)) as u32;
         self.buf >>= n;
@@ -207,7 +209,9 @@ impl<'a> BitWriter<'a> {
 /// (0 when the code is longer than the table), the code counts, and the
 /// symbols in code order.
 struct Huffman {
-    fast: Vec<u16>,
+    // a fixed-size table: the masked index is provably in bounds, so the hot
+    // lookup carries no bounds check (C++: a member array)
+    fast: [u16; 1 << KFAST],
     count: [u16; 16],
     symbol: Vec<u16>,
 }
@@ -243,7 +247,7 @@ impl Huffman {
                 offs[len[s] as usize] += 1;
             }
         }
-        let mut fast = vec![0u16; 1 << KFAST];
+        let mut fast = [0u16; 1 << KFAST];
         let mut code: u32 = 0;
         let mut k = 0usize;
         for (l, &cnt) in count.iter().enumerate().skip(1).take(KFAST) {
@@ -279,6 +283,7 @@ impl Huffman {
     }
 
     /// Decode with at least 15 bits already in the buffer.
+    #[inline(always)]
     fn decode_ready(&self, br: &mut BitReader) -> Result<u16> {
         let e = self.fast[(br.buf & ((1u64 << KFAST) - 1)) as usize];
         if e != 0 {
@@ -287,7 +292,14 @@ impl Huffman {
             br.cnt -= l;
             return Ok(e & 0x1FF);
         }
-        // longer than the table: the canonical decode, one bit at a time
+        self.decode_long(br)
+    }
+
+    /// A code longer than the table: the canonical decode, one bit at a time
+    /// (rare, kept out of the inlined fast path).
+    #[cold]
+    #[inline(never)]
+    fn decode_long(&self, br: &mut BitReader) -> Result<u16> {
         let mut code: i32 = 0;
         let mut first: i32 = 0;
         let mut index = 0usize;
@@ -530,18 +542,21 @@ impl<'a> Inflater<'a> {
     fn copy_match_wide(&mut self, at: usize, dst: usize, len: usize) -> Result<()> {
         let from = at - dst;
         let mut k = 0;
+        // whole steps through a register-sized buffer: a step reads only
+        // bytes already written (the distance is at least the step), and its
+        // writes past len stay inside the loop's room
         if dst >= 16 {
             while k < len {
-                let n = std::cmp::min(16, len - k);
-                let w = self.out[from + k..from + k + n].to_vec();
-                self.out[at + k..at + k + n].copy_from_slice(&w);
+                let mut w = [0u8; 16];
+                w.copy_from_slice(&self.out[from + k..from + k + 16]);
+                self.out[at + k..at + k + 16].copy_from_slice(&w);
                 k += 16;
             }
         } else if dst >= 8 {
             while k < len {
-                let n = std::cmp::min(8, len - k);
-                let w = self.out[from + k..from + k + n].to_vec();
-                self.out[at + k..at + k + n].copy_from_slice(&w);
+                let mut w = [0u8; 8];
+                w.copy_from_slice(&self.out[from + k..from + k + 8]);
+                self.out[at + k..at + k + 8].copy_from_slice(&w);
                 k += 8;
             }
         } else {
@@ -564,8 +579,7 @@ impl<'a> Inflater<'a> {
             }
             let step = if dst == 1 { 16 } else { (16 / dst) * dst };
             while k < len {
-                let n = std::cmp::min(16, len - k);
-                self.out[at + k..at + k + n].copy_from_slice(&pat[..n]);
+                self.out[at + k..at + k + 16].copy_from_slice(&pat);
                 k += step;
             }
         }
@@ -1361,7 +1375,11 @@ pub(crate) fn inflate_from(
         if limit != 0 { limit } else { usize::MAX },
         hlen + std::cmp::max((p.len() - at) * 4, 4096),
     );
-    if want > f.out.len() {
+    if f.out.is_empty() {
+        // zeroed by the allocator (fresh pages for a large buffer), not by a
+        // pass of writes
+        f.out = vec![0u8; want];
+    } else if want > f.out.len() {
         f.out.resize(want, 0);
     }
     f.run()?;

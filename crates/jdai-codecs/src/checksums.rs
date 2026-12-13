@@ -73,18 +73,56 @@ fn crc32_slow(p: &[u8], mut crc: u32) -> u32 {
 /// continues an earlier run. The two sums are reduced mod 65521 every 5552
 /// bytes, the most that cannot overflow a `u32`.
 pub fn adler32(p: &[u8], adler: u32) -> u32 {
-    const BASE: u32 = 65521;
-    let mut s1 = adler & 0xFFFF;
-    let mut s2 = (adler >> 16) & 0xFFFF;
-    for chunk in p.chunks(5552) {
-        for &b in chunk {
-            s1 += b as u32;
-            s2 += s1;
+    const BASE: u64 = 65521;
+    // 32-byte blocks with per-lane sums (C++ adler32_blocks_avx2's scheme,
+    // written so the compiler vectorizes it): after n blocks, lane i holds
+    // va[i], the sum of its bytes, and vs[i], the sum of va[i] before each
+    // block; then a gains sum(va), and b gains 32 n a + 32 sum(vs) +
+    // sum((32 - i) va[i]). 173 blocks keep the lane sums far below 2^32.
+    const BLOCKS: usize = 173;
+    let mut a = (adler & 0xFFFF) as u64;
+    let mut b = ((adler >> 16) & 0xFFFF) as u64;
+
+    for chunk in p.chunks(BLOCKS * 32) {
+        let blocks = chunk.chunks_exact(32);
+        let tail = blocks.remainder();
+        let n = blocks.len() as u64;
+
+        if n > 0 {
+            let mut va = [0u32; 32];
+            let mut vs = [0u32; 32];
+
+            for blk in blocks {
+                let blk: &[u8; 32] = blk.try_into().expect("32-byte block");
+                for i in 0..32 {
+                    vs[i] += va[i];
+                    va[i] += blk[i] as u32;
+                }
+            }
+
+            let mut sa = 0u64;
+            let mut ss = 0u64;
+            let mut sw = 0u64;
+            for i in 0..32 {
+                sa += va[i] as u64;
+                ss += vs[i] as u64;
+                sw += (32 - i as u64) * va[i] as u64;
+            }
+
+            b = (b + 32 * n * a + 32 * ss + sw) % BASE;
+            a = (a + sa) % BASE;
         }
-        s1 %= BASE;
-        s2 %= BASE;
+
+        for &x in tail {
+            a += x as u64;
+            b += a;
+        }
+
+        a %= BASE;
+        b %= BASE;
     }
-    (s2 << 16) | s1
+
+    ((b as u32) << 16) | a as u32
 }
 
 /// The Adler-32 of X then Y from the sums of X and Y (`len2` is the length of
@@ -122,13 +160,24 @@ pub fn adler32_parallel(p: &[u8], nthread: usize) -> u32 {
     let npieces = p.len().div_ceil(PARALLEL_PIECE).min(nthread * 4);
     let piece = p.len().div_ceil(npieces);
     let pieces: Vec<&[u8]> = p.chunks(piece).collect();
-    let sums: Vec<u32> = std::thread::scope(|s| {
-        let handles: Vec<_> = pieces
-            .iter()
-            .map(|part| s.spawn(move || adler32(part, 1)))
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+    // the pieces' sums on at most nthread threads (pieces outnumber them)
+    let mut sums = vec![0u32; pieces.len()];
+    {
+        let tasks: Vec<(&[u8], &mut u32)> = pieces.iter().copied().zip(sums.iter_mut()).collect();
+        let per = tasks.len().div_ceil(nthread);
+        let mut it = tasks.into_iter();
+        std::thread::scope(|s| loop {
+            let group: Vec<(&[u8], &mut u32)> = it.by_ref().take(per).collect();
+            if group.is_empty() {
+                break;
+            }
+            s.spawn(move || {
+                for (part, sum) in group {
+                    *sum = adler32(part, 1);
+                }
+            });
+        });
+    }
     let mut a = sums[0];
     for (k, &sum) in sums.iter().enumerate().skip(1) {
         a = adler32_combine(a, sum, pieces[k].len());
@@ -292,6 +341,40 @@ mod tests {
         let full = crc32(a, 0);
         let part = crc32(&a[..5], 0);
         assert_eq!(crc32(&a[5..], part), full);
+    }
+
+    #[test]
+    fn adler32_blocks_match_the_definition() {
+        // the byte-at-a-time definition, reduced every byte
+        fn naive(p: &[u8], adler: u32) -> u32 {
+            let (mut a, mut b) = (adler & 0xFFFF, adler >> 16);
+            for &x in p {
+                a = (a + x as u32) % 65521;
+                b = (b + a) % 65521;
+            }
+            (b << 16) | a
+        }
+        let mut x = 12345u32;
+        let noise: Vec<u8> = (0..20000)
+            .map(|_| {
+                x = x.wrapping_mul(1103515245).wrapping_add(12345);
+                (x >> 16) as u8
+            })
+            .collect();
+        let ones = vec![0xFFu8; 20000]; // the largest sums
+        for data in [&noise, &ones] {
+            for n in [
+                0, 1, 31, 32, 33, 64, 5535, 5536, 5537, 5552, 11072, 11073, 20000,
+            ] {
+                for start in [1u32, 0xFFF0_FFF0, 0x1234_5678] {
+                    assert_eq!(
+                        adler32(&data[..n], start),
+                        naive(&data[..n], start),
+                        "n={n}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
