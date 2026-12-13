@@ -18,7 +18,7 @@ use crate::ryu;
 use crate::value::{NdArray, Order, Value};
 
 /// How JSON text is read.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct JsonReadOptions {
     /// The deepest nesting allowed.
     pub max_depth: usize,

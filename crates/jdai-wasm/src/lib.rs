@@ -212,7 +212,8 @@ pub fn mmap_table(bytes: &[u8], json: bool) -> Result<JsValue, JsValue> {
     let mut t = ::jdai::mmap::MmapTable::default();
     let mut docbase = 0usize;
 
-    if ::jdai::mmap::inline_table(bytes, json, &mut t, &mut docbase, None, None).is_err() {
+    if ::jdai::mmap::inline_table(bytes, json, &mut t, &mut docbase, None, None, &mut None).is_err()
+    {
         return Ok(JsValue::NULL); // no table, or too few bytes: read more
     }
 

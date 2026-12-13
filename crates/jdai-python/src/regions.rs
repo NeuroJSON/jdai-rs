@@ -130,7 +130,17 @@ fn read_table(p: &str, scan: bool) -> Option<MmapTable> {
         let mut t = MmapTable::default();
         let mut docbase = 0;
 
-        if inline_table(&bytes, json, &mut t, &mut docbase, None, Some(owner)).is_ok() {
+        if inline_table(
+            &bytes,
+            json,
+            &mut t,
+            &mut docbase,
+            None,
+            Some(owner),
+            &mut None,
+        )
+        .is_ok()
+        {
             return Some(t);
         }
     }

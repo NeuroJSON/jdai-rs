@@ -932,6 +932,13 @@ pub fn scan_mmap(p: &[u8], json: bool, ubjson: bool) -> Result<MmapTable> {
 /// `inline_table`'s zero-copy fallback parse). Without it the fallback copies,
 /// which is fine for the few callers that do not hold an owner.
 ///
+/// `parsed`: when the bytes hold a document but no table -- an object with no
+/// embedded table, or a first root that is not a table -- the document is
+/// parsed to look for one, and that parse is handed back here (with the error)
+/// so a whole read can use it instead of parsing the bytes a second time. The
+/// parse uses the default [`JsonReadOptions`](crate::json::JsonReadOptions), so
+/// a caller that reads with other options must not reuse it.
+///
 /// # Errors
 ///
 /// [`Error::Malformed`] when the first root is not a table, or the bytes after
@@ -943,6 +950,7 @@ pub fn inline_table(
     docbase: &mut usize,
     embedded: Option<&mut bool>,
     owner: Option<Arc<Owner>>,
+    parsed: &mut Option<Value>,
 ) -> Result<()> {
     let mut at = 0;
 
@@ -1013,11 +1021,17 @@ pub fn inline_table(
                 Some(nt) => {
                     *t = nt;
                 }
-                None => return Err(Error::bad("mmap: the first root is not a table")),
+                // not a table: hand the parsed root back so a whole read can
+                // use it instead of parsing the bytes a second time
+                None => {
+                    *parsed = Some(first);
+                    return Err(Error::bad("mmap: the first root is not a table"));
+                }
             }
         } else if embedded_table(&first, 2, t) {
             inside = true;
         } else {
+            *parsed = Some(first);
             return Err(Error::bad("mmap: no embedded table"));
         }
     }
@@ -1652,6 +1666,7 @@ mod tests {
             &mut docbase,
             embedded.as_mut(),
             None,
+            &mut None,
         )
         .unwrap();
         assert_eq!(docbase, bytes.len() - doc.len());
@@ -1662,14 +1677,14 @@ mod tests {
         bom.extend_from_slice(&bytes);
         let mut got = MmapTable::default();
         let mut docbase = 0;
-        inline_table(&bom, true, &mut got, &mut docbase, None, None).unwrap();
+        inline_table(&bom, true, &mut got, &mut docbase, None, None, &mut None).unwrap();
         assert_eq!(docbase, bom.len() - doc.len());
 
         // nothing after the table: no document to describe
         let only = table_bytes(&t, true).unwrap();
         let mut got = MmapTable::default();
         let mut docbase = 0;
-        assert!(inline_table(&only, true, &mut got, &mut docbase, None, None).is_err());
+        assert!(inline_table(&only, true, &mut got, &mut docbase, None, None, &mut None).is_err());
     }
 
     #[test]
@@ -1693,6 +1708,7 @@ mod tests {
             &mut docbase,
             Some(&mut embedded),
             None,
+            &mut None,
         )
         .unwrap();
         assert!(embedded);
@@ -1701,7 +1717,7 @@ mod tests {
 
         // a table alone describes nothing (C++ test_mmap's "alone.json")
         let alone = table_bytes(&t, true).unwrap();
-        assert!(inline_table(&alone, true, &mut got, &mut docbase, None, None).is_err());
+        assert!(inline_table(&alone, true, &mut got, &mut docbase, None, None, &mut None).is_err());
     }
 
     #[test]
@@ -1710,10 +1726,10 @@ mod tests {
         let bytes = br#"{"a":1} {"b":2}"#.to_vec();
         let mut got = MmapTable::default();
         let mut docbase = 0;
-        assert!(inline_table(&bytes, true, &mut got, &mut docbase, None, None).is_err());
+        assert!(inline_table(&bytes, true, &mut got, &mut docbase, None, None, &mut None).is_err());
 
         // an empty buffer
-        assert!(inline_table(b"", true, &mut got, &mut docbase, None, None).is_err());
+        assert!(inline_table(b"", true, &mut got, &mut docbase, None, None, &mut None).is_err());
 
         // BJData: a list of records, then a document
         let t = sample_table();
@@ -1722,7 +1738,7 @@ mod tests {
         let doc_at = bytes.len() - 4;
         let mut got = MmapTable::default();
         let mut docbase = 0;
-        inline_table(&bytes, false, &mut got, &mut docbase, None, None).unwrap();
+        inline_table(&bytes, false, &mut got, &mut docbase, None, None, &mut None).unwrap();
         assert_eq!(docbase, doc_at);
     }
 
@@ -1861,7 +1877,7 @@ mod tests {
         bytes.extend_from_slice(b"\n  {\"a\":1}");
         let mut got = MmapTable::default();
         let mut docbase = 0;
-        inline_table(&bytes, true, &mut got, &mut docbase, None, None).unwrap();
+        inline_table(&bytes, true, &mut got, &mut docbase, None, None, &mut None).unwrap();
         assert_eq!(docbase, tab);
         assert_eq!(got.entries.len(), 2);
 
@@ -1872,7 +1888,7 @@ mod tests {
         bytes.extend_from_slice(b"\n[1, 2, 3]");
         let mut got = MmapTable::default();
         let mut docbase = 0;
-        inline_table(&bytes, true, &mut got, &mut docbase, None, None).unwrap();
+        inline_table(&bytes, true, &mut got, &mut docbase, None, None, &mut None).unwrap();
         assert_eq!(docbase, tab);
         assert_eq!(got.entries.len(), 2);
     }

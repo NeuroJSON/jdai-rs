@@ -457,17 +457,20 @@ pub fn load_bytes(p: &[u8], o: &LoadOptions) -> Result<Value> {
         let mut t = MmapTable::default();
         let mut docbase = 0;
         let mut embedded = false;
+        let mut parsed = None;
 
-        if mmap::inline_table(
+        let found = mmap::inline_table(
             p,
             json_of(f),
             &mut t,
             &mut docbase,
             Some(&mut embedded),
             o.binary.input_owner.clone(),
+            &mut parsed,
         )
-        .is_ok()
-        {
+        .is_ok();
+
+        if found {
             let dj = if o.format != Format::Auto {
                 json_of(f)
             } else {
@@ -477,6 +480,21 @@ pub fn load_bytes(p: &[u8], o: &LoadOptions) -> Result<Value> {
             let mut lo = o.clone();
             lo.format = if dj { Format::Json } else { Format::Bjdata };
             return load_table(p, &t, docbase, &lo, embedded);
+        }
+
+        // no table: a JSON object with no embedded table was parsed to look for
+        // one. That parse used the default JSON options, so it stands in for a
+        // whole read only when this read would parse the same way (the common
+        // case); otherwise the document is parsed below with these options.
+        if let Some(v) = parsed.take() {
+            if f == Format::Json && o.json == JsonReadOptions::default() {
+                let v = if o.keys.is_empty() {
+                    v
+                } else {
+                    select_keys(&v, &o.keys)
+                };
+                return finish(v, o);
+            }
         }
     }
 
@@ -1071,7 +1089,7 @@ pub fn update_bytes(p: &[u8], target: &str, v: &Value, o: &SaveOptions) -> Resul
     let mut t = MmapTable::default();
     let mut docbase = 0;
 
-    if mmap::inline_table(p, json, &mut t, &mut docbase, None, None).is_err() {
+    if mmap::inline_table(p, json, &mut t, &mut docbase, None, None, &mut None).is_err() {
         return Err(Error::bad("update: the file has no JSON-Mmap table"));
     }
 
@@ -1482,7 +1500,17 @@ pub fn moved_fraction(path: &str) -> Result<f64> {
     let mut t = MmapTable::default();
     let mut docbase = 0;
 
-    if mmap::inline_table(&bytes, json_of(f), &mut t, &mut docbase, None, None).is_err() {
+    if mmap::inline_table(
+        &bytes,
+        json_of(f),
+        &mut t,
+        &mut docbase,
+        None,
+        None,
+        &mut None,
+    )
+    .is_err()
+    {
         return Ok(0.0);
     }
 
@@ -1530,7 +1558,17 @@ pub fn repack(path: &str, out: &str, slack: usize) -> Result<(u64, u64)> {
     let mut t = MmapTable::default();
     let mut docbase = 0;
 
-    if mmap::inline_table(m.as_bytes(), json_of(f), &mut t, &mut docbase, None, None).is_err() {
+    if mmap::inline_table(
+        m.as_bytes(),
+        json_of(f),
+        &mut t,
+        &mut docbase,
+        None,
+        None,
+        &mut None,
+    )
+    .is_err()
+    {
         return Ok((before, before)); // no table: nothing was moved
     }
 
@@ -2492,7 +2530,7 @@ mod tests {
             let bytes = std::fs::read(p).unwrap();
             let mut t = MmapTable::default();
             let mut docbase = 0;
-            mmap::inline_table(&bytes, json, &mut t, &mut docbase, None, None).unwrap();
+            mmap::inline_table(&bytes, json, &mut t, &mut docbase, None, None, &mut None).unwrap();
             assert_eq!(
                 t.meta_value("ReferenceFileBytes")
                     .unwrap()
@@ -2939,7 +2977,7 @@ mod tests {
             let bytes = std::fs::read(p).unwrap();
             let mut t = MmapTable::default();
             let mut docbase = 0;
-            mmap::inline_table(&bytes, json, &mut t, &mut docbase, None, None).is_ok()
+            mmap::inline_table(&bytes, json, &mut t, &mut docbase, None, None, &mut None).is_ok()
         };
 
         // the mmap extensions get the table by default, in their own format:
@@ -3027,7 +3065,10 @@ mod tests {
 
             let mut t = MmapTable::default();
             let mut docbase = 0;
-            assert!(mmap::inline_table(&bytes, json, &mut t, &mut docbase, None, None).is_ok());
+            assert!(
+                mmap::inline_table(&bytes, json, &mut t, &mut docbase, None, None, &mut None)
+                    .is_ok()
+            );
             assert!(t.find("$").is_some(), "the document is located");
             assert!(t.find("$.name").is_some(), "the member is located");
             // the dotted name is one member, quoted
