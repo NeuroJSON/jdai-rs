@@ -16,6 +16,7 @@ use crate::error::{Error, Result};
 use crate::mmap::{self, MmapEntry, MmapTable};
 use crate::ryu;
 use crate::value::{Key, NdArray, Order, Value};
+use std::borrow::Cow;
 
 /// How JSON text is read.
 #[derive(Clone, Debug, PartialEq)]
@@ -163,20 +164,57 @@ impl<'a> Reader<'a> {
 
     /// The text of the string whose opening quote is at `p`; `p` ends past the
     /// closing quote.
-    fn text(&self, pos: &mut usize) -> Result<Vec<u8>> {
+    /// The end of the run of plain string bytes from `p`: the first quote,
+    /// backslash or control character (or the end of the text). Eight bytes
+    /// are tested at a time while none of them is one.
+    fn run_end(&self, mut q: usize) -> usize {
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        const HIGH: u64 = 0x8080_8080_8080_8080;
+        let s = self.s;
+
+        while q + 8 <= s.len() {
+            let w = u64::from_le_bytes(s[q..q + 8].try_into().expect("8 bytes"));
+            // a byte below 0x20, or equal to '"' or '\\' (the zero-byte test
+            // on w xor the byte repeated); exact enough to stop, the byte loop
+            // below finds which
+            let ctl = w.wrapping_sub(ONES * 0x20) & !w;
+            let quote = (w ^ (ONES * b'"' as u64)).wrapping_sub(ONES) & !(w ^ (ONES * b'"' as u64));
+            let bs = (w ^ (ONES * b'\\' as u64)).wrapping_sub(ONES) & !(w ^ (ONES * b'\\' as u64));
+            if (ctl | quote | bs) & HIGH != 0 {
+                break;
+            }
+            q += 8;
+        }
+
+        while q < s.len() && s[q] != b'"' && s[q] != b'\\' && s[q] >= 0x20 {
+            q += 1;
+        }
+
+        q
+    }
+
+    fn text(&self, pos: &mut usize) -> Result<Cow<'a, [u8]>> {
+        let s: &'a [u8] = self.s;
         let mut p = *pos + 1;
-        let mut out = Vec::with_capacity(self.s.len() / 2);
+
+        // the common string, with no escape: its bytes as they lie in the
+        // text, borrowed (an allocation sized to the run, not to the text,
+        // when it has to be copied)
+        let q = self.run_end(p);
+        if q < s.len() && s[q] == b'"' {
+            *pos = q + 1;
+            return Ok(Cow::Borrowed(&s[p..q]));
+        }
+
+        let mut out = Vec::with_capacity(q - p + 16);
 
         loop {
             // the run up to the next quote or escape, copied at once: the bytes
             // are kept as they are, so a string that held bytes that are not
             // UTF-8 round-trips exactly (C++'s std::string)
-            let mut q = p;
-            while q < self.s.len() && self.s[q] != b'"' && self.s[q] != b'\\' {
-                if self.s[q] < 0x20 {
-                    return Err(self.bad(q, "a control character inside a string"));
-                }
-                q += 1;
+            let q = self.run_end(p);
+            if q < s.len() && s[q] < 0x20 {
+                return Err(self.bad(q, "a control character inside a string"));
             }
 
             out.extend_from_slice(&self.s[p..q]);
@@ -188,7 +226,7 @@ impl<'a> Reader<'a> {
 
             if self.s[p] == b'"' {
                 *pos = p + 1;
-                return Ok(out);
+                return Ok(Cow::Owned(out));
             }
 
             // an escape
@@ -540,7 +578,7 @@ impl<'a> Reader<'a> {
                 return Err(self.bad(p, "a member name was expected"));
             }
 
-            let key = Key::from(self.text(&mut p)?);
+            let key = Key::from(&*self.text(&mut p)?);
             p = self.skip(p);
 
             if p >= self.s.len() || self.s[p] != b':' {
@@ -1360,6 +1398,53 @@ pub fn dump_located(v: &Value, o: &JsonWriteOptions) -> Result<(Vec<u8>, MmapTab
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strings_end_at_the_right_byte_whatever_their_alignment() {
+        // the run scan tests 8 bytes at a time: a quote, an escape or a
+        // control character at every offset of a long string, with bytes
+        // above 0x7F around it, must be found exactly
+        let o = JsonReadOptions::default();
+        for n in 0..40usize {
+            let body: Vec<u8> = (0..n)
+                .map(|k| {
+                    if k % 3 == 0 {
+                        0xC3
+                    } else {
+                        b'a' + (k % 26) as u8
+                    }
+                })
+                .collect();
+            let mut doc = b"[\"".to_vec();
+            doc.extend_from_slice(&body);
+            doc.extend_from_slice(b"\",1]");
+            let v = parse_bytes(&doc, &o).unwrap();
+            assert_eq!(
+                v.as_array().unwrap()[0],
+                Value::string_bytes(&body),
+                "n={n}"
+            );
+
+            // an escaped quote at offset n
+            let mut esc = b"\"".to_vec();
+            esc.extend_from_slice(&body);
+            esc.extend_from_slice(b"\\\"tail\"");
+            let mut want = body.clone();
+            want.extend_from_slice(b"\"tail");
+            assert_eq!(
+                parse_bytes(&esc, &o).unwrap(),
+                Value::string_bytes(&want),
+                "n={n}"
+            );
+
+            // a raw control character at offset n is an error
+            let mut bad = b"\"".to_vec();
+            bad.extend_from_slice(&body);
+            bad.push(0x09);
+            bad.extend_from_slice(b"x\"");
+            assert!(parse_bytes(&bad, &o).is_err(), "n={n}");
+        }
+    }
 
     #[test]
     fn the_scalar_values_round_trip() {

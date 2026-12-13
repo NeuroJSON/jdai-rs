@@ -126,30 +126,41 @@ fn decode_clean(s: &[u8], out: &mut Vec<u8>) -> Status {
     } else {
         0
     };
-    out.resize(n / 4 * 3 - pad, 0);
+    let len = n / 4 * 3 - pad;
+    if out.is_empty() {
+        // zeroed by the allocator (fresh pages for a large payload), not by
+        // a pass of writes the decode then overwrites
+        *out = vec![0u8; len];
+    } else {
+        out.resize(len, 0);
+    }
     let body = n - 4;
 
-    let mut d = 0;
-    for i in (0..body).step_by(4) {
+    // four characters to three bytes through fixed-size chunks (no index
+    // checks inside); one test of the four table values' sign bits
+    for (c, o) in s[..body]
+        .chunks_exact(4)
+        .zip(out[..body / 4 * 3].chunks_exact_mut(3))
+    {
         let q = [
-            table[s[i] as usize],
-            table[s[i + 1] as usize],
-            table[s[i + 2] as usize],
-            table[s[i + 3] as usize],
+            table[c[0] as usize],
+            table[c[1] as usize],
+            table[c[2] as usize],
+            table[c[3] as usize],
         ];
-        if q[0] < 0 || q[1] < 0 || q[2] < 0 || q[3] < 0 {
-            return if s[i] == b'=' || s[i + 1] == b'=' || s[i + 2] == b'=' || s[i + 3] == b'=' {
+        if (q[0] | q[1] | q[2] | q[3]) < 0 {
+            return if c.contains(&b'=') {
                 Status::Padding
             } else {
                 Status::Other
             };
         }
         let v = (q[0] as u32) << 18 | (q[1] as u32) << 12 | (q[2] as u32) << 6 | q[3] as u32;
-        out[d] = (v >> 16) as u8;
-        out[d + 1] = (v >> 8) as u8;
-        out[d + 2] = v as u8;
-        d += 3;
+        o[0] = (v >> 16) as u8;
+        o[1] = (v >> 8) as u8;
+        o[2] = v as u8;
     }
+    let d = body / 4 * 3;
 
     let mut q = [0i32; 4];
     for k in 0..4 {
