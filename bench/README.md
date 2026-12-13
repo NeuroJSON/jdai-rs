@@ -67,8 +67,10 @@ the codecs below, and several paths are now ahead. Case by case:
   threading the C++ side runs on these paths, and the lz4 match copy is not
   yet at the C library's width. This is the largest part of the total gap and
   the next work;
-- **JSON + zstd loads** — about 3× slower (248 ms against 83 ms across the
-  array cases), the zstd decoder above plus the JSON text parse;
+- **JSON + zstd loads** — about 1.5× slower (125 ms against 81 ms across the
+  array cases), down from about 3×: a whole JSON read used to parse the
+  document twice (once to look for an Mmap table, once for real), and now it
+  parses once;
 - **the MessagePack load** — 370 ms against 281 ms; the save is ahead but the
   load is not;
 - **the raw BJData load of the float arrays** — `rand_big` 5.5 ms against
@@ -76,8 +78,10 @@ the codecs below, and several paths are now ahead. Case by case:
   array's own buffer on a load from memory (the mapped-file view path is the
   one that avoids the copy), and the output buffer's page faults show;
 - **the member files' full-document saves** — writing a whole `.pmat`/`.jmat`
-  is 90 ms against 52 and 450 against 228 ms; the read side above is ahead,
-  the write of the entire document is not.
+  is 144 ms against 45 and 488 against 227 ms; the read side above is ahead,
+  the write of the entire document is not. The document is serialised into a
+  buffer that then grows again to hold it beside the table, so the payload is
+  copied two or three times over;
 
 Paths that were once further behind are now closed or nearly so. A `.pmat`
 member read used to read the whole file with `std::fs` and now maps it
