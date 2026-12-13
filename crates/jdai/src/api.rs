@@ -1114,6 +1114,28 @@ fn write_save(path: &str, v: &Value, so: &SaveOptions) -> Result<()> {
         }
     }
 
+    // BJData: written in pieces (C++ `save_bjdata_prefixed`), the large
+    // payloads straight from the arrays' memory and the table, if any, first
+    // — not built into one buffer, then a table and that buffer into another
+    if so.format == Format::Bjdata {
+        let e = encoded(v, so, Format::Bjdata)?;
+        let table = so.mmap == MmapMode::On;
+        let mut loc = MmapTable::default();
+        let (pieces, size) =
+            bjwrite::dump_pieces(&e, &so.binary, if table { Some(&mut loc) } else { None })?;
+        let head = if table {
+            mmap::table_for_document(&loc, size as u64, so.binary.align)?
+        } else {
+            Vec::new()
+        };
+        let mut f = std::fs::File::create(path).map_err(Error::Io)?;
+        std::io::Write::write_all(&mut f, &head).map_err(Error::Io)?;
+        for piece in &pieces {
+            std::io::Write::write_all(&mut f, piece.bytes()).map_err(Error::Io)?;
+        }
+        return Ok(());
+    }
+
     std::fs::write(path, save_bytes(v, so)?)?;
 
     Ok(())
@@ -2036,6 +2058,71 @@ mod tests {
             ..Default::default()
         };
         assert!(same_doc(&load(p, &lo).unwrap(), &v));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_bjdata_file_written_in_pieces_is_the_bytes_save_bytes_gives() {
+        // save() writes BJData in pieces, the large payloads borrowed from the
+        // arrays; the file must be exactly save_bytes' bytes, with a table,
+        // alignment, compression, and a chunk index patched after its chunks
+        let dir = std::env::temp_dir().join(format!("jdai-pieces-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut v = Value::object();
+        for (k, n) in [("a", 300u64), ("b", 7), ("c", 200)] {
+            let mut a = NdArray::make(DType::Double, &[n, n], Order::RowMajor, false).unwrap();
+            for (i, x) in a.bytes_mut().chunks_mut(8).enumerate() {
+                x.copy_from_slice(&((i % 977) as f64 * 0.5).to_le_bytes());
+            }
+            v.set(k, Value::nd(a));
+        }
+        v.set("note", Value::string("between the arrays"));
+        let mut col = NdArray::make(DType::Int32, &[400, 300], Order::ColMajor, false).unwrap();
+        col.bytes_mut()[0] = 9;
+        v.set("col", Value::nd(col));
+
+        let mut cases = Vec::new();
+        cases.push(("plain.bjd", SaveOptions::default()));
+        cases.push(("table.pmat", SaveOptions::default()));
+        let mut al = SaveOptions::default();
+        al.binary.align = 64;
+        cases.push(("aligned.pmat", al));
+        let mut z = SaveOptions::default();
+        z.jdata.compression = "zlib".into();
+        cases.push(("zlib.pmat", z));
+        let mut ch = SaveOptions::default();
+        ch.jdata.compression = "zstd".into();
+        ch.jdata.chunks = vec![100, 100];
+        ch.jdata.chunk_index = true;
+        ch.jdata.level = 1;
+        cases.push(("chunked.pmat", ch));
+        let mut raw = SaveOptions::default();
+        raw.jdata.chunks = vec![150, 300]; // uncompressed chunks of 360 KB
+        raw.jdata.chunk_index = true;
+        cases.push(("rawchunks.bjd", raw));
+
+        for (name, so) in cases {
+            let path = dir.join(name);
+            let p = path.to_str().unwrap();
+            save(p, &v, &so).unwrap();
+            let mut sb = so.clone();
+            sb.format = Format::Bjdata;
+            sb.mmap = if name.ends_with(".pmat") {
+                MmapMode::On
+            } else {
+                MmapMode::Off
+            };
+            let want = save_bytes(&v, &sb).unwrap();
+            assert!(
+                std::fs::read(p).unwrap() == want,
+                "{name}: the file differs"
+            );
+            assert!(
+                same_doc(&load(p, &LoadOptions::default()).unwrap(), &v),
+                "{name}"
+            );
+        }
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -277,9 +277,40 @@ fn field_bytes(f: &SoaField) -> usize {
 }
 
 /// The writer: appends the BJData or UBJSON encoding of a value to `cur`.
-struct BjWriter<'a> {
+/// A piece of output in pieces mode: bytes the writer made, or a large array
+/// payload borrowed from the value being written (C++ `Chunk`: `own` or
+/// `ext`).
+pub(crate) enum Piece<'v> {
+    /// Bytes of the writer's own.
+    Own(Vec<u8>),
+    /// A payload, written straight from the array's memory.
+    Ext(&'v [u8]),
+}
+
+impl Piece<'_> {
+    /// The bytes.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match self {
+            Piece::Own(b) => b,
+            Piece::Ext(b) => b,
+        }
+    }
+}
+
+/// Payloads at least this large are referenced in pieces mode, not copied
+/// (C++ `kExternalMin`).
+const EXTERNAL_MIN: usize = 64 << 10;
+
+struct BjWriter<'a, 'v> {
     o: &'a WriteOptions,
     cur: Vec<u8>,
+    /// Pieces mode (C++ `chunks`): the output so far before `cur`, with
+    /// large payloads borrowed rather than copied; `None` writes everything
+    /// into `cur`.
+    pieces: Option<Vec<Piece<'v>>>,
+    /// The bytes held in `pieces` (C++ `flushed`): output positions are
+    /// `flushed + cur.len()`.
+    flushed: usize,
     big: bool,
     /// Where the written value starts in `cur`: the locators count from it
     /// (C++ `BjWriter::origin`).
@@ -302,8 +333,8 @@ struct BjWriter<'a> {
     defer_payload: bool,
 }
 
-impl<'a> BjWriter<'a> {
-    fn new(o: &'a WriteOptions, cur: Vec<u8>, loc: Option<&'a mut MmapTable>) -> BjWriter<'a> {
+impl<'a, 'v> BjWriter<'a, 'v> {
+    fn new(o: &'a WriteOptions, cur: Vec<u8>, loc: Option<&'a mut MmapTable>) -> BjWriter<'a, 'v> {
         // UBJSON is big-endian on every target jdai-rs runs on; the C++ writer
         // asks the host, which is little-endian here, so swap is the same test
         let big = o.ubjson;
@@ -312,6 +343,8 @@ impl<'a> BjWriter<'a> {
         BjWriter {
             o,
             cur,
+            pieces: None,
+            flushed: 0,
             big,
             origin,
             level: 0,
@@ -334,6 +367,59 @@ impl<'a> BjWriter<'a> {
                 fields: 4,
             });
         }
+    }
+
+    /// The output position (C++ `pos()`): what is in the pieces, then `cur`.
+    fn at(&self) -> usize {
+        self.flushed + self.cur.len()
+    }
+
+    /// Overwrite bytes already written at output position `at` (C++
+    /// `patch`): in `cur`, or in an earlier piece of the writer's own.
+    fn patch(&mut self, at: usize, w: &[u8]) {
+        if at >= self.flushed {
+            let q = at - self.flushed;
+            if q + w.len() <= self.cur.len() {
+                self.cur[q..q + w.len()].copy_from_slice(w);
+            }
+            return;
+        }
+
+        let mut base = 0;
+        for piece in self.pieces.iter_mut().flatten() {
+            let n = piece.bytes().len();
+            if at >= base && at < base + n {
+                // the chunk index is the writer's own bytes, written whole
+                // before any payload it indexes
+                if let Piece::Own(b) = piece {
+                    if at + w.len() <= base + n {
+                        b[at - base..at - base + w.len()].copy_from_slice(w);
+                    }
+                }
+                return;
+            }
+            base += n;
+        }
+    }
+
+    /// A large payload in pieces mode: `cur` becomes a piece, and the payload
+    /// another, borrowed (C++ `payload`'s `chunks` branch). Else as
+    /// [`payload`](Self::payload).
+    fn payload_ref(&mut self, p: &'v [u8], es: usize) {
+        if self.pieces.is_some()
+            && !self.defer_payload
+            && !(self.big && es > 1)
+            && p.len() >= EXTERNAL_MIN
+        {
+            let own = std::mem::take(&mut self.cur);
+            self.flushed += own.len() + p.len();
+            let pieces = self.pieces.as_mut().expect("pieces mode");
+            pieces.push(Piece::Own(own));
+            pieces.push(Piece::Ext(p));
+            return;
+        }
+
+        self.payload(p, es);
     }
 
     fn put(&mut self, c: u8) {
@@ -405,7 +491,7 @@ impl<'a> BjWriter<'a> {
             return;
         }
 
-        let pos = self.cur.len();
+        let pos = self.at();
         let r = (pos + ahead) % self.o.align;
         if r != 0 {
             self.cur.extend(std::iter::repeat_n(b'N', self.o.align - r));
@@ -705,7 +791,7 @@ impl<'a> BjWriter<'a> {
         Some(out)
     }
 
-    fn ndarray(&mut self, a0: &NdArray) -> Result<()> {
+    fn ndarray(&mut self, a0: &'v NdArray) -> Result<()> {
         let owned;
         let a = if self.o.compact {
             match self.compacted(a0) {
@@ -757,12 +843,16 @@ impl<'a> BjWriter<'a> {
 
         let colmajor = a.order == Order::ColMajor && !a.order_free();
         let w;
-        let w = if colmajor && !self.o.keep_order {
+        let reordered = colmajor && !self.o.keep_order;
+        let w = if reordered {
             w = a.to_order(Order::RowMajor);
             &w
         } else {
             a
         };
+        // the value's own memory when nothing was converted: in pieces mode it
+        // is referenced, not copied
+        let direct = !reordered && std::ptr::eq(a, a0);
         let write_cm = colmajor && self.o.keep_order;
         self.put(b'[');
         self.put(b'$');
@@ -779,7 +869,11 @@ impl<'a> BjWriter<'a> {
             self.dims_list(&w.dims);
         }
 
-        self.payload(w.bytes(), w.dtype.size());
+        if direct {
+            self.payload_ref(a0.bytes(), a0.dtype.size());
+        } else {
+            self.payload(w.bytes(), w.dtype.size());
+        }
         Ok(())
     }
 
@@ -1237,7 +1331,7 @@ impl<'a> BjWriter<'a> {
 
     // ---- containers ----
 
-    fn array(&mut self, v: &Value) -> Result<()> {
+    fn array(&mut self, v: &'v Value) -> Result<()> {
         let items = v.as_array()?;
         let mut t = DType::Double;
 
@@ -1283,9 +1377,9 @@ impl<'a> BjWriter<'a> {
                 // rows; not single numbers)
                 let member = mmap::mmap_item("$", k as u64);
                 self.member = member.clone();
-                let a = self.cur.len();
+                let a = self.at();
                 self.any(it)?;
-                let b = self.cur.len();
+                let b = self.at();
                 self.locate(&member, a, b);
             } else {
                 self.any(it)?;
@@ -1297,7 +1391,7 @@ impl<'a> BjWriter<'a> {
         Ok(())
     }
 
-    fn object(&mut self, v: &Value) -> Result<()> {
+    fn object(&mut self, v: &'v Value) -> Result<()> {
         let members = v.as_object()?;
 
         if self.o.typed_objects && !members.is_empty() {
@@ -1349,14 +1443,14 @@ impl<'a> BjWriter<'a> {
                     } else {
                         mmap::mmap_member(&self.member, ks)
                     };
-                    let a = self.cur.len();
+                    let a = self.at();
 
                     if self.level == 1 {
                         self.member = path.clone();
                     }
 
                     self.member_value(k, val, indexed)?;
-                    let b = self.cur.len();
+                    let b = self.at();
 
                     // a payload member deeper down is located only when large
                     // enough to be worth reading alone
@@ -1410,7 +1504,7 @@ impl<'a> BjWriter<'a> {
     /// One member of an annotation: the index and the chunk list of a chunked
     /// array written by their special forms, anything else as it lies
     /// (C++ `BjWriter::member_value`).
-    fn member_value(&mut self, name: &Key, v: &Value, indexed: bool) -> Result<()> {
+    fn member_value(&mut self, name: &Key, v: &'v Value, indexed: bool) -> Result<()> {
         if indexed && name == "_ArrayChunkIndex_" {
             self.chunk_index(v);
         } else if indexed && name == "_ArrayZipData_" {
@@ -1431,7 +1525,7 @@ impl<'a> BjWriter<'a> {
         self.put(b'M');
         self.put(b'#');
         self.count(n as u64);
-        self.index_at = self.cur.len();
+        self.index_at = self.at();
 
         for _ in 0..n {
             self.word(0, 8);
@@ -1442,14 +1536,14 @@ impl<'a> BjWriter<'a> {
     /// can change size in place, each followed by `o.chunk_slack` no-op slack
     /// (1/chunk_slack of its size, at least 64 bytes; none when 0); then their
     /// offsets into the index (C++ `BjWriter::chunk_list`).
-    fn chunk_list(&mut self, v: &Value) -> Result<()> {
+    fn chunk_list(&mut self, v: &'v Value) -> Result<()> {
         let items = v.as_array()?;
         let mut off = vec![0u64; items.len() + 1];
         self.put(b'[');
-        let start = self.cur.len() - 1;
+        let start = self.at() - 1;
 
         for (k, it) in items.iter().enumerate() {
-            off[k] = (self.cur.len() - start) as u64;
+            off[k] = (self.at() - start) as u64;
             let mut len = 0usize;
 
             if it.is_ndarray()
@@ -1465,7 +1559,7 @@ impl<'a> BjWriter<'a> {
                 self.put(b'#');
                 self.put(b'L');
                 self.word(len as u64, 8);
-                self.payload(a.bytes(), 1);
+                self.payload_ref(a.bytes(), 1);
             } else {
                 self.any(it)?;
             }
@@ -1478,15 +1572,15 @@ impl<'a> BjWriter<'a> {
             }
         }
 
-        off[items.len()] = (self.cur.len() - start) as u64;
+        off[items.len()] = (self.at() - start) as u64;
         self.put(b']');
 
         // the offsets into the index, over the zeros chunk_index left
         for (k, o) in off.iter().enumerate() {
             let at = self.index_at + k * 8;
 
-            if at + 8 <= self.cur.len() {
-                self.cur[at..at + 8].copy_from_slice(&o.to_le_bytes());
+            if at + 8 <= self.at() {
+                self.patch(at, &o.to_le_bytes());
             }
         }
 
@@ -1522,7 +1616,7 @@ impl<'a> BjWriter<'a> {
             + a.dims.len() * marker_bytes(count_marker(mx, self.big))
     }
 
-    fn any(&mut self, v: &Value) -> Result<()> {
+    fn any(&mut self, v: &'v Value) -> Result<()> {
         match v.kind() {
             Kind::Null => self.put(b'Z'),
             Kind::Bool => self.put(if v.as_bool().unwrap_or(false) {
@@ -1815,7 +1909,7 @@ pub fn dump_to(v: &Value, out: &mut Vec<u8>, o: &WriteOptions) -> Result<()> {
 
 /// Encode `v` into a fresh writer buffer, the padding and the value both in
 /// place (C++ `dump_bjdata`'s body).
-fn build<'a>(v: &Value, o: &'a WriteOptions) -> Result<BjWriter<'a>> {
+fn build<'a, 'v>(v: &'v Value, o: &'a WriteOptions) -> Result<BjWriter<'a, 'v>> {
     let mut w = BjWriter::new(o, Vec::new(), None);
     w.pad(w.payload_header(v));
     w.any(v)?;
@@ -1830,7 +1924,7 @@ fn build<'a>(v: &Value, o: &'a WriteOptions) -> Result<BjWriter<'a>> {
 /// caller must have checked the value is a plain top-level array whose payload
 /// [`BjWriter::ndarray`] writes exactly once — any other shape would miss the
 /// deferred payload from the buffer.
-fn build_deferred<'a>(v: &Value, o: &'a WriteOptions) -> Result<BjWriter<'a>> {
+fn build_deferred<'a, 'v>(v: &'v Value, o: &'a WriteOptions) -> Result<BjWriter<'a, 'v>> {
     let mut w = BjWriter::new(o, Vec::new(), None);
     w.defer_payload = true;
     w.pad(w.payload_header(v));
@@ -1864,14 +1958,45 @@ pub fn dump_located(v: &Value, o: &WriteOptions) -> Result<(Vec<u8>, MmapTable)>
     let cur = {
         let mut w = BjWriter::new(o, Vec::new(), Some(&mut loc));
         w.pad(w.payload_header(v));
-        let a = w.cur.len();
+        let a = w.at();
         w.any(v)?;
-        let b = w.cur.len();
+        let b = w.at();
         w.locate("$", a, b);
         w.cur
     }; // the writer ends here, and with it the borrow of the table
 
     Ok((cur, loc))
+}
+
+/// The document in pieces (C++ `save_bjdata_prefixed`'s writer): the
+/// writer's own bytes, and large array payloads borrowed from `v` rather than
+/// copied, so a caller writing a file sends each payload from the array's
+/// memory once. Returns the pieces and the document's size; with `loc`, the
+/// JSON-Mmap locators as [`dump_located`] records them.
+///
+/// # Errors
+///
+/// As [`dump`].
+pub(crate) fn dump_pieces<'v>(
+    v: &'v Value,
+    o: &WriteOptions,
+    loc: Option<&mut MmapTable>,
+) -> Result<(Vec<Piece<'v>>, usize)> {
+    let locate = loc.is_some();
+    let mut w = BjWriter::new(o, Vec::new(), loc);
+    w.pieces = Some(Vec::new());
+    w.pad(w.payload_header(v));
+    let a = w.at();
+    w.any(v)?;
+    let b = w.at();
+
+    if locate {
+        w.locate("$", a, b);
+    }
+
+    let mut pieces = w.pieces.take().unwrap_or_default();
+    pieces.push(Piece::Own(std::mem::take(&mut w.cur)));
+    Ok((pieces, b))
 }
 
 #[cfg(test)]
