@@ -100,16 +100,23 @@ pub enum Buffer {
 /// a failed allocation, and a size a document declares must surface as a
 /// catchable error instead — the C++ side throws `std::bad_alloc` there.
 pub fn try_zeroed_vec(n: usize) -> Result<Vec<u8>> {
-    let mut v: Vec<u8> = Vec::new();
-    // the reservation is the fallible step; the resize below only writes into
-    // the capacity it secured, so nothing after it can fail the allocation
-    v.try_reserve(n).map_err(|_| {
-        Error::OutOfRange(format!(
-            "an allocation of {n} bytes is beyond what this process can get"
-        ))
-    })?;
-    v.resize(n, 0);
-    Ok(v)
+    // The reservation is the fallible step: it proves the allocator can give
+    // `n` bytes, so a size a document declares surfaces as a catchable error
+    // here instead of the process aborting at the allocation below (the C++
+    // side throws `std::bad_alloc`). The reservation is then released and the
+    // zeroed vector built in its place: `vec![0u8; n]` asks the allocator for
+    // zeroed memory, which on Linux is lazily zeroed pages -- no pass of writes
+    // over the whole buffer up front, so a buffer a decode is about to fill
+    // costs one pass over it, not two (the reservation reuses the same block).
+    {
+        let mut v: Vec<u8> = Vec::new();
+        v.try_reserve(n).map_err(|_| {
+            Error::OutOfRange(format!(
+                "an allocation of {n} bytes is beyond what this process can get"
+            ))
+        })?;
+    }
+    Ok(vec![0u8; n])
 }
 
 impl Buffer {
