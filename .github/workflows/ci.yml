@@ -1,0 +1,94 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  format:
+    name: format (cargo fmt)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      # `make pretty` must be a no-op: the sources are already formatted
+      - name: make pretty must change nothing
+        run: |
+          make pretty
+          if ! git diff --exit-code; then
+            echo "::error::Code is not formatted. Run 'make pretty' and commit the result."
+            exit 1
+          fi
+
+  check:
+    name: ${{ matrix.os }} (clippy + test)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: test
+        run: cargo test --workspace
+
+  python:
+    name: python (the jdai module and its suite)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Python packages
+        run: python -m pip install numpy pytest
+      - uses: Swatinem/rust-cache@v2
+      # the same suite jdi's bindings are checked with, run against this module
+      - name: Run tests/python/test_jdai.py
+        run: sh tests/python/run_py_tests.sh
+
+  c-api:
+    name: C API (test_dlpack against the static library)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: liblzma
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq liblzma-dev
+      - uses: Swatinem/rust-cache@v2
+      # the repr(C) structs and the exported symbols, seen by a real C compiler
+      - name: Run the C interface tests
+        run: sh crates/jdai-ffi/tests/run_c_tests.sh
+
+  wasm:
+    name: wasm32 build (jdai without xz)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      # the module browsers and Node.js use: liblzma's C cannot build for wasm,
+      # so this is the no-xz configuration the C++ build's JDAI_NO_LZMA selects
+      - name: Build jdai-wasm for wasm32-unknown-unknown
+        run: cargo build -p jdai-wasm --target wasm32-unknown-unknown --release
