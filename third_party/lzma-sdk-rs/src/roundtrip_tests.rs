@@ -70,7 +70,8 @@ fn round_trip_corpus() {
             Some(&0u8),
             "[{name}] stream must start with 0x00"
         );
-        let decoded = decode_raw(&stream, &props.decoder_props(), input.len());
+        let decoded = decode_raw(&stream, &props.decoder_props(), input.len())
+            .expect("a valid stream decodes");
         assert_eq!(
             decoded,
             input,
@@ -87,7 +88,8 @@ fn round_trip_chd_hunk_sizes() {
         let input = prng(hunk as usize, hunk);
         let props = LzmaProps::chd_for_hunk(hunk);
         let stream = encode(&input, &props);
-        let decoded = decode_raw(&stream, &props.decoder_props(), input.len());
+        let decoded = decode_raw(&stream, &props.decoder_props(), input.len())
+            .expect("a valid stream decodes");
         assert_eq!(decoded, input, "hunk {hunk} round-trip mismatch");
     }
 }

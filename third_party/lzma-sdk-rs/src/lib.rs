@@ -66,14 +66,31 @@ pub fn decoder_props(props: &LzmaProps) -> [u8; 5] {
 ///
 /// A port of `LzmaDec` provided for round-trip self-tests. Available to external
 /// consumers only with the `decode` feature enabled.
+///
+/// # Errors
+///
+/// [`DecodeError`] when the stream is corrupt or truncated — never a panic, on
+/// any input (which matters on `wasm32`, where a panic aborts the instance).
 #[cfg(any(test, feature = "decode"))]
-pub fn decode_raw(input: &[u8], props: &[u8; 5], out_len: usize) -> Vec<u8> {
+pub fn decode_raw(input: &[u8], props: &[u8; 5], out_len: usize) -> Result<Vec<u8>, DecodeError> {
     decoder::decode_raw(input, props, out_len)
 }
 
 /// Decode a raw LZMA stream and report the input bytes it consumed; see
 /// [`decode_raw`]. Available with the `decode` feature.
+///
+/// # Errors
+///
+/// [`DecodeError`] when the stream is corrupt or truncated — never a panic, on
+/// any input.
 #[cfg(any(test, feature = "decode"))]
-pub fn decode_raw_consumed(input: &[u8], props: &[u8; 5], out_len: usize) -> (Vec<u8>, usize) {
+pub fn decode_raw_consumed(
+    input: &[u8],
+    props: &[u8; 5],
+    out_len: usize,
+) -> Result<(Vec<u8>, usize), DecodeError> {
     decoder::decode_raw_consumed(input, props, out_len)
 }
+
+#[cfg(any(test, feature = "decode"))]
+pub use decoder::DecodeError;

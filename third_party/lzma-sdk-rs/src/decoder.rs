@@ -188,17 +188,41 @@ fn decode_len(rc: &mut RangeDecoder, len: &mut LenProbs, pos_state: usize) -> u3
     }
 }
 
+/// The stream is corrupt or truncated: the decoder met an input it could not make
+/// sense of — a distance or repeat past the output it has, a length that would run
+/// past the output — and stopped with this instead of panicking.
+///
+/// This matters on `wasm32-unknown-unknown`, where a panic is an abort that takes
+/// the whole instance down (every later call then fails); a returned error leaves
+/// the instance usable. The callers turn it into their own error type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeError;
+
 /// Decode `input` (a raw LZMA stream) into exactly `out_len` bytes, using the 5
 /// decoder property bytes `props`.
-pub fn decode_raw(input: &[u8], props: &[u8; 5], out_len: usize) -> Vec<u8> {
-    decode_raw_consumed(input, props, out_len).0
+///
+/// # Errors
+///
+/// [`DecodeError`] when the stream is corrupt or truncated — never a panic, on
+/// any input.
+pub fn decode_raw(input: &[u8], props: &[u8; 5], out_len: usize) -> Result<Vec<u8>, DecodeError> {
+    decode_raw_consumed(input, props, out_len).map(|(out, _)| out)
 }
 
 /// Like [`decode_raw`], but also returns how many input bytes the stream
 /// consumed — the position the range decoder had reached when it stopped (at the
 /// end marker, or at `out_len` bytes). jdai's `.lzip` member loop needs this to
 /// find each member's trailer, as the C `LzmaDecode` reports it through `srcLen`.
-pub fn decode_raw_consumed(input: &[u8], props: &[u8; 5], out_len: usize) -> (Vec<u8>, usize) {
+///
+/// # Errors
+///
+/// [`DecodeError`] when the stream is corrupt or truncated — never a panic, on
+/// any input.
+pub fn decode_raw_consumed(
+    input: &[u8],
+    props: &[u8; 5],
+    out_len: usize,
+) -> Result<(Vec<u8>, usize), DecodeError> {
     // Unpack props byte 0: d = (pb*5 + lp)*9 + lc.
     let mut d = props[0] as u32;
     let lc = d % 9;
@@ -237,8 +261,13 @@ pub fn decode_raw_consumed(input: &[u8], props: &[u8; 5], out_len: usize) -> (Ve
                 }
                 sym
             } else {
-                // matched literal against the byte at (pos - rep0)
-                let mut match_byte = u32::from(out[out.len() - reps[0] as usize]);
+                // matched literal against the byte at (pos - rep0); a corrupt
+                // stream can name a repeat past the output so far
+                let rep0 = reps[0] as usize;
+                if rep0 > out.len() {
+                    return Err(DecodeError);
+                }
+                let mut match_byte = u32::from(out[out.len() - rep0]);
                 let mut sym = 1u32;
                 let mut offs = 0x100u32;
                 while sym < 0x100 {
@@ -321,8 +350,13 @@ pub fn decode_raw_consumed(input: &[u8], props: &[u8; 5], out_len: usize) -> (Ve
             // rep match
             if rc.decode_bit(&mut probs.is_rep_g0[state as usize]) == 0 {
                 if rc.decode_bit(&mut probs.is_rep0_long[state as usize][pos_state]) == 0 {
-                    // short rep: copy one byte at rep0
-                    let b = out[out.len() - reps[0] as usize];
+                    // short rep: copy one byte at rep0; a corrupt stream can name
+                    // a repeat past the output so far
+                    let rep0 = reps[0] as usize;
+                    if rep0 > out.len() {
+                        return Err(DecodeError);
+                    }
+                    let b = out[out.len() - rep0];
                     out.push(b);
                     state = if state < NUM_LIT_STATES { 9 } else { 11 };
                     continue;
@@ -349,6 +383,11 @@ pub fn decode_raw_consumed(input: &[u8], props: &[u8; 5], out_len: usize) -> (Ve
         // ---- copy match ----
         let len = (len_symbol + MATCH_LEN_MIN) as usize;
         let rep0 = reps[0] as usize;
+        // a corrupt stream can name a match further back than the output goes; the
+        // C decoder would read before its buffer, here it is an error, not a panic
+        if rep0 == 0 || rep0 > out.len() {
+            return Err(DecodeError);
+        }
         let copy = len.min(out_len - out.len());
         for _ in 0..copy {
             let b = out[out.len() - rep0];
@@ -356,7 +395,7 @@ pub fn decode_raw_consumed(input: &[u8], props: &[u8; 5], out_len: usize) -> (Ve
         }
     }
 
-    (out, rc.pos)
+    Ok((out, rc.pos))
 }
 
 #[cfg(test)]

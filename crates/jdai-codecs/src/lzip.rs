@@ -205,8 +205,8 @@ pub fn lzip_decompress(p: &[u8], expected: usize) -> Result<Vec<u8>> {
 
 /// Decode one member's LZMA payload, which ends at the end marker. The output is
 /// capped at [`MAX_AUTO`] (or `expected`, when larger than the marker can pass);
-/// a panic the SDK's decoder raises on corrupt data becomes a [`BadData`], as in
-/// [`crate::lzma`]. Returns the data and the input bytes it consumed.
+/// a corrupt or truncated stream is a [`BadData`], as in [`crate::lzma`]. Returns
+/// the data and the input bytes it consumed.
 fn decode_member(body: &[u8], props: &[u8; 5], expected: usize) -> Result<(Vec<u8>, usize)> {
     // the marker stops the decode, so the bound only has to be generous; a size
     // the caller knows caps it tighter
@@ -218,11 +218,13 @@ fn decode_member(body: &[u8], props: &[u8; 5], expected: usize) -> Result<(Vec<u
     if bound > MAX_AUTO {
         return Err(BadData("the .lzip size is beyond the limit".into()));
     }
+    // the decoder reports a corrupt stream as an error, not a panic; the
+    // catch_unwind is only a backstop for one it did not expect
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         decode_raw_consumed(body, props, bound)
     })) {
-        Ok((out, used)) => Ok((out, used)),
-        Err(_) => Err(BadData("corrupt .lzip data".into())),
+        Ok(Ok((out, used))) => Ok((out, used)),
+        Ok(Err(_)) | Err(_) => Err(BadData("corrupt .lzip data".into())),
     }
 }
 

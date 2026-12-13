@@ -487,10 +487,43 @@ mod tests {
     #[wasm_bindgen_test]
     fn every_codec_round_trips() {
         let data = byte_string("hello hello hello world world world");
-        for m in ["zlib", "gzip", "lz4", "lz4hc", "lzma", "zstd"] {
+        // lzip is here too; xz is not (liblzma's C cannot build for wasm32, as in
+        // the C++ build's JDAI_NO_LZMA)
+        for m in ["zlib", "gzip", "lz4", "lz4hc", "lzma", "lzip", "zstd"] {
             let z = super::compress(m, &data.to_vec(), 0).unwrap();
             let back = super::decompress(m, &z, data.length() as usize).unwrap();
             assert_eq!(back, data.to_vec(), "{m}");
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn corrupt_lzma_and_lzip_streams_are_errors() {
+        // A flipped byte in the coded body of an .lzma or .lzip stream must come
+        // back as a thrown error, never a trap: on wasm32 a panic aborts, and the
+        // instance is lost (every later call fails with "memory access out of
+        // bounds"). The decoder bounds-checks every distance and repeat against
+        // the output, so each corruption is a clean error and the module goes on
+        // working — checked here by decoding the good stream once more after.
+        let mut data = Vec::with_capacity(80_000);
+        for i in 0..20_000u32 {
+            data.extend_from_slice(&i.wrapping_mul(2654435761).rem_euclid(251).to_le_bytes());
+        }
+        for m in ["lzma", "lzip"] {
+            let good = super::compress(m, &data, 6).unwrap();
+            let head = if m == "lzip" { 6 } else { 13 };
+            let span = good.len() - head - 1;
+            let mut errors = 0;
+            for k in 0..64usize {
+                let mut bad = good.clone();
+                bad[head + (k * 7919) % span] ^= 0x5Au8.wrapping_add(k as u8);
+                if super::decompress(m, &bad, 0).is_err() {
+                    errors += 1;
+                }
+            }
+            assert!(errors > 0, "{m}: no corruption was caught");
+            // the instance survived: the good stream still decodes
+            let back = super::decompress(m, &good, 0).unwrap();
+            assert_eq!(back.len(), data.len(), "{m}: broken after corruption");
         }
     }
 

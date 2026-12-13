@@ -429,7 +429,8 @@ impl<'a> Encoder<'a> {
         let pos_state = (self.input.len() as u32 & self.pb_mask) as usize;
         self.rc
             .encode_bit(&mut self.probs.is_match[self.state as usize][pos_state], 1);
-        self.rc.encode_bit(&mut self.probs.is_rep[self.state as usize], 0);
+        self.rc
+            .encode_bit(&mut self.probs.is_rep[self.state as usize], 0);
         self.state = MATCH_NEXT_STATES[self.state as usize] as u32;
         self.probs.len.encode(&mut self.rc, 0, pos_state);
         {
@@ -443,7 +444,8 @@ impl<'a> Encoder<'a> {
                 }
             }
         }
-        self.rc.encode_direct_bits((1u32 << (30 - NUM_ALIGN_BITS)) - 1, 30 - NUM_ALIGN_BITS);
+        self.rc
+            .encode_direct_bits((1u32 << (30 - NUM_ALIGN_BITS)) - 1, 30 - NUM_ALIGN_BITS);
         {
             let probs = &mut self.probs.align;
             let mut m = 1usize;
@@ -487,7 +489,8 @@ mod tests {
         let props = LzmaProps::for_level(8, (input.len() as u32).max(1));
         let stream = encode(input, &props);
         assert_eq!(stream.first().copied(), Some(0), "stream starts with 0x00");
-        let decoded = decode_raw(&stream, &props.decoder_props(), input.len());
+        let decoded = decode_raw(&stream, &props.decoder_props(), input.len())
+            .expect("a valid stream decodes");
         assert_eq!(
             decoded,
             input,

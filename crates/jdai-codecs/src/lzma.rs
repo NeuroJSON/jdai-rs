@@ -44,24 +44,18 @@ fn props_ok(props: &[u8; 5]) -> bool {
 }
 
 /// Decode a raw LZMA stream, turning any panic the SDK's decoder raises on
-/// corrupt data (an out-of-range state, a malformed match, a props byte it will
-/// not accept) into a [`BadData`], as every other codec here does. `decode_raw`
-/// is infallible — it returns a `Vec`, not a `Result` — so a malformed stream
-/// would otherwise take the process down; the C++ side throws `BadData` instead.
-///
-/// This is a backstop, not a proof: the header's properties are validated by
-/// [`props_ok`] before the call (the panic a corrupt header could cause), but a
-/// corrupt *body* can still raise a panic the decoder does not expect, and only
-/// an unwinding build can catch it. On a `panic = "abort"` build (wasm) such a
-/// stream aborts instead; the C++ side, over liblzma, returns an error code
-/// there, so this is the one place the two cannot behave identically on data
-/// that is corrupt past recovery.
+/// corrupt data into a [`BadData`], as every other codec here does. The decoder
+/// now reports a corrupt or truncated stream as a [`lzma_sdk_rs::DecodeError`]
+/// rather than panicking, so this is the path that matters — on every build,
+/// wasm32's abort-on-panic included. The `catch_unwind` is kept only as a
+/// backstop, for a panic the decoder did not expect; the header's properties are
+/// validated by [`props_ok`] before the call.
 fn decode_raw_checked(body: &[u8], props: &[u8; 5], out_len: usize) -> Result<Vec<u8>> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         decode_raw(body, props, out_len)
     })) {
-        Ok(v) => Ok(v),
-        Err(_) => Err(BadData("corrupt .lzma data".into())),
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(_)) | Err(_) => Err(BadData("corrupt .lzma data".into())),
     }
 }
 

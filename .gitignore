@@ -3,3 +3,6 @@
 *.so
 .DS_Store
 __pycache__/
+# the vendored LZMA encoder, tested on its own outside the workspace
+third_party/lzma-sdk-rs/target/
+third_party/lzma-sdk-rs/Cargo.lock
