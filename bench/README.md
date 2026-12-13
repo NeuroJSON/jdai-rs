@@ -38,39 +38,55 @@ against a dump of the C++ side, so the cases hold the very same bytes.
 ## What the runs show
 
 The file sizes match the C++ harness on all 40 case/format rows — the payloads
-and the writers are byte-identical. The timings do not, and the honest picture
-is mixed: on a best-of-5 run of one machine, both Release builds, the Rust port
-is **slower overall** (total save ≈ 1.9 s against C++'s ≈ 1.2 s, total load
-≈ 1.0 s against ≈ 0.7 s), because the zstd and lz4 paths are behind. Case by
-case:
+and the writers are byte-identical. The timings are a mixed picture: on a
+best-of-5 run of one machine, both Release builds, the Rust port is **still
+slower overall** (total save ≈ 2.0 s against C++'s ≈ 1.4 s, total load ≈ 0.9 s
+against ≈ 0.7 s), but the gap is no longer spread thin — it is concentrated in
+the codecs below, and several paths are now ahead. Case by case:
 
 **Ahead of C++**
 
-- **zlib saves** — the block-parallel zlibmt is faster in Rust (`rand_big` zlib
-  40 vs 48 ms, `smooth_big` 35 vs 47 ms, `int_big` 12 vs 19 ms);
-- **MessagePack saves** (35 vs 53 ms);
-- **the table and full member reads** — `load` maps the file and reads only the
-  located member, so a `.pmat` member read is 0.01 ms against C++'s 0.02 ms,
-  and the full `.jmat` load (144 ms) beats C++ (196 ms);
-- **the integer load** — `int_big` raw BJData loads in 0.9 ms against C++'s
-  1.0 ms, the zero-copy typed-array view doing the work.
+- **the member reads** — `load` maps the file and reads only the located
+  member, so the `.pmat` and `.jmat` table reads are both ~0 ms, and the full
+  `.jmat` load (152 ms) beats C++'s (207 ms). The zero-copy typed-array view
+  does the work;
+- **zlib saves** — the block-parallel zlibmt is faster in Rust (the six array
+  cases total 116 ms against C++'s 140 ms; `rand_big` 44 vs 54, `int_big` 15
+  vs 23 ms);
+- **MessagePack saves** — 138 ms against 206 ms across the array cases
+  (`rand_big` 37 vs 56 ms);
+- **the integer raw load** — `int_big` raw BJData loads in 0.9 ms against
+  C++'s 1.0 ms, the zero-copy typed-array view doing the work.
 
 **Behind C++** — the gaps that keep the totals behind:
 
-- **zstd and lz4, in both directions** — about 2–4× slower. Both are pure-Rust
-  ports of jdai's own coders (the bytes are identical, checked both ways), but
-  they do not yet carry the block-parallel threading the C++ side runs on these
-  paths, and the lz4 match copy is not yet at the C library's width. This is
-  the largest part of the total gap and the next work;
-- **JSON + zstd loads** — about 3.5× slower, the zstd decoder above plus the
-  JSON text parse;
-- **raw BJData saves** — about 3× slower (10 vs 4 ms on `int_big`): the
-  serialise path builds the document once more before writing, and the write
-  goes through `std::fs`, where the C++ side writes a buffer it already holds.
+- **zstd and lz4, in both directions** — zstd totals 202 ms save against
+  153 ms and 38 ms load against 21 ms; lz4 72 against 28 save and 30 against
+  13 load. Both are pure-Rust ports of jdai's own coders (the bytes are
+  identical, checked both ways), but they do not yet carry the block-parallel
+  threading the C++ side runs on these paths, and the lz4 match copy is not
+  yet at the C library's width. This is the largest part of the total gap and
+  the next work;
+- **JSON + zstd loads** — about 3× slower (248 ms against 83 ms across the
+  array cases), the zstd decoder above plus the JSON text parse;
+- **the MessagePack load** — 370 ms against 281 ms; the save is ahead but the
+  load is not;
+- **the raw BJData load of the float arrays** — `rand_big` 5.5 ms against
+  C++'s 3.2, `zero_big` 5.5 against 1.3: the bytes are copied into the
+  array's own buffer on a load from memory (the mapped-file view path is the
+  one that avoids the copy), and the output buffer's page faults show;
+- **the member files' full-document saves** — writing a whole `.pmat`/`.jmat`
+  is 90 ms against 52 and 450 against 228 ms; the read side above is ahead,
+  the write of the entire document is not.
 
-Two paths that were once behind are now closed: a `.pmat` member read used to
-read the whole file with `std::fs` and now maps it (`jdai-mmap`) and touches
-only its member (45 ms → 0.01 ms); raw BJData *load* was a few times slower and
-the typed-array reader now returns a view into the mapped input when the bytes
-need no reversing. lz4 over `zero_big` went from 48 ms to ~4 ms by widening the
-match copy; what is left there is the output buffer's page faults, not the copy.
+Paths that were once further behind are now closed or nearly so. A `.pmat`
+member read used to read the whole file with `std::fs` and now maps it
+(`jdai-mmap`) and touches only its member (45 ms → ~0 ms). The raw BJData
+*save* was about 3× slower — the serialise path built the document once more
+before writing — and a top-level native array's payload is now written
+straight from the array's memory (C++ `save_bjdata_prefixed`), leaving it
+within ~1.3× (6.1 ms against 4.7 on `rand_big`). The zstd *load* gave up much
+of its copy by decoding straight from the value's own bytes rather than a
+transient one, though the codec itself is still behind (above). lz4 over
+`zero_big` went from 48 ms to ~4 ms by widening the match copy; what is left
+there is the output buffer's page faults, not the copy.

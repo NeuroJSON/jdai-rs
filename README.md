@@ -5,11 +5,13 @@ JSON / BJData / UBJSON / MessagePack with JData annotations, typed N-D arrays,
 block-parallel compression, and JSON-Mmap files with partial reads and
 in-place updates.
 
-**Status: early development.** The C++ original in [`../jdi`](https://github.com/NeuroJSON/jdi)
+**Status: early development.** The C++ original in [`../jdi`](https://github.com/NeuroJSON/jdai)
 is the reference for stream formats and semantics; this crate aims for
 byte-identical output, verified in both directions against the C++ library. The
-benchmark numbers are mixed, not uniformly ahead — faster on the zlib,
-MessagePack and member-read paths, slower on zstd, lz4 and raw BJData save;
+benchmark numbers are mixed, not uniformly ahead — the Rust port is faster on
+the member reads, the zlib and MessagePack saves, while zstd and lz4 (both
+directions), the JSON+zstd load and the raw BJData load are slower; it is still
+slower overall, but the gap has narrowed and is concentrated in the codecs.
 [`bench/README.md`](bench/README.md) has the honest per-case breakdown.
 
 ## Workspace
