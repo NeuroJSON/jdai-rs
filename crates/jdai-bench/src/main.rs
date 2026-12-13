@@ -147,10 +147,17 @@ fn file_size(p: &str) -> u64 {
 
 /// The smallest of `repeats` timings of `f`, each warm (the file already
 /// written for a load; removed before a save).
-fn best_of(repeats: usize, mut f: impl FnMut()) -> f64 {
+fn best_of(repeats: usize, f: impl FnMut()) -> f64 {
+    best_of_after(repeats, || {}, f)
+}
+
+/// [`best_of`] with `before` run ahead of each timing, outside it (C++
+/// `run` removes the old file before its timer starts, not inside it).
+fn best_of_after(repeats: usize, mut before: impl FnMut(), mut f: impl FnMut()) -> f64 {
     let mut best = f64::MAX;
 
     for _ in 0..repeats {
+        before();
         let t = Instant::now();
         f();
         best = best.min(t.elapsed().as_secs_f64());
@@ -225,10 +232,13 @@ fn run(name: &str, v: &Value, dir: &str, repeats: usize, tree: bool) {
         so.jdata.compression = f.zip.to_string();
         so.jdata.compress_min = 0;
 
-        let ts = best_of(repeats, || {
-            std::fs::remove_file(&path).ok();
-            save(&path, v, &so).expect("save");
-        });
+        let ts = best_of_after(
+            repeats,
+            || {
+                std::fs::remove_file(&path).ok();
+            },
+            || save(&path, v, &so).expect("save"),
+        );
 
         let lo = LoadOptions::default();
         let tl = best_of(repeats, || {
@@ -280,10 +290,13 @@ fn member_case(dir: &str, repeats: usize) {
         };
 
         let so = SaveOptions::default();
-        let ts = best_of(repeats, || {
-            std::fs::remove_file(&path).ok();
-            save(&path, &v, &so).expect("save");
-        });
+        let ts = best_of_after(
+            repeats,
+            || {
+                std::fs::remove_file(&path).ok();
+            },
+            || save(&path, &v, &so).expect("save"),
+        );
 
         let one = LoadOptions {
             keys: vec!["note".to_string()],
