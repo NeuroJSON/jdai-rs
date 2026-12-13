@@ -3762,9 +3762,8 @@ mod tests {
     #[test]
     fn round_trips() {
         let mut seed = 7u64;
-        // lzip: a codec this build leaves out
         let methods = [
-            "", "zlib", "gzip", "lz4", "lz4hc", "lzma", "xz", "zstd", "labelac", "slabelac",
+            "", "zlib", "gzip", "lz4", "lz4hc", "lzma", "lzip", "xz", "zstd", "labelac", "slabelac",
         ];
         let types = [
             DType::Int8,
