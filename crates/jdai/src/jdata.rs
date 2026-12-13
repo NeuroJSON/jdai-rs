@@ -767,8 +767,8 @@ fn valid_utf8(b: &[u32]) -> bool {
             return false;
         }
 
-        for j in (k + 2)..=(k + m) {
-            if b[j] < 0x80 || b[j] > 0xBF {
+        for &x in &b[(k + 2)..(k + m + 1)] {
+            if !(0x80..=0xBF).contains(&x) {
                 return false;
             }
         }
@@ -792,7 +792,7 @@ fn text_of_chars(u: &[f64], from: usize, n: usize, step: usize) -> String {
 
     for (k, x) in v.iter_mut().enumerate() {
         let d = u[from + k * step];
-        let whole = d >= 0.0 && d <= 1114111.0 && d.fract() == 0.0;
+        let whole = (0.0..=1114111.0).contains(&d) && d.fract() == 0.0;
         *x = if whole { d as u32 } else { 0xFFFD };
         bytes &= whole && d <= 255.0;
     }
