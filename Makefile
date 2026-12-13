@@ -16,6 +16,9 @@
 
 SYSTEM_HAS_FMT := $(shell cargo fmt --version >/dev/null 2>&1 && echo yes)
 TOOLCHAIN_HOME ?= /drives/bixi1/users/fangq/scratchpad/claude-6000/jdai-rs-scratch
+# the Node the wasm-e2e target runs its test with (the module's glue needs >= 14)
+NODE ?= node
+export NODE
 
 ifneq ($(SYSTEM_HAS_FMT),yes)
   ifneq ($(wildcard $(TOOLCHAIN_HOME)/cargo-home/bin/cargo),)
@@ -25,7 +28,7 @@ ifneq ($(SYSTEM_HAS_FMT),yes)
   endif
 endif
 
-.PHONY: pretty check fmt clippy test wasm-test
+.PHONY: pretty check fmt clippy test wasm-test wasm-e2e
 
 pretty:
 	cargo fmt --all
@@ -45,5 +48,14 @@ test:
 # decode is covered by the Rust side's tests, not here.
 wasm-test:
 	node crates/jdai-wasm/js/test/pool.mjs
+
+# the end-to-end pool test against the real WebAssembly module (crates/jdai-wasm/
+# js/test/run_wasm_e2e.sh): build jdai-wasm for wasm32, generate its nodejs glue
+# with wasm-bindgen, write the chunked fixtures with a native jdaiconv, and read
+# the tiles of chunked arrays through the worker pool. The real module's glue
+# needs Node 14+, so the target skips — not fails — on an older Node; set NODE to
+# a newer one to run it, e.g. make wasm-e2e NODE=/path/to/node20/bin/node.
+wasm-e2e:
+	sh crates/jdai-wasm/js/test/run_wasm_e2e.sh
 
 check: fmt clippy test
