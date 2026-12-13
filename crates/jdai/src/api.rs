@@ -2128,6 +2128,39 @@ mod tests {
     }
 
     #[test]
+    fn two_documents_back_to_back_read_as_every_root() {
+        // the table sniff parses only the first root; reusing it for the
+        // read must not drop the second (load_bytes = the plain parse)
+        let mut v = Value::object();
+        v.set(
+            "a",
+            Value::nd(NdArray::make(DType::Double, &[2, 50], Order::RowMajor, false).unwrap()),
+        );
+        v.set("s", Value::string("x"));
+        for f in [Format::Bjdata, Format::Json] {
+            let so = SaveOptions {
+                format: f,
+                ..Default::default()
+            };
+            let one = save_bytes(&v, &so).unwrap();
+            let mut two = one.clone();
+            two.extend_from_slice(&one);
+            let lo = LoadOptions {
+                format: f,
+                ..Default::default()
+            };
+            let mut plain = lo.clone();
+            plain.mmap = false; // no table sniff: the reference
+            assert!(same_doc(
+                &load_bytes(&one, &lo).unwrap(),
+                &load_bytes(&one, &plain).unwrap()
+            ));
+            let got = load_bytes(&two, &lo).unwrap();
+            assert!(same_doc(&got, &load_bytes(&two, &plain).unwrap()), "{f:?}");
+        }
+    }
+
+    #[test]
     fn a_plain_load_owns_its_arrays_and_holds_no_mapping() {
         // the table sniff parses a BJData document with its arrays as views of
         // the mapping, and a plain load reuses that parse: every view must be

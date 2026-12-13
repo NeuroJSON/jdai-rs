@@ -1015,6 +1015,23 @@ pub fn inline_table(
         at = q + n;
     }
 
+    // the parsed root stands in for a whole read only when it is the whole
+    // input (white space or no-op bytes aside): a second root after it (two
+    // documents back to back) reads as a list of roots
+    let whole = {
+        let mut r = at;
+        while r < p.len()
+            && (if j {
+                matches!(p[r], b' ' | b'\t' | b'\n' | b'\r')
+            } else {
+                p[r] == b'N'
+            })
+        {
+            r += 1;
+        }
+        r >= p.len()
+    };
+
     if !fast {
         if p[q] == b'[' {
             match MmapTable::from_value(&first) {
@@ -1024,14 +1041,18 @@ pub fn inline_table(
                 // not a table: hand the parsed root back so a whole read can
                 // use it instead of parsing the bytes a second time
                 None => {
-                    *parsed = Some(first);
+                    if whole {
+                        *parsed = Some(first);
+                    }
                     return Err(Error::bad("mmap: the first root is not a table"));
                 }
             }
         } else if embedded_table(&first, 2, t) {
             inside = true;
         } else {
-            *parsed = Some(first);
+            if whole {
+                *parsed = Some(first);
+            }
             return Err(Error::bad("mmap: no embedded table"));
         }
     }
