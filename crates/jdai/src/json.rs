@@ -519,7 +519,7 @@ impl<'a> Reader<'a> {
     fn loc_open(&mut self, sub: &str, start: usize, before: u64) -> Option<usize> {
         self.table.as_deref_mut().map(|t| {
             t.entries.push(MmapEntry {
-                path: sub.to_string(),
+                path: Key::from(sub),
                 start: (start + 1) as u64,
                 length: 0,
                 before,
@@ -850,37 +850,46 @@ pub fn parse_bytes_scanned(s: &[u8], o: &JsonReadOptions, table: &mut MmapTable)
 /// a control as `\u00xx` (C++ `json_quote`, as the JSON-Mmap table writer uses
 /// it).
 pub fn quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
+    // a UTF-8 string quotes to UTF-8: the bytes at or above 0x20 (which is
+    // every byte of a multi-byte sequence) go out as they are
+    String::from_utf8(quote_bytes(s.as_bytes())).expect("a UTF-8 string quotes to UTF-8")
+}
+
+/// [`quote`] over bytes: the bytes at or above 0x20 except `"` and `\` go out
+/// as they are -- a byte that is not UTF-8 stays as it is, as C++'s
+/// `std::string` output does -- and the rest are escaped (C++ `json_quote`).
+pub fn quote_bytes(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() + 2);
+    out.push(b'"');
     let mut run = 0usize;
 
-    for (k, c) in s.char_indices() {
+    for (k, &c) in s.iter().enumerate() {
         let esc: Option<&str> = match c {
-            '"' => Some("\\\""),
-            '\\' => Some("\\\\"),
-            '\u{8}' => Some("\\b"),
-            '\u{c}' => Some("\\f"),
-            '\n' => Some("\\n"),
-            '\r' => Some("\\r"),
-            '\t' => Some("\\t"),
-            _ if c < '\u{20}' => Some(""),
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0c => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            _ if c < 0x20 => Some(""),
             _ => None,
         };
 
         let Some(esc) = esc else { continue };
 
-        out.push_str(&s[run..k]);
-        run = k + c.len_utf8();
+        out.extend_from_slice(&s[run..k]);
+        run = k + 1;
 
         if esc.is_empty() {
-            out.push_str(&format!("\\u{:04x}", c as u32));
+            out.extend_from_slice(format!("\\u{c:04x}").as_bytes());
         } else {
-            out.push_str(esc);
+            out.extend_from_slice(esc.as_bytes());
         }
     }
 
-    out.push_str(&s[run..]);
-    out.push('"');
+    out.extend_from_slice(&s[run..]);
+    out.push(b'"');
     out
 }
 
@@ -920,8 +929,9 @@ struct Writer<'a> {
     /// (C++ `JsonWriter::origin`).
     origin: usize,
     /// The path of the top-level member or root-list container being written
-    /// (C++ `JsonWriter::member`).
-    member: String,
+    /// (C++ `JsonWriter::member`). The bytes: a member whose name is not UTF-8
+    /// keeps its name bytes in the path, as C++'s `std::string` path does.
+    member: Vec<u8>,
     /// Collect the JSON-Mmap locators of the written value (C++
     /// `JsonWriteOptions::locate`).
     loc: Option<&'a mut MmapTable>,
@@ -931,9 +941,9 @@ impl<'a> Writer<'a> {
     fn new(o: &'a JsonWriteOptions, loc: Option<&'a mut MmapTable>) -> Writer<'a> {
         let origin = 0;
         let member = if loc.is_some() {
-            "$".to_string()
+            b"$".to_vec()
         } else {
-            String::new()
+            Vec::new()
         };
         Writer {
             o,
@@ -961,11 +971,12 @@ impl<'a> Writer<'a> {
     }
 
     /// A locator from `out[a]` to `out[b]` (the white space around it is
-    /// measured once the write is done; C++ `JsonWriter::locate`).
-    fn locate(&mut self, path: &str, a: usize, b: usize) {
+    /// measured once the write is done; C++ `JsonWriter::locate`). The path's
+    /// bytes, so a member whose name is not UTF-8 keeps them.
+    fn locate(&mut self, path: &[u8], a: usize, b: usize) {
         if let Some(loc) = self.loc.as_mut() {
             loc.entries.push(MmapEntry {
-                path: path.to_string(),
+                path: Key::from(path),
                 start: (a - self.origin) as u64 + 1,
                 length: (b - a) as u64,
                 before: 0,
@@ -1240,7 +1251,7 @@ impl<'a> Writer<'a> {
                     {
                         // the containers in a root list: each one located
                         // (records, rows; not single numbers)
-                        let member = mmap::mmap_item("$", k as u64);
+                        let member = mmap::mmap_item("$", k as u64).into_bytes();
                         self.member = member.clone();
                         let a = self.out.len();
                         self.any(it, level + 1)?;
@@ -1273,37 +1284,34 @@ impl<'a> Writer<'a> {
                         self.wc(' ');
                     }
 
-                    // The locator path is text, so a member whose name is not
-                    // UTF-8 gets no locator (it is read with the document); its
-                    // name bytes above are kept as they are.
-                    match std::str::from_utf8(key.as_bytes()) {
-                        Ok(ks)
-                            if self.loc.is_some()
-                                && (level == 0 || (level == 1 && mmap::payload_key(ks))) =>
-                        {
-                            let path = if level == 0 {
-                                mmap::mmap_member("$", ks)
-                            } else {
-                                mmap::mmap_member(&self.member, ks)
-                            };
-                            let a = self.out.len();
+                    // The locator path holds the member's name bytes, so a
+                    // member whose name is not UTF-8 gets a locator too, with
+                    // its name bytes as they are -- as C++'s `std::string` path
+                    // does, and byte-identically.
+                    if self.loc.is_some()
+                        && (level == 0 || (level == 1 && mmap::payload_key_bytes(key.as_bytes())))
+                    {
+                        let path = if level == 0 {
+                            mmap::mmap_member_bytes(b"$", key.as_bytes())
+                        } else {
+                            mmap::mmap_member_bytes(&self.member, key.as_bytes())
+                        };
+                        let a = self.out.len();
 
-                            if level == 0 {
-                                self.member = path.clone();
-                            }
-
-                            self.any(val, level + 1)?;
-                            let b = self.out.len();
-
-                            // a payload member deeper down is located only when
-                            // large enough to be worth reading alone
-                            if level == 0 || (b - a) as u64 >= mmap::PAYLOAD_LOCATOR_MIN {
-                                self.locate(&path, a, b);
-                            }
+                        if level == 0 {
+                            self.member = path.clone();
                         }
-                        _ => {
-                            self.any(val, level + 1)?;
+
+                        self.any(val, level + 1)?;
+                        let b = self.out.len();
+
+                        // a payload member deeper down is located only when
+                        // large enough to be worth reading alone
+                        if level == 0 || (b - a) as u64 >= mmap::PAYLOAD_LOCATOR_MIN {
+                            self.locate(&path, a, b);
                         }
+                    } else {
+                        self.any(val, level + 1)?;
                     }
                 }
 
@@ -1369,7 +1377,7 @@ pub fn dump_located(v: &Value, o: &JsonWriteOptions) -> Result<(Vec<u8>, MmapTab
         let mut w = Writer::new(o, Some(&mut loc));
         let a = w.out.len();
         w.any(v, 0)?;
-        w.locate("$", a, w.out.len());
+        w.locate(b"$", a, w.out.len());
         w.out
     }; // the writer ends here, and with it the borrow of the table
 

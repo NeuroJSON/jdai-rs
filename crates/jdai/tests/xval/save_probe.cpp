@@ -154,6 +154,20 @@ jdai::Value sample() {
     return v;
 }
 
+/// {"m\xff": [1,2,3], "a": 1}: a member whose name is not UTF-8. The table
+/// locates it with the name bytes in the path ("$.m\xff"), as C++'s
+/// std::string path does; the document keeps those bytes too.
+jdai::Value nonutf8() {
+    jdai::Value v = jdai::Value::object();
+    std::vector<jdai::Value> arr;
+    arr.push_back(jdai::Value(1));
+    arr.push_back(jdai::Value(2));
+    arr.push_back(jdai::Value(3));
+    v[std::string("m") + char('\xff')] = jdai::Value(arr);
+    v["a"] = jdai::Value(1);
+    return v;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -210,6 +224,22 @@ int main(int argc, char** argv) {
         jdai::SaveOptions o;
         o.format = jdai::Format::BJData;
         write_file(dir + "/bjdata_plain", jdai::save_bytes(v, o));
+    }
+
+    // a member whose name is not UTF-8: the table locates it with the name
+    // bytes in the path, and the document keeps them
+    {
+        const jdai::Value u = nonutf8();
+
+        jdai::SaveOptions o;
+        o.format = jdai::Format::JSON;
+        o.mmap = jdai::SaveOptions::MmapOn;
+        write_file(dir + "/mmap_nonutf8_json", jdai::save_bytes(u, o));
+
+        jdai::SaveOptions b;
+        b.format = jdai::Format::BJData;
+        b.mmap = jdai::SaveOptions::MmapOn;
+        write_file(dir + "/mmap_nonutf8_bjdata", jdai::save_bytes(u, b));
     }
 
     // save to a file: the default writes the table for the mmap extensions

@@ -319,8 +319,9 @@ struct BjWriter<'a, 'v> {
     /// the levels the document is read at).
     level: usize,
     /// The path of the top-level member or root-list container being written
-    /// (C++ `BjWriter::member`).
-    member: String,
+    /// (C++ `BjWriter::member`). The bytes: a member whose name is not UTF-8
+    /// keeps its name bytes in the path, as C++'s `std::string` path does.
+    member: Vec<u8>,
     /// Collect the JSON-Mmap locators of the written value (C++
     /// `WriteOptions::locate`).
     loc: Option<&'a mut MmapTable>,
@@ -339,7 +340,7 @@ impl<'a, 'v> BjWriter<'a, 'v> {
         // asks the host, which is little-endian here, so swap is the same test
         let big = o.ubjson;
         let origin = cur.len();
-        let member = String::new();
+        let member = Vec::new();
         BjWriter {
             o,
             cur,
@@ -356,10 +357,10 @@ impl<'a, 'v> BjWriter<'a, 'v> {
     }
 
     /// A locator from `cur[a]` to `cur[b]` (C++ `BjWriter::locate`).
-    fn locate(&mut self, path: &str, a: usize, b: usize) {
+    fn locate(&mut self, path: &[u8], a: usize, b: usize) {
         if let Some(loc) = self.loc.as_mut() {
             loc.entries.push(MmapEntry {
-                path: path.to_string(),
+                path: Key::from(path),
                 start: (a - self.origin) as u64 + 1,
                 length: (b - a) as u64,
                 before: 0,
@@ -1375,7 +1376,7 @@ impl<'a, 'v> BjWriter<'a, 'v> {
             {
                 // the containers in a root list: each one located (records,
                 // rows; not single numbers)
-                let member = mmap::mmap_item("$", k as u64);
+                let member = mmap::mmap_item("$", k as u64).into_bytes();
                 self.member = member.clone();
                 let a = self.at();
                 self.any(it)?;
@@ -1429,38 +1430,34 @@ impl<'a, 'v> BjWriter<'a, 'v> {
 
             self.key(k.as_bytes());
 
-            // The locator path is text (a JSON-Mmap table is JSON), so a member
-            // whose name is not UTF-8 has no text path and gets no locator: it
-            // is read with the rest of the document. Its name bytes in the
-            // document are kept as they are; only the optional locator is skipped.
-            match std::str::from_utf8(k.as_bytes()) {
-                Ok(ks)
-                    if self.loc.is_some()
-                        && (self.level == 1 || (self.level == 2 && mmap::payload_key(ks))) =>
-                {
-                    let path = if self.level == 1 {
-                        mmap::mmap_member("$", ks)
-                    } else {
-                        mmap::mmap_member(&self.member, ks)
-                    };
-                    let a = self.at();
+            // The locator path holds the member's name bytes, so a member
+            // whose name is not UTF-8 gets a locator too, with its name bytes
+            // as they are -- as C++'s `std::string` path does, and
+            // byte-identically.
+            if self.loc.is_some()
+                && (self.level == 1 || (self.level == 2 && mmap::payload_key_bytes(k.as_bytes())))
+            {
+                let path = if self.level == 1 {
+                    mmap::mmap_member_bytes(b"$", k.as_bytes())
+                } else {
+                    mmap::mmap_member_bytes(&self.member, k.as_bytes())
+                };
+                let a = self.at();
 
-                    if self.level == 1 {
-                        self.member = path.clone();
-                    }
-
-                    self.member_value(k, val, indexed)?;
-                    let b = self.at();
-
-                    // a payload member deeper down is located only when large
-                    // enough to be worth reading alone
-                    if self.level == 1 || b as u64 - a as u64 >= mmap::PAYLOAD_LOCATOR_MIN {
-                        self.locate(&path, a, b);
-                    }
+                if self.level == 1 {
+                    self.member = path.clone();
                 }
-                _ => {
-                    self.member_value(k, val, indexed)?;
+
+                self.member_value(k, val, indexed)?;
+                let b = self.at();
+
+                // a payload member deeper down is located only when large
+                // enough to be worth reading alone
+                if self.level == 1 || b as u64 - a as u64 >= mmap::PAYLOAD_LOCATOR_MIN {
+                    self.locate(&path, a, b);
                 }
+            } else {
+                self.member_value(k, val, indexed)?;
             }
         }
 
@@ -1961,7 +1958,7 @@ pub fn dump_located(v: &Value, o: &WriteOptions) -> Result<(Vec<u8>, MmapTable)>
         let a = w.at();
         w.any(v)?;
         let b = w.at();
-        w.locate("$", a, b);
+        w.locate(b"$", a, b);
         w.cur
     }; // the writer ends here, and with it the borrow of the table
 
@@ -1991,7 +1988,7 @@ pub(crate) fn dump_pieces<'v>(
     let b = w.at();
 
     if locate {
-        w.locate("$", a, b);
+        w.locate(b"$", a, b);
     }
 
     let mut pieces = w.pieces.take().unwrap_or_default();

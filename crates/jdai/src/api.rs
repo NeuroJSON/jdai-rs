@@ -836,11 +836,16 @@ fn load_table(
             let mut e: Option<&MmapEntry> = t.find(&path);
 
             for e2 in &t.entries {
-                let prefix = e2.path.len() < path.len()
-                    && path.starts_with(&e2.path)
-                    && matches!(path.as_bytes().get(e2.path.len()), Some(b'.' | b'['));
+                let prefix = e2.path.as_bytes().len() < path.len()
+                    && path.as_bytes().starts_with(e2.path.as_bytes())
+                    && matches!(
+                        path.as_bytes().get(e2.path.as_bytes().len()),
+                        Some(b'.' | b'[')
+                    );
 
-                if prefix && e.is_none_or(|cur| e2.path.len() > cur.path.len()) {
+                if prefix
+                    && e.is_none_or(|cur| e2.path.as_bytes().len() > cur.path.as_bytes().len())
+                {
                     e = Some(e2);
                 }
             }
@@ -858,7 +863,7 @@ fn load_table(
                 .find("$")
                 .map(|d| (d.start - 1 + d.length) as usize)
                 .unwrap_or(0);
-            let steps = mmap::mmap_steps(&e.path);
+            let steps = mmap::mmap_steps(&e.path.to_str_lossy());
 
             if let Some((_, st)) = &steps {
                 if let Some(last) = st.last().filter(|_| e.start >= 1) {
@@ -889,8 +894,8 @@ fn load_table(
                 }
             };
 
-            let mut v = if e.path.len() < path.len() {
-                let rest = format!("${}", &path[e.path.len()..]);
+            let mut v = if e.path.as_bytes().len() < path.len() {
+                let rest = format!("${}", &path[e.path.as_bytes().len()..]);
 
                 match mmap::mmap_lookup(&hv, &rest) {
                     Some(x) => x.clone(),
@@ -1228,12 +1233,15 @@ pub fn update_bytes(p: &[u8], target: &str, v: &Value, o: &SaveOptions) -> Resul
         let mut a: Option<&MmapEntry> = None;
 
         for e2 in &t.entries {
-            let holds = e2.path.len() < kp.len()
-                && matches!(kp.as_bytes().get(e2.path.len()), Some(b'.' | b'['))
-                && kp.starts_with(&e2.path)
+            let holds = e2.path.as_bytes().len() < kp.len()
+                && matches!(
+                    kp.as_bytes().get(e2.path.as_bytes().len()),
+                    Some(b'.' | b'[')
+                )
+                && kp.as_bytes().starts_with(e2.path.as_bytes())
                 && e2.path != "$";
 
-            if holds && a.is_none_or(|cur| e2.path.len() > cur.path.len()) {
+            if holds && a.is_none_or(|cur| e2.path.as_bytes().len() > cur.path.as_bytes().len()) {
                 a = Some(e2);
             }
         }
@@ -1246,7 +1254,7 @@ pub fn update_bytes(p: &[u8], target: &str, v: &Value, o: &SaveOptions) -> Resul
                 ..Default::default()
             };
             lo.json.integers = true; // integers stay integers when written again
-            let rest = format!("${}", &kp[ap.len()..]);
+            let rest = format!("${}", &kp[ap.as_bytes().len()..]);
 
             if let Some(mut held) = read_located(p, docbase, a, &lo) {
                 if let Some((_, rsteps)) = mmap::mmap_steps(&rest) {
@@ -1263,7 +1271,7 @@ pub fn update_bytes(p: &[u8], target: &str, v: &Value, o: &SaveOptions) -> Resul
 
                             if (av.len() as u64) <= ab + a.length + a.after {
                                 eidx = Some(a.clone());
-                                kp = ap;
+                                kp = ap.to_str_lossy().into_owned();
                                 top = false;
                                 nv = av;
                             }
@@ -1390,9 +1398,9 @@ pub fn update_bytes(p: &[u8], target: &str, v: &Value, o: &SaveOptions) -> Resul
     // the table: the locators inside the old value point at nothing now, and
     // the file size follows; the table's own bytes must not change size
     for e2 in &mut t.entries {
-        if e2.path.len() > kp.len()
+        if e2.path.as_bytes().len() > kp.len()
             && matches!(e2.path.as_bytes().get(kp.len()), Some(b'.' | b'['))
-            && e2.path.starts_with(&kp)
+            && e2.path.as_bytes().starts_with(kp.as_bytes())
         {
             e2.start = 0;
             e2.length = 0;

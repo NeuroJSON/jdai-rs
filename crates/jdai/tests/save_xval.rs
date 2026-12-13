@@ -11,7 +11,7 @@
 use jdai::api::{save, save_bytes, Format, LoadOptions, MmapMode, SaveOptions};
 use jdai::dtype::DType;
 use jdai::json::{JsonWriteOptions, NonFinite};
-use jdai::value::{NdArray, Order, Value};
+use jdai::value::{Key, NdArray, Order, Value};
 use std::path::Path;
 
 /// The golden bytes the probe wrote.
@@ -640,4 +640,47 @@ fn streaming_save_matches_bytes_path_for_top_level_arrays() {
     }
 
     std::fs::remove_dir(&dir).ok();
+}
+
+#[test]
+fn the_mmap_table_locates_a_member_whose_name_is_not_utf8() {
+    // {"m\xff": [1,2,3], "a": 1} saved with a table: C++ writes a locator for
+    // the member whose name is not UTF-8 -- the path holds the name bytes as
+    // they are ("$.m\xff"), written raw as C++'s std::string output does -- and
+    // the document keeps those bytes too. Rust used to leave the locator out
+    // (the path was text), so its table was smaller than C++'s; now it writes
+    // the same table, byte for byte.
+    let v = Value::map(vec![
+        (
+            Key::from(&[b'm', 0xff][..]),
+            Value::list(vec![
+                Value::integer(1, DType::Int32),
+                Value::integer(2, DType::Int32),
+                Value::integer(3, DType::Int32),
+            ]),
+        ),
+        (Key::from("a"), Value::integer(1, DType::Int32)),
+    ]);
+
+    let got = save_bytes(
+        &v,
+        &SaveOptions {
+            format: Format::Json,
+            mmap: MmapMode::On,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(got, golden("mmap_nonutf8_json"));
+
+    let got = save_bytes(
+        &v,
+        &SaveOptions {
+            format: Format::Bjdata,
+            mmap: MmapMode::On,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(got, golden("mmap_nonutf8_bjdata"));
 }

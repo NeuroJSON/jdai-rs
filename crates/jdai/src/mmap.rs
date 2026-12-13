@@ -31,13 +31,15 @@ use crate::error::{Error, Result};
 use crate::json;
 use std::sync::Arc;
 
-use crate::value::{Owner, Value};
+use crate::value::{Key, Owner, Value};
 
 /// One locator of a [`MmapTable`]: the bytes of one value of a document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MmapEntry {
-    /// The path of the value (`$`, `$k`, `.key`, `['key']`, `[i]`).
-    pub path: String,
+    /// The path of the value (`$`, `$k`, `.key`, `['key']`, `[i]`). The bytes,
+    /// not text: a member whose name is not UTF-8 keeps its name bytes in the
+    /// path, as C++'s `std::string` does.
+    pub path: Key,
     /// The 1-based position of the value's first significant byte.
     pub start: u64,
     /// The bytes from the first to the last significant byte.
@@ -53,7 +55,7 @@ pub struct MmapEntry {
 impl Default for MmapEntry {
     fn default() -> MmapEntry {
         MmapEntry {
-            path: String::new(),
+            path: Key::from(""),
             start: 0,
             length: 0,
             before: 0,
@@ -105,7 +107,7 @@ impl MmapTable {
             }
 
             t.push(Value::list(vec![
-                Value::string(e.path.clone()),
+                Value::string_bytes(e.path.as_bytes()),
                 Value::list(loc),
             ]));
         }
@@ -139,7 +141,7 @@ impl MmapTable {
                 locator_numbers(&r[1], &mut f)?;
 
                 let mut e = MmapEntry {
-                    path: name.to_string(),
+                    path: Key::from(name),
                     fields: f.len().min(4),
                     ..Default::default()
                 };
@@ -212,24 +214,42 @@ fn locator_numbers(v: &Value, out: &mut Vec<u64>) -> Option<()> {
 /// `.`, `[`, `]`, `'` or `\`, or is empty (a `'` or `\` in it escaped by a
 /// backslash).
 pub fn mmap_member(base: &str, key: &str) -> String {
-    if !key.is_empty() && !key.contains(['.', '[', ']', '\'', '\\']) {
-        return format!("{base}.{key}");
+    // a UTF-8 base and key quote to a UTF-8 path
+    String::from_utf8(mmap_member_bytes(base.as_bytes(), key.as_bytes()))
+        .expect("a UTF-8 base and key build a UTF-8 path")
+}
+
+/// [`mmap_member`] over bytes: the key's bytes go into the path as they are, so
+/// a member whose name is not UTF-8 keeps its name bytes in the locator path,
+/// as C++'s `std::string` path does.
+pub fn mmap_member_bytes(base: &[u8], key: &[u8]) -> Vec<u8> {
+    let simple = !key.is_empty()
+        && !key
+            .iter()
+            .any(|&c| matches!(c, b'.' | b'[' | b']' | b'\'' | b'\\'));
+
+    if simple {
+        let mut out = Vec::with_capacity(base.len() + key.len() + 1);
+        out.extend_from_slice(base);
+        out.push(b'.');
+        out.extend_from_slice(key);
+        return out;
     }
 
-    let mut s = String::with_capacity(base.len() + key.len() + 4);
-    s.push_str(base);
-    s.push_str("['");
+    let mut out = Vec::with_capacity(base.len() + key.len() + 4);
+    out.extend_from_slice(base);
+    out.extend_from_slice(b"['");
 
-    for c in key.chars() {
-        if c == '\'' || c == '\\' {
-            s.push('\\');
+    for &c in key {
+        if c == b'\'' || c == b'\\' {
+            out.push(b'\\');
         }
 
-        s.push(c);
+        out.push(c);
     }
 
-    s.push_str("']");
-    s
+    out.extend_from_slice(b"']");
+    out
 }
 
 /// The path of an array item: `base[i]`.
@@ -339,7 +359,13 @@ pub const PAYLOAD_LOCATOR_MIN: u64 = 4096;
 /// Whether a member name is a payload key worth a locator (C++
 /// `mmapi::payload_key`).
 pub fn payload_key(k: &str) -> bool {
-    k == "_ArrayZipData_" || k == "_ArrayData_"
+    payload_key_bytes(k.as_bytes())
+}
+
+/// [`payload_key`] over bytes: the two payload key names are ASCII, so a member
+/// name that is not UTF-8 is never one.
+pub fn payload_key_bytes(k: &[u8]) -> bool {
+    k == b"_ArrayZipData_" || k == b"_ArrayData_"
 }
 
 /// The table's bytes, every locator number (and integer metadata) of fixed
@@ -384,7 +410,7 @@ pub fn table_bytes(t: &MmapTable, j: bool) -> Result<Vec<u8>> {
             out.push(b']');
         } else {
             out.push(b'[');
-            bj_string(&mut out, name);
+            bj_string(&mut out, name.as_bytes());
 
             if fixed {
                 bj_int64(&mut out, v.as_u64()?);
@@ -407,7 +433,7 @@ pub fn table_bytes(t: &MmapTable, j: bool) -> Result<Vec<u8>> {
 
         if j {
             out.push(b'[');
-            out.extend_from_slice(json::quote(&e.path).as_bytes());
+            out.extend_from_slice(&json::quote_bytes(e.path.as_bytes()));
             out.extend_from_slice(b",[");
 
             for (k, &x) in f.iter().enumerate() {
@@ -421,7 +447,7 @@ pub fn table_bytes(t: &MmapTable, j: bool) -> Result<Vec<u8>> {
             out.extend_from_slice(b"]]");
         } else {
             out.push(b'[');
-            bj_string(&mut out, &e.path);
+            bj_string(&mut out, e.path.as_bytes());
             out.push(b'[');
 
             for &x in f.iter() {
@@ -522,9 +548,11 @@ fn bj_int64(out: &mut Vec<u8>, v: u64) {
 }
 
 /// A BJData string.
-fn bj_string(out: &mut Vec<u8>, s: &str) {
-    // a string always encodes, and the bytes are ASCII or UTF-8
-    let b = bjwrite::dump(&Value::string(s), &bjwrite::WriteOptions::default()).unwrap_or_default();
+fn bj_string(out: &mut Vec<u8>, s: &[u8]) {
+    // a string always encodes; the bytes are ASCII, UTF-8, or a member name
+    // that is not UTF-8, which stays as it is (C++'s `std::string` output)
+    let b = bjwrite::dump(&Value::string_bytes(s), &bjwrite::WriteOptions::default())
+        .unwrap_or_default();
     out.extend_from_slice(&b);
 }
 
@@ -822,7 +850,7 @@ pub fn fast_table(
             }
 
             out.entries.push(MmapEntry {
-                path: nq,
+                path: Key::from(nq),
                 start: f[0],
                 length: f[1],
                 before: f[2],

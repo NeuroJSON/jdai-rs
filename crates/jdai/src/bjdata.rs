@@ -427,7 +427,7 @@ impl Reader<'_> {
     fn loc_open(&mut self, start: usize, before: u64) -> Option<usize> {
         self.table.as_deref_mut().map(|t| {
             t.entries.push(MmapEntry {
-                path: self.path.clone(),
+                path: Key::from(self.path.as_str()),
                 start: (start + 1) as u64,
                 length: 0,
                 before,
