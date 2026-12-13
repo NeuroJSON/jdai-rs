@@ -76,13 +76,18 @@ impl MpReader<'_> {
     }
 
     /// `nb` big-endian bytes at the position, as a number.
+    #[inline]
     fn be(&mut self, nb: usize) -> Result<u64> {
         self.need(nb as u64)?;
-        let mut v = 0u64;
-
-        for k in 0..nb {
-            v = (v << 8) | u64::from(self.p[self.at + k]);
-        }
+        let q = &self.p[self.at..self.at + nb];
+        // one load of the word's width, not a shift per byte
+        let v = match nb {
+            1 => u64::from(q[0]),
+            2 => u64::from(u16::from_be_bytes([q[0], q[1]])),
+            4 => u64::from(u32::from_be_bytes([q[0], q[1], q[2], q[3]])),
+            8 => u64::from_be_bytes([q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]]),
+            _ => q.iter().fold(0u64, |v, &b| (v << 8) | u64::from(b)),
+        };
 
         self.at += nb;
         Ok(v)
@@ -557,9 +562,7 @@ impl MpWriter {
 
     /// `v` as `nb` bytes, most significant first.
     fn be(&mut self, v: u64, nb: usize) {
-        for k in (0..nb).rev() {
-            self.out.push(((v >> (8 * k)) & 0xFF) as u8);
-        }
+        self.out.extend_from_slice(&v.to_be_bytes()[8 - nb..]);
     }
 
     /// A length head: the fix form when it fits, else `c8` when given and the

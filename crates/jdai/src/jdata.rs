@@ -1056,14 +1056,33 @@ impl<'a, 'b> Decoder<'a, 'b> {
             return Err(bad("array data have the wrong number of elements"));
         }
 
-        for (k, x) in v.iter().enumerate() {
-            ndops::convert(
-                &x.to_le_bytes(),
-                DType::Double,
-                &mut dst[k * dt.size()..],
-                dt,
-                1,
-            );
+        // the doubles converted in batches (a convert call per element cost
+        // more than the conversion), straight into place when the type is
+        // double; the same element conversion either way
+        let es = dt.size();
+
+        if dt == DType::Double {
+            for (d, x) in dst[..count * 8].chunks_exact_mut(8).zip(&v) {
+                d.copy_from_slice(&x.to_le_bytes());
+            }
+        } else {
+            const BATCH: usize = 512;
+            let mut buf = [0u8; 8 * BATCH];
+
+            for (ci, chunk) in v.chunks(BATCH).enumerate() {
+                for (b, x) in buf.chunks_exact_mut(8).zip(chunk) {
+                    b.copy_from_slice(&x.to_le_bytes());
+                }
+
+                let at = ci * BATCH * es;
+                ndops::convert(
+                    &buf[..chunk.len() * 8],
+                    DType::Double,
+                    &mut dst[at..at + chunk.len() * es],
+                    dt,
+                    chunk.len(),
+                );
+            }
         }
 
         Ok(())
