@@ -288,3 +288,47 @@ fn lz4_matches_cpp_goldens() {
     // the empty input has no HC goldens: 8 cases * 6 levels - 5
     assert!(checked >= cases.len() * levels.len() - 5);
 }
+
+/// The `.lzip` streams match the C++ goldens byte for byte, at the levels from 5
+/// up where both jdai's use the optimal parser (below that the C++ fast match
+/// finder differs, though any jdai reads the stream back). The goldens are the
+/// `lzip_compress` of the case inputs the xval probe writes; the empty input has
+/// none, as the zmat toolbox refuses it there too.
+#[test]
+fn lzip_matches_cpp_goldens() {
+    let dir = match xval_dir() {
+        Some(d) => d,
+        None => return,
+    };
+    let cases = ["ramp", "text", "rand", "zeros", "aaa", "mod251", "huge"];
+    let levels = [5i32, 6, 7, 8, 9];
+    let mut checked = 0;
+
+    for name in cases {
+        let input = read_file(&dir.join(format!("{}.in", name)));
+        for level in levels {
+            let tag = format!("{}.lpL{}", name, level);
+
+            // the C++ stream must inflate to the input with the Rust decoder
+            let cpp = read_file(&dir.join(format!("{}.cpp", tag)));
+            let back = jdai_codecs::lzip_decompress(&cpp, input.len())
+                .unwrap_or_else(|e| panic!("lzip-decoding {} from C++: {}", tag, e));
+            assert_eq!(back, input, "{}: C++ stream inflates differently", tag);
+
+            // the Rust stream must round trip and be byte-identical to the C++
+            // one: at these levels both encoders are deterministic in the input
+            // and the level alone
+            let mine = jdai_codecs::lzip_compress(&input, level)
+                .unwrap_or_else(|e| panic!("{}: {}", tag, e));
+            if xval_export() {
+                write_file(&dir.join(format!("{}.rs", tag)), &mine);
+            }
+            let back2 = jdai_codecs::lzip_decompress(&mine, input.len())
+                .unwrap_or_else(|e| panic!("rust lzip round trip {}: {}", tag, e));
+            assert_eq!(back2, input, "{}: rust round trip", tag);
+            assert_eq!(mine, cpp, "{}: Rust stream differs from C++", tag);
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, cases.len() * levels.len());
+}

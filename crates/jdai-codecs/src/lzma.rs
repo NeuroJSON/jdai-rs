@@ -14,9 +14,8 @@
 //! byte-identical compression, for this family).
 //!
 //! The `.xz` container (LZMA2 + the xz framing) is not here — `lzma-sdk-rs` is
-//! LZMA1 only — it lives in [`crate::xz`], over liblzma. `.lzip` is not carried
-//! yet: it needs LZMA's end-marker mode on the write side, which `lzma-sdk-rs`
-//! does not emit.
+//! LZMA1 only — it lives in [`crate::xz`], over liblzma. The `.lzip` container,
+//! which ends its LZMA stream with the end marker, lives in [`crate::lzip`].
 
 use lzma_sdk_rs::{decode_raw, decoder_props, encode, LzmaProps};
 

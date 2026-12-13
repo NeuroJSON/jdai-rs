@@ -237,14 +237,7 @@ def test_array_round_trip(fmt, dtype, shape):
         "lz4",
         "lz4hc",
         "lzma",
-        # lzip is a known name this build does not carry yet (jdai_codecs'
-        # has_method("lzip") is false); drop the xfail when it arrives
-        pytest.param(
-            "lzip",
-            marks=pytest.mark.xfail(
-                reason="lzip is not in this build yet", strict=True
-            ),
-        ),
+        "lzip",
     ],
 )
 def test_compressed_round_trip(fmt, compression):

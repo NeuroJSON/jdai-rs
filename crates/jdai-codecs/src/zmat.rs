@@ -5,14 +5,15 @@
 //!
 //! The method names, defaults and the empty-input rule follow the holder's
 //! zmat toolbox, so that compressed JData payloads (`_ArrayZipType_`) written
-//! by jsonlab, pyjdata and jdai agree. lzip is a known name this build does not
-//! carry yet; asking for it says so.
+//! by jsonlab, pyjdata and jdai agree. xz is left out where liblzma's C cannot
+//! build (WebAssembly), as the C++ build's JDAI_NO_LZMA does.
 
 use crate::base64;
 use crate::labelac::{
     labelac_compress, labelac_decompress, slabelac_compress, slabelac_decompress,
 };
 use crate::lz4::{lz4_compress, lz4_decompress};
+use crate::lzip::{lzip_compress, lzip_decompress};
 use crate::lzma::{lzma_compress, lzma_decompress};
 use crate::streams::{
     gzip_compress, gzip_decompress, zlib_compress, zlib_decompress, ParallelOptions,
@@ -39,13 +40,11 @@ const KNOWN: [&str; 12] = [
     "slabelac",
 ];
 
-/// Whether a known method's code is in this build: lzip arrives with the later
-/// codec phase (it needs LZMA's end-marker mode, which the LZMA encoder here does
-/// not write), and xz is left out where liblzma's C cannot build (WebAssembly),
-/// as the C++ build's JDAI_NO_LZMA does.
+/// Whether a known method's code is in this build: xz is left out where liblzma's
+/// C cannot build (WebAssembly), as the C++ build's JDAI_NO_LZMA does. lzip is
+/// pure Rust (the vendored LZMA encoder's end-marker mode) and is always here.
 fn built_in(m: &str) -> bool {
     match m {
-        "lzip" => false,
         #[cfg(not(feature = "xz"))]
         "xz" => false,
         _ => true,
@@ -140,6 +139,7 @@ pub fn compress(method: &str, p: &[u8], level: i32, o: &Options) -> Result<Vec<u
         ),
         "zstd" => Ok(zstd_compress(p, pick(level, 3, 19))),
         "lzma" => lzma_compress(p, if level > 0 { level } else { 6 }),
+        "lzip" => lzip_compress(p, if level > 0 { level } else { 6 }),
         #[cfg(feature = "xz")]
         "xz" => xz_compress(p, if level > 0 { level } else { 6 }),
         // no shape here: the bytes as one row (JData passes the shape)
@@ -174,6 +174,7 @@ pub fn decompress(method: &str, p: &[u8], o: &Options) -> Result<Vec<u8>> {
         "lz4" | "lz4hc" => lz4_decompress(p, o.expected, 0),
         "zstd" => zstd_decompress(p, 0),
         "lzma" => lzma_decompress(p, o.expected),
+        "lzip" => lzip_decompress(p, o.expected),
         #[cfg(feature = "xz")]
         "xz" => xz_decompress(p, o.expected),
         // labelac_decompress also reads slabelac's version-2 streams
@@ -197,6 +198,7 @@ mod tests {
         assert!(has_method("lz4"));
         assert!(has_method("lz4hc"));
         assert!(has_method("lzma"));
+        assert!(has_method("lzip"));
         #[cfg(feature = "xz")]
         assert!(has_method("xz"));
         #[cfg(not(feature = "xz"))]
@@ -204,9 +206,7 @@ mod tests {
         assert!(has_method("zstd"));
         assert!(has_method("labelac"));
         assert!(has_method("slabelac"));
-        // known names this build does not carry yet
-        assert!(!has_method("lzip"));
-        // and names it has never heard of
+        // names it has never heard of
         assert!(!has_method("blosc2:lz4"));
         assert!(!has_method("deflate"));
     }
@@ -268,10 +268,6 @@ mod tests {
     #[test]
     fn the_missing_methods_say_so() {
         let o = Options::default();
-        let e = compress("lzip", b"x", 0, &o).expect_err("not in this build");
-        assert_eq!(e.to_string(), "the lzip codec is not in this build of jdai");
-        let e = decompress("lzip", b"x", &o).expect_err("not in this build");
-        assert_eq!(e.to_string(), "the lzip codec is not in this build of jdai");
         let e = compress("blosc2:lz4", b"x", 0, &o).expect_err("not supported");
         assert_eq!(e.to_string(), "the blosc2:lz4 codec is not supported");
         let e = compress("deflate", b"x", 0, &o).expect_err("unknown");

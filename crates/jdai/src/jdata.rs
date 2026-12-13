@@ -3609,8 +3609,14 @@ mod tests {
 
         // several codecs: applied from the last in the list to the first,
         // decoded the other way; in JSON, a last-applied base64 codec's text is
-        // the string (Base64 once). lzip is not in this build.
-        for l in ["base64,zlib", "zlib,base64", "zstd,zstd", "zlib,zlib"] {
+        // the string (Base64 once).
+        for l in [
+            "base64,zlib",
+            "zlib,base64",
+            "zstd,zstd",
+            "zlib,zlib",
+            "lzip,zlib",
+        ] {
             e.compression = l.to_string();
             let m = encode(&Value::nd(a.clone()), &e).unwrap();
             let zt = m.get("_ArrayZipType_").unwrap();
