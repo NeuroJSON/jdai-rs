@@ -731,22 +731,86 @@ fn swap_elements(p: &mut [u8], count: usize, es: usize) {
     }
 }
 
-/// UTF-8 text of UTF-16 code units (unpaired surrogates kept as their own code
-/// points).
-fn utf8_of_units(u: &[f64], from: usize, n: usize, step: usize) -> String {
-    let mut out = String::new();
+/// Whether the code points are valid UTF-8 bytes (RFC 3629: no overlong
+/// forms, no surrogates, no code points past U+10FFFF) (C++ `valid_utf8`).
+fn valid_utf8(b: &[u32]) -> bool {
+    let n = b.len();
     let mut k = 0;
 
     while k < n {
-        let mut cp = u[from + k * step] as u32;
+        let c = b[k];
 
-        if (0xD800..0xDC00).contains(&cp) && k + 1 < n {
-            let lo = u[from + (k + 1) * step] as u32;
+        if c < 0x80 {
+            k += 1;
+            continue;
+        }
 
-            if (0xDC00..0xE000).contains(&lo) {
-                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                k += 1;
+        let (m, lo, hi);
+
+        if (0xC2..=0xDF).contains(&c) {
+            m = 1;
+            lo = 0x80;
+            hi = 0xBF;
+        } else if (0xE0..=0xEF).contains(&c) {
+            m = 2;
+            lo = if c == 0xE0 { 0xA0 } else { 0x80 };
+            hi = if c == 0xED { 0x9F } else { 0xBF };
+        } else if (0xF0..=0xF4).contains(&c) {
+            m = 3;
+            lo = if c == 0xF0 { 0x90 } else { 0x80 };
+            hi = if c == 0xF4 { 0x8F } else { 0xBF };
+        } else {
+            return false;
+        }
+
+        if k + m >= n || b[k + 1] < lo || b[k + 1] > hi {
+            return false;
+        }
+
+        for j in (k + 2)..=(k + m) {
+            if b[j] < 0x80 || b[j] > 0xBF {
+                return false;
             }
+        }
+
+        k += m + 1;
+    }
+
+    true
+}
+
+/// The text of char data: `n` elements of `u` from `from`, `step` apart. The
+/// JData spec's char holds the UTF-8 bytes of the text, so elements that are
+/// bytes forming valid UTF-8 are that text. Any other data (earlier jsonlab
+/// in MATLAB wrote one byte, or one number, per UTF-16 code unit) is read as
+/// one code point per element: Latin-1 bytes and UTF-16 units, surrogate
+/// pairs joined; an unpaired surrogate or a value that is no code point
+/// becomes U+FFFD (C++ `text_of_chars`).
+fn text_of_chars(u: &[f64], from: usize, n: usize, step: usize) -> String {
+    let mut v = vec![0u32; n];
+    let mut bytes = true;
+
+    for (k, x) in v.iter_mut().enumerate() {
+        let d = u[from + k * step];
+        let whole = d >= 0.0 && d <= 1114111.0 && d.fract() == 0.0;
+        *x = if whole { d as u32 } else { 0xFFFD };
+        bytes &= whole && d <= 255.0;
+    }
+
+    if bytes && valid_utf8(&v) {
+        // the check above proved these are UTF-8 bytes
+        return String::from_utf8(v.iter().map(|&x| x as u8).collect()).unwrap_or_default();
+    }
+
+    let mut out = String::with_capacity(n);
+    let mut k = 0;
+
+    while k < n {
+        let mut cp = v[k];
+
+        if (0xD800..0xDC00).contains(&cp) && k + 1 < n && (0xDC00..0xE000).contains(&v[k + 1]) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (v[k + 1] - 0xDC00);
+            k += 1;
         }
 
         out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
@@ -1301,22 +1365,23 @@ impl<'a, 'b> Decoder<'a, 'b> {
         zd: Option<&Value>,
         method: &str,
         zipsize: &[u64],
-        big: bool,
+        _big: bool,
     ) -> Result<Option<Value>> {
         let numel = product(size)?;
         let mut u = Vec::new();
 
         if let Some(zd) = zd {
-            // compressed char data: the code units as 2-byte integers
-            let mut pre = vec![0u8; numel as usize * 2];
-            let n2 = pre.len();
+            // compressed char data: one byte per element (8-bit, as the spec
+            // has it); bytes have no byte order, so `big` does not apply
+            let n1 = numel as usize;
+            let mut pre = vec![0u8; n1];
             self.inflated(
                 a,
                 zd,
                 method,
                 &mut pre,
-                n2,
-                2,
+                n1,
+                1,
                 zipsize,
                 None,
                 false,
@@ -1324,12 +1389,8 @@ impl<'a, 'b> Decoder<'a, 'b> {
                 DType::UInt8,
             )?;
 
-            if big {
-                swap_elements(&mut pre, numel as usize, 2);
-            }
-
-            for k in 0..numel as usize {
-                u.push(u16::from_le_bytes(pre[k * 2..k * 2 + 2].try_into().unwrap()) as f64);
+            for &b in &pre {
+                u.push(b as f64);
             }
         } else if let Some(d) = data {
             numbers(d, &mut u)?;
@@ -1342,7 +1403,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
         let longer = size.iter().filter(|&&d| d > 1).count();
 
         if longer <= 1 && (size.len() <= 1 || size[0] <= 1) {
-            return Ok(Some(Value::string(utf8_of_units(&u, 0, u.len(), 1))));
+            return Ok(Some(Value::string(text_of_chars(&u, 0, u.len(), 1))));
         }
 
         if size.len() != 2 {
@@ -1358,9 +1419,9 @@ impl<'a, 'b> Decoder<'a, 'b> {
 
         for i in 0..m {
             rows.push(Value::string(if order == Order::RowMajor {
-                utf8_of_units(&u, i * n, n, 1)
+                text_of_chars(&u, i * n, n, 1)
             } else {
-                utf8_of_units(&u, i, n, m)
+                text_of_chars(&u, i, n, m)
             }));
         }
 
@@ -1607,7 +1668,16 @@ impl<'a, 'b> Decoder<'a, 'b> {
             return Ok(None);
         }
 
-        let z = payload_of(b)?;
+        // the payload as an annotated array (as jdai 0.2.0 wrote it in JSON,
+        // YAML, UBJSON and MessagePack): decoded first, so its numbers become
+        // the byte array payload_of reads (C++ does the same)
+        let mut inner = false;
+        let dec = if b.is_object() {
+            self.any(b, &mut inner)?
+        } else {
+            Value::Null
+        };
+        let z = payload_of(if inner { &dec } else { b })?;
         let mut r = NdArray::make(DType::Byte, &[z.n() as u64], Order::RowMajor, false)?;
 
         if z.n() != 0 {
@@ -2361,8 +2431,12 @@ impl Encoder<'_> {
                 Encoder::collect(o, x, jobs);
             }
         } else if let Ok(m) = v.as_object() {
-            for (_, x) in m {
-                Encoder::collect(o, x, jobs);
+            for (name, x) in m {
+                // a _ByteStream_ member's payload is written as it is, never
+                // annotated: it is not a job (C++ collect skips it too)
+                if !byte_stream_member(name, x) {
+                    Encoder::collect(o, x, jobs);
+                }
             }
         }
     }
@@ -2476,6 +2550,21 @@ impl Encoder<'_> {
     }
 
     /// Encode one value (C++ `Encoder::any`).
+    /// A `_ByteStream_` member's payload: its bytes as Base64 text when the
+    /// format is text (JSON, YAML), else the byte array as it is — never
+    /// annotated as an array (C++ `byte_payload`).
+    fn byte_payload(&self, x: &Value) -> Result<Value> {
+        if !self.o.base64 {
+            return Ok(x.clone());
+        }
+
+        let a = x.as_ndarray()?;
+        Ok(Value::string(String::from_utf8_lossy(&base64::encode(
+            a.bytes(),
+            1,
+        ))))
+    }
+
     fn any(&self, v: &Value) -> Result<Value> {
         if let Ok(a) = v.as_ndarray() {
             if !self.needs(a) {
@@ -2518,7 +2607,13 @@ impl Encoder<'_> {
             let mut m: Option<Vec<(String, Value)>> = None;
 
             for (k, (name, x)) in obj.iter().enumerate() {
-                let nx = self.any(x)?;
+                // a _ByteStream_ member's payload goes out as it is (Base64
+                // text in JSON and YAML), never annotated (C++ byte_payload)
+                let nx = if byte_stream_member(name, x) {
+                    self.byte_payload(x)?
+                } else {
+                    self.any(x)?
+                };
 
                 if m.is_none() && !kept(&nx, x) {
                     m = Some(obj[..k].to_vec());
@@ -2537,6 +2632,16 @@ impl Encoder<'_> {
 
         Ok(v.clone())
     }
+}
+
+/// Whether object member `name` is a `_ByteStream_` of bytes: the key (in
+/// either of the two escapes some writers use for the underscore) and a
+/// non-complex one-byte-per-element, non-Char array. Its payload is written
+/// as it is, never annotated (C++ `byte_stream`).
+fn byte_stream_member(name: &str, x: &Value) -> bool {
+    (name == "_ByteStream_" || name == "x0x5F_ByteStream_" || name == "x_ByteStream_")
+        && x.as_ndarray()
+            .is_ok_and(|a| !a.complex && a.dtype.size() == 1 && a.dtype != DType::Char)
 }
 
 /// Whether an encoded value is the input itself (shared, not rebuilt): the
