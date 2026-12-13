@@ -382,59 +382,72 @@ fn product(dims: &[u64]) -> Result<u64> {
 
 /// A payload's bytes: a byte array in place, base64 text decoded, or a list of
 /// numbers (C++ `Payload`).
-struct Payload {
-    own: Vec<u8>,
-    p: Vec<u8>,
+///
+/// The bytes are borrowed from the source value when it already holds them in
+/// a byte array (the common case for a compressed BJData payload), so decoding
+/// a large array does not first copy its whole compressed payload; the C++
+/// `Payload` holds a pointer into the source for the same reason. Only a
+/// Base64 string or a list of numbers owns its decoded bytes.
+struct Payload<'a> {
+    p: Cow<'a, [u8]>,
     /// Whether `p` is JSON's Base64 text, decoded here.
     text: bool,
 }
 
-impl Payload {
+impl Payload<'_> {
     fn n(&self) -> usize {
         self.p.len()
     }
 }
 
-fn payload_of(z: &Value) -> Result<Payload> {
+fn payload_of(z: &Value) -> Result<Payload<'_>> {
     if let Ok(a) = z.as_ndarray() {
         if a.dtype.size() == 1 && !a.complex {
+            // borrow the array's bytes: no copy of the payload
             return Ok(Payload {
-                own: Vec::new(),
-                p: a.bytes().to_vec(),
+                p: Cow::Borrowed(a.bytes()),
                 text: false,
             });
         }
     }
 
-    let mut out = Payload {
-        own: Vec::new(),
-        p: Vec::new(),
-        text: false,
-    };
-
     if z.is_bignum() {
         // a byte stream written as H by earlier JData drafts (now [$B): its
         // bytes as they are, not Base64 (C++ checks kind() == BigNum before
-        // is_string())
-        out.own = z.as_bytes().unwrap_or(&[]).to_vec();
-    } else if z.is_string() {
-        out.text = true;
-        out.own = base64::decode(z.as_str().unwrap().as_bytes())?;
-    } else if !z.is_null() {
-        let mut d = Vec::new();
-        numbers(z, &mut d)?;
-        out.own = d.iter().map(|&x| (x as i64 & 0xFF) as u8).collect();
+        // is_string()); borrow them, they are already in the value
+        return Ok(Payload {
+            p: Cow::Borrowed(z.as_bytes().unwrap_or(&[])),
+            text: false,
+        });
     }
 
-    out.p = out.own.clone();
-    Ok(out)
+    if z.is_string() {
+        return Ok(Payload {
+            p: Cow::Owned(base64::decode(z.as_str().unwrap().as_bytes())?),
+            text: true,
+        });
+    }
+
+    if !z.is_null() {
+        let mut d = Vec::new();
+        numbers(z, &mut d)?;
+        return Ok(Payload {
+            p: Cow::Owned(d.iter().map(|&x| (x as i64 & 0xFF) as u8).collect()),
+            text: false,
+        });
+    }
+
+    Ok(Payload {
+        p: Cow::Borrowed(&[]),
+        text: false,
+    })
 }
 
 /// Decompress one payload into `dst` (exactly `size` bytes), unshuffling
 /// elements of `shuffle` bytes.
 fn inflate_into(
     method: &str,
-    z: &Payload,
+    z: &Payload<'_>,
     dst: &mut [u8],
     size: usize,
     shuffle_bytes: usize,
@@ -453,7 +466,7 @@ fn inflate_into(
             ms.remove(0);
         }
 
-        let mut u = z.p.clone();
+        let mut u = z.p.to_vec();
 
         for (k, m) in ms.iter().enumerate() {
             let o = zmat::Options {
@@ -539,7 +552,7 @@ fn inflate_into(
         u = zmat::decompress(method, &z.p, &o).unwrap_or_default();
 
         if u.len() != size && z.n() == size {
-            u = z.p.clone();
+            u = z.p.to_vec();
         }
     } else {
         u = zmat::decompress(method, &z.p, &o)?;
