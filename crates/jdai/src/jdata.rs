@@ -2144,7 +2144,8 @@ impl Encoder<'_> {
     fn chunked(
         &self,
         a: &NdArray,
-        pre: &NdArray,
+        pre: &[u8],
+        dt: DType,
         colmajor: bool,
         es: usize,
         zs: &[u64],
@@ -2177,7 +2178,7 @@ impl Encoder<'_> {
 
         let g = chunk_grid(
             &cs,
-            pre.nbytes(),
+            pre.len(),
             es,
             zs,
             if flat { None } else { Some(&a.dims) },
@@ -2189,13 +2190,12 @@ impl Encoder<'_> {
         let parts: Vec<Arc<Mutex<Option<Value>>>> =
             (0..ntiles).map(|_| Arc::new(Mutex::new(None))).collect();
         let failed = AtomicBool::new(false);
-        let dt = pre.dtype;
 
         // each tile on its own thread: gathered into its own buffer, then
         // compressed (or stored as a constant) into its own slot
         let pp = parts.clone();
 
-        on_threads(ntiles, pre.nbytes(), |c| {
+        on_threads(ntiles, pre.len(), |c| {
             if failed.load(Ordering::Relaxed) {
                 return;
             }
@@ -2206,12 +2206,12 @@ impl Encoder<'_> {
 
             if g.planes == 1 && g.contiguous(c) {
                 let off = g.first(c) as usize * es;
-                src = &pre.bytes()[off..off + tb];
+                src = &pre[off..off + tb];
             } else {
                 // tb is bounded by the real `pre` array being encoded, so this
                 // allocation cannot fail where the array's own could not
                 tile = vec![0u8; tb];
-                g.gather(c, pre.bytes(), &mut tile);
+                g.gather(c, pre, &mut tile);
                 src = &tile;
             }
 
@@ -2356,24 +2356,35 @@ impl Encoder<'_> {
             a.dtype
         };
 
-        let pre;
-
-        if a.complex {
+        // a complex array's planes are made here; any other array's bytes are
+        // its own, read in place (C++ shares the buffer): copying a large
+        // array to relabel its shape cost a pass over it on every save
+        let planes = if a.complex {
             let mut p = NdArray::make(dt, &[2, numel as u64], Order::RowMajor, false)?;
             let half = p.bytes_mut().split_at_mut(numel * es);
             ndops::split_complex(a.bytes(), half.0, half.1, numel, es);
-            pre = p;
+            Some(p)
         } else {
-            let mut p = (*a).clone();
-            p.dtype = dt;
-            p.dims = vec![numel as u64];
-            p.order = Order::RowMajor;
-            pre = p;
-        }
+            None
+        };
+        let pre: &[u8] = match &planes {
+            Some(p) => p.bytes(),
+            None => a.bytes(),
+        };
 
         let zip = !self.o.compression.is_empty() && numel as u64 > self.o.compress_min;
 
         if !zip {
+            let pre = match planes {
+                Some(p) => p,
+                None => {
+                    let mut p = (*a).clone();
+                    p.dtype = dt;
+                    p.dims = vec![numel as u64];
+                    p.order = Order::RowMajor;
+                    p
+                }
+            };
             m.push(("_ArrayData_".to_string(), Value::nd(pre)));
             return Ok(Value::map(m));
         }
@@ -2403,7 +2414,7 @@ impl Encoder<'_> {
         };
 
         if !cs.is_empty() {
-            return self.chunked(&a, &pre, keep, es, &zs, m, cs);
+            return self.chunked(&a, pre, dt, keep, es, &zs, m, cs);
         }
 
         // (labelac: the array's two fastest dimensions, the last ones, or the
@@ -2430,7 +2441,7 @@ impl Encoder<'_> {
 
         m.push((
             "_ArrayZipData_".to_string(),
-            self.payload(pre.bytes(), pre.nbytes(), es, nx, ny)?,
+            self.payload(pre, pre.len(), es, nx, ny)?,
         ));
         Ok(Value::map(m))
     }

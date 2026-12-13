@@ -1070,11 +1070,22 @@ impl<'a> Matcher<'a> {
             return;
         }
 
-        while self.next_insert < end {
-            let h = self.hash(self.next_insert);
-            self.prev[self.next_insert & self.wmask as usize] = self.head[h];
-            self.head[h] = self.next_insert as u32 + 1;
-            self.next_insert += 1;
+        if self.next_insert < end {
+            // the 4-byte words through windows (no range check per read), the
+            // tables as plain slices, the ring index masked
+            let start = self.next_insert;
+            let hshift = self.hshift;
+            let wmask = self.wmask as usize;
+            let head = &mut self.head[..];
+            let prev = &mut self.prev[..];
+            for (k, w) in self.src[start..end + 3].windows(4).enumerate() {
+                let i = start + k;
+                let v = u32::from_le_bytes(w.try_into().expect("4 bytes"));
+                let h = (v.wrapping_mul(2654435761) >> hshift) as usize;
+                prev[i & wmask] = head[h];
+                head[h] = i as u32 + 1;
+            }
+            self.next_insert = end;
         }
 
         self.next_insert = std::cmp::max(self.next_insert, end);
@@ -1225,6 +1236,24 @@ fn parse_block(m: &mut Matcher, bs: usize, be: usize, rep0_in: u32) -> (Vec<Seq>
 }
 
 /// One frame for n <= 2 GiB.
+/// Whether every byte of a non-empty `b` equals the first: 8 bytes per
+/// compare, a block of 64 at a time without an early exit inside it (the
+/// byte-at-a-time test with its exit per byte cost 6 instructions a byte).
+fn all_same(b: &[u8]) -> bool {
+    let splat = u64::from_ne_bytes([b[0]; 8]);
+    let mut blocks = b.chunks_exact(64);
+    for blk in &mut blocks {
+        let mut diff = 0u64;
+        for w in blk.chunks_exact(8) {
+            diff |= u64::from_ne_bytes(w.try_into().expect("8 bytes")) ^ splat;
+        }
+        if diff != 0 {
+            return false;
+        }
+    }
+    blocks.remainder().iter().all(|&x| x == b[0])
+}
+
 fn compress_frame(out: &mut Vec<u8>, src: &[u8], level: i32) {
     let n = src.len();
     let mut pr = params(level);
@@ -1276,7 +1305,7 @@ fn compress_frame(out: &mut Vec<u8>, src: &[u8], level: i32) {
         let last = be == n;
         let b = &src[bs..be];
 
-        if size > 0 && b.iter().all(|&x| x == b[0]) {
+        if size > 0 && all_same(b) {
             put_le(out, ((last as usize) | (1 << 1) | (size << 3)) as u64, 3);
             out.push(b[0]);
             m.insert_upto(be.saturating_sub(8));
@@ -1330,6 +1359,18 @@ pub fn zstd_compress(p: &[u8], level: i32) -> Bytes {
         1usize << 31
     };
     let nchunks = if n == 0 { 1 } else { n.div_ceil(chunk) };
+    let nthreads = std::cmp::min(nchunks, parallel::threads());
+    if nthreads <= 1 {
+        // one frame (or one thread): here, without starting a thread, which
+        // cost more than compressing a small array
+        let mut out = Bytes::with_capacity(n / 2 + 64);
+        for k in 0..nchunks {
+            let at = k * chunk;
+            let len = std::cmp::min(chunk, n - std::cmp::min(n, at));
+            compress_frame(&mut out, &p[at..at + len], level);
+        }
+        return out;
+    }
     let cells: Vec<std::sync::Mutex<Bytes>> = (0..nchunks)
         .map(|_| std::sync::Mutex::new(Bytes::new()))
         .collect();
@@ -1337,7 +1378,6 @@ pub fn zstd_compress(p: &[u8], level: i32) -> Bytes {
     let next = &next;
     let cells = &cells;
     std::thread::scope(|s| {
-        let nthreads = std::cmp::min(nchunks, parallel::threads());
         for _ in 0..nthreads {
             s.spawn(move || loop {
                 let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1371,6 +1411,22 @@ pub fn zstd_compress(p: &[u8], level: i32) -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_same_finds_a_differing_byte_anywhere() {
+        for n in [1usize, 7, 8, 63, 64, 65, 200, 131072] {
+            let b = vec![5u8; n];
+            assert!(all_same(&b), "n={n}");
+            for at in [0, n / 2, n - 1] {
+                if at == 0 && n == 1 {
+                    continue;
+                }
+                let mut c = b.clone();
+                c[at] = 6;
+                assert!(!all_same(&c), "n={n} at={at}");
+            }
+        }
+    }
 
     #[test]
     fn ll_ml_codes() {
