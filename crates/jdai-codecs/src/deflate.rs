@@ -363,6 +363,52 @@ pub(crate) struct Inflater<'a> {
     pub(crate) stopped_at: Option<usize>,
 }
 
+/// `copy_match` for the fast loop: the same copy, but whole 16- or 8-byte
+/// steps that may write up to 15 bytes past `len` (later output overwrites
+/// them; the loop's 320-byte room check keeps them in bounds).
+#[inline]
+fn copy_match_wide(out: &mut [u8], at: usize, dst: usize, len: usize) {
+    let from = at - dst;
+    let mut k = 0;
+    // whole steps through a register-sized buffer: a step reads only
+    // bytes already written (the distance is at least the step), and its
+    // writes past len stay inside the loop's room
+    if dst >= 16 {
+        while k < len {
+            let mut w = [0u8; 16];
+            w.copy_from_slice(&out[from + k..from + k + 16]);
+            out[at + k..at + k + 16].copy_from_slice(&w);
+            k += 16;
+        }
+    } else if dst >= 8 {
+        while k < len {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&out[from + k..from + k + 8]);
+            out[at + k..at + k + 8].copy_from_slice(&w);
+            k += 8;
+        }
+    } else {
+        // a period of 1..7 bytes: the pattern repeated over 16 bytes,
+        // stored a whole number of periods apart
+        let mut pat = [0u8; 16];
+        if dst == 1 {
+            let b = out[from];
+            for p in pat.iter_mut() {
+                *p = b;
+            }
+        } else {
+            for i in 0..16 {
+                pat[i] = if i < dst { out[from + i] } else { pat[i - dst] };
+            }
+        }
+        let step = if dst == 1 { 16 } else { (16 / dst) * dst };
+        while k < len {
+            out[at + k..at + k + 16].copy_from_slice(&pat);
+            k += step;
+        }
+    }
+}
+
 impl<'a> Inflater<'a> {
     pub(crate) fn new(data: &'a [u8], out: Vec<u8>, pos: usize, limit: usize) -> Self {
         Inflater {
@@ -486,104 +532,63 @@ impl<'a> Inflater<'a> {
     /// refill gives the 48 bits a length/distance pair can need. False at the
     /// end of the block, true when the slow loop must take over.
     fn codes_fast(&mut self, lit: &Huffman, dist: &Huffman) -> Result<bool> {
-        let osize = self.out.len();
+        // the bit state and the output in locals (C++ does the same): stores
+        // to the output could otherwise keep the reader's fields in memory.
+        // Every exit writes them back.
+        let mut b = self.br.clone();
+        let o: &mut [u8] = &mut self.out[..];
+        let osize = o.len();
         let mut ps = self.pos;
-        while self.br.data.len() - self.br.p >= 8 && ps + 320 <= osize {
-            self.br.refill_fast();
-            let mut s = lit.decode_ready(&mut self.br)?;
-            while (s as usize) < 256 {
-                self.out[ps] = s as u8;
-                ps += 1;
-                if self.br.cnt < 15 {
-                    break;
+        let mut run = || -> Result<bool> {
+            while b.data.len() - b.p >= 8 && ps + 320 <= osize {
+                b.refill_fast();
+                let mut s = lit.decode_ready(&mut b)?;
+                while (s as usize) < 256 {
+                    o[ps] = s as u8;
+                    ps += 1;
+                    if b.cnt < 15 {
+                        break;
+                    }
+                    s = lit.decode_ready(&mut b)?;
                 }
-                s = lit.decode_ready(&mut self.br)?;
-            }
-            if (s as usize) < 256 {
-                continue;
-            }
-            if s == 256 {
-                self.pos = ps;
-                return Ok(false);
-            }
-            if s > 285 {
-                return Err(BadData("an invalid length symbol".into()));
-            }
-            if self.br.cnt < 48 {
-                if self.br.data.len() - self.br.p >= 8 {
-                    self.br.refill_fast();
-                } else {
-                    self.br.refill()?;
+                if (s as usize) < 256 {
+                    continue;
                 }
-            }
-            let li = (s - 257) as usize;
-            let len = LEN_BASE[li] as usize + self.br.take(LEN_EXTRA[li] as usize) as usize;
-            let d = dist.decode_ready(&mut self.br)?;
-            if d > 29 {
-                return Err(BadData("an invalid distance symbol".into()));
-            }
-            let dst = DIST_BASE[d as usize] as usize
-                + self.br.take(DIST_EXTRA[d as usize] as usize) as usize;
-            if dst > ps {
-                return Err(BadData("a distance before the start of the data".into()));
-            }
-            // the wide copy writes at most 15 bytes past len (later output
-            // overwrites them); room() below guarantees they stay in bounds
-            self.copy_match_wide(ps, dst, len)?;
-            ps += len;
-        }
-        self.pos = ps;
-        Ok(true)
-    }
-
-    /// `copy_match` for the fast loop: the same copy, but whole 16- or 8-byte
-    /// steps that may write up to 15 bytes past `len` (later output overwrites
-    /// them; the loop's 320-byte room check keeps them in bounds).
-    fn copy_match_wide(&mut self, at: usize, dst: usize, len: usize) -> Result<()> {
-        let from = at - dst;
-        let mut k = 0;
-        // whole steps through a register-sized buffer: a step reads only
-        // bytes already written (the distance is at least the step), and its
-        // writes past len stay inside the loop's room
-        if dst >= 16 {
-            while k < len {
-                let mut w = [0u8; 16];
-                w.copy_from_slice(&self.out[from + k..from + k + 16]);
-                self.out[at + k..at + k + 16].copy_from_slice(&w);
-                k += 16;
-            }
-        } else if dst >= 8 {
-            while k < len {
-                let mut w = [0u8; 8];
-                w.copy_from_slice(&self.out[from + k..from + k + 8]);
-                self.out[at + k..at + k + 8].copy_from_slice(&w);
-                k += 8;
-            }
-        } else {
-            // a period of 1..7 bytes: the pattern repeated over 16 bytes,
-            // stored a whole number of periods apart
-            let mut pat = [0u8; 16];
-            if dst == 1 {
-                let b = self.out[from];
-                for p in pat.iter_mut() {
-                    *p = b;
+                if s == 256 {
+                    return Ok(false);
                 }
-            } else {
-                for i in 0..16 {
-                    pat[i] = if i < dst {
-                        self.out[from + i]
+                if s > 285 {
+                    return Err(BadData("an invalid length symbol".into()));
+                }
+                if b.cnt < 48 {
+                    if b.data.len() - b.p >= 8 {
+                        b.refill_fast();
                     } else {
-                        pat[i - dst]
-                    };
+                        b.refill()?;
+                    }
                 }
+                let li = (s - 257) as usize;
+                let len = LEN_BASE[li] as usize + b.take(LEN_EXTRA[li] as usize) as usize;
+                let d = dist.decode_ready(&mut b)?;
+                if d > 29 {
+                    return Err(BadData("an invalid distance symbol".into()));
+                }
+                let dst = DIST_BASE[d as usize] as usize
+                    + b.take(DIST_EXTRA[d as usize] as usize) as usize;
+                if dst > ps {
+                    return Err(BadData("a distance before the start of the data".into()));
+                }
+                // the wide copy writes at most 15 bytes past len (later output
+                // overwrites them); the 320-byte room keeps them in bounds
+                copy_match_wide(o, ps, dst, len);
+                ps += len;
             }
-            let step = if dst == 1 { 16 } else { (16 / dst) * dst };
-            while k < len {
-                self.out[at + k..at + k + 16].copy_from_slice(&pat);
-                k += step;
-            }
-        }
-        Ok(())
+            Ok(true)
+        };
+        let r = run();
+        self.br = b;
+        self.pos = ps;
+        r
     }
 
     /// The slow loop: one symbol at a time, with room checks.
