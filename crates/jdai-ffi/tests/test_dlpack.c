@@ -234,6 +234,58 @@ int main(void) {
         CHECK(g_deleted == 1);
     }
 
+    /* ---- a complex column-major array round trips through BJData: every
+     * element's real and imaginary halves, the shape and the order. The byte
+     * count jdai_new_ndarray copies was once numel x the element size -- half
+     * of a complex array -- which left the imaginary halves past the middle
+     * zero; this catches that through a real C compiler and a whole
+     * serialisation, not only the copy. The save options come from
+     * jdai_save_options_init, whose keep_order default (1) keeps the
+     * column-major memory as it is -- the same path the Fortran binding and
+     * its test use -- so the values come back in the same order they went
+     * in. (jdai_to_bjdata's bare defaults normalise the order, as in C++.) ---- */
+    {
+        enum { R = 3, C = 2 };
+        double z[R * C * 2];
+        for (int k = 0; k < R * C; k++) {
+            z[2 * k] = (double)k + 0.25;        /* the real half */
+            z[2 * k + 1] = -2.0 * (double)k - 0.5; /* the imaginary half */
+        }
+        uint64_t dims[2] = {R, C};
+        jdai_value* v = jdai_new_ndarray(JDAI_DOUBLE, 2, dims, JDAI_COLMAJOR, 1, z);
+        CHECK(v != NULL);
+        CHECK(jdai_nd_is_complex(v) == 1);
+        CHECK(jdai_nd_order(v) == JDAI_COLMAJOR);
+
+        jdai_save_options o;
+        jdai_save_options_init(&o);
+        o.format = JDAI_BJDATA;
+        size_t n = 0;
+        void* b = jdai_save_buffer(v, &o, &n);
+        CHECK(b != NULL && n > 0);
+
+        jdai_value* back = b != NULL ? jdai_load_buffer(b, n, JDAI_BJDATA, 0) : NULL;
+        jdai_free_buffer(b);
+        CHECK(back != NULL);
+
+        CHECK(jdai_nd_is_complex(back) == 1);
+        CHECK(jdai_nd_dtype(back) == JDAI_DOUBLE);
+        CHECK(jdai_nd_order(back) == JDAI_COLMAJOR);
+        uint64_t bdims[2] = {0, 0};
+        jdai_nd_dims(back, bdims);
+        CHECK(bdims[0] == R && bdims[1] == C);
+
+        size_t bytes = 0;
+        const double* p = (const double*)jdai_nd_data(back, &bytes);
+        CHECK(p != NULL);
+        CHECK(bytes == sizeof z);
+        for (int k = 0; k < R * C * 2; k++) {
+            CHECK(p[k] == z[k]);
+        }
+        jdai_free(v);
+        jdai_free(back);
+    }
+
     if (failures == 0) {
         printf("test_dlpack_c: all checks passed\n");
         return 0;

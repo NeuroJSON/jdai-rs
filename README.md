@@ -47,7 +47,10 @@ option names and semantics, so a caller written against the C++ library meets
 the same API:
 
 - **C ABI** (`crates/jdai-ffi`) — a `cdylib`/`staticlib` over `jdai.h`'s
-  interface, built with `cargo build -p jdai-ffi`.
+  interface, built with `cargo build -p jdai-ffi`. The static library
+  (`target/<profile>/libjdai.a`) does not bundle liblzma, so a program that
+  links it also needs `-llzma` — with `-lpthread -ldl -lm`, as
+  `crates/jdai-ffi/tests/run_c_tests.sh` does for its C and Fortran tests.
 - **Python** (`crates/jdai-python`) — a PyO3 extension module, built with
   `maturin build -p jdai-python` (or `cargo build` and the `.so` renamed), with
   numpy arrays for the typed N-D arrays. Strings and object keys keep bytes

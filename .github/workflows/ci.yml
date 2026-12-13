@@ -65,19 +65,27 @@ jobs:
         run: sh tests/python/run_py_tests.sh
 
   c-api:
-    name: C API (test_dlpack against the static library)
+    name: C API (test_dlpack + Fortran binding against the static library)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      # the C++ jdai repository, for its Fortran binding test (public)
+      - uses: actions/checkout@v4
+        with:
+          repository: NeuroJSON/jdai
+          path: jdi
       - uses: dtolnay/rust-toolchain@stable
-      - name: liblzma
+      - name: liblzma and gfortran
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq liblzma-dev
+          sudo apt-get install -y -qq liblzma-dev gfortran
       - uses: Swatinem/rust-cache@v2
-      # the repr(C) structs and the exported symbols, seen by a real C compiler
+      # the repr(C) structs and the exported symbols, seen by a real C compiler;
+      # then C++'s Fortran binding test against the release static library
       - name: Run the C interface tests
         run: sh crates/jdai-ffi/tests/run_c_tests.sh
+        env:
+          JDI: ${{ github.workspace }}/jdi
 
   wasm:
     name: wasm32 build (jdai without xz)
