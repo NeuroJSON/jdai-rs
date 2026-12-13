@@ -8,11 +8,11 @@ in-place updates.
 **Status: early development.** The C++ original in [`../jdi`](https://github.com/NeuroJSON/jdai)
 is the reference for stream formats and semantics; this crate aims for
 byte-identical output, verified in both directions against the C++ library. The
-benchmark numbers are mixed, not uniformly ahead — the Rust port is faster on
-the member reads, the zlib and MessagePack saves, while zstd and lz4 (both
-directions), the JSON+zstd load and the raw BJData load are slower; it is still
-slower overall, but the gap has narrowed and is concentrated in the codecs.
-[`bench/README.md`](bench/README.md) has the honest per-case breakdown.
+benchmark harness, a port of C++'s, puts the Rust port slightly ahead overall
+(total save 1.02 s against 1.24 s, total load 0.63 s against 0.67 s, one
+machine, best of 5), but not on every path: zlib loads, lz4 saves and the
+`int_big` zstd save are still behind. [`bench/README.md`](bench/README.md) has
+the per-format breakdown.
 
 ## Workspace
 
