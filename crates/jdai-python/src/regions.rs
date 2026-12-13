@@ -168,15 +168,11 @@ fn read_table(p: &str, scan: bool) -> Option<MmapTable> {
         return None;
     }
 
-    // scan: a table built from the document's content. The library records no
-    // locators while parsing, so an embedded table (jsonlab's jsave layout) is
-    // the only one findable; the scan is otherwise a miss.
-    if let Ok(v) = jdai::api::load_bytes(&bytes, &member_load()) {
-        let mut t = MmapTable::default();
-
-        if jdai::mmap::embedded_table(&v, 2, &mut t) {
-            return Some(t);
-        }
+    // scan: a table built from the document's content — a locator for every
+    // root, member and untyped-array item (the C++ `scan_mmap`). A file that
+    // is not a document of its format is a miss, as everywhere in this binding.
+    if let Ok(t) = jdai::mmap::scan_mmap(&bytes, json, f == Format::Ubjson) {
+        return Some(t);
     }
 
     None

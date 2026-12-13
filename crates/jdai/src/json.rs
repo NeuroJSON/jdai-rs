@@ -121,6 +121,11 @@ struct Reader<'a> {
     s: &'a [u8],
     o: &'a JsonReadOptions,
     depth: usize,
+    /// The JSON-Mmap table a scan records locators into (C++
+    /// `JsonReadOptions::mmap`); `None` reads without recording.
+    table: Option<&'a mut MmapTable>,
+    /// The path of the value being read, `$` at the root (recording only).
+    path: String,
 }
 
 impl<'a> Reader<'a> {
@@ -412,8 +417,17 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The value at `p`.
+    /// The value at `p`, with `pos` left past its trailing white space.
     fn value(&mut self, pos: &mut usize) -> Result<Value> {
+        let mut p = self.skip(*pos);
+        let v = self.value_at(&mut p)?;
+        *pos = self.skip(p);
+        Ok(v)
+    }
+
+    /// The value at `p` (white space skipped first), with `pos` left at the
+    /// value's last byte plus one — the C++ `value`, which does not skip after.
+    fn value_at(&mut self, pos: &mut usize) -> Result<Value> {
         let mut p = self.skip(*pos);
 
         if p >= self.s.len() {
@@ -454,7 +468,55 @@ impl<'a> Reader<'a> {
         };
 
         self.depth -= 1;
-        *pos = self.skip(p);
+        *pos = p;
+        Ok(v)
+    }
+
+    /// Record the opening of a locator: the value under path `sub` starts at
+    /// 0-based `start`, with `before` insignificant bytes before it (the C++
+    /// `located`'s opening). Returns the row, which the parse's own nested
+    /// locators push down; [`Self::loc_close`] closes it.
+    fn loc_open(&mut self, sub: &str, start: usize, before: u64) -> Option<usize> {
+        self.table.as_deref_mut().map(|t| {
+            t.entries.push(MmapEntry {
+                path: sub.to_string(),
+                start: (start + 1) as u64,
+                length: 0,
+                before,
+                after: 0,
+                fields: if before != 0 { 3 } else { 2 },
+            });
+            t.entries.len() - 1
+        })
+    }
+
+    /// Close the locator row `row`: the value's last byte plus one is 0-based
+    /// `end`, and `after` insignificant bytes follow it.
+    fn loc_close(&mut self, row: Option<usize>, end: usize, after: u64) {
+        if let (Some(t), Some(row)) = (self.table.as_deref_mut(), row) {
+            if let Some(e) = t.entries.get_mut(row) {
+                e.length = end as u64 + 1 - e.start;
+                e.after = after;
+            }
+        }
+    }
+
+    /// The value at `*pos` (white space skipped), recorded as a locator under
+    /// `sub` when a scan records (the C++ `located`); `before` is the
+    /// insignificant bytes the caller counted before the value.
+    fn located(&mut self, pos: &mut usize, sub: &str, before: u64) -> Result<Value> {
+        if self.table.is_none() {
+            return self.value(pos);
+        }
+
+        let start = self.skip(*pos);
+        let row = self.loc_open(sub, start, before);
+        let base = std::mem::replace(&mut self.path, sub.to_string());
+        let mut q = start;
+        let v = self.value_at(&mut q)?;
+        self.path = base;
+        self.loc_close(row, q, (self.skip(q) - q) as u64);
+        *pos = self.skip(q);
         Ok(v)
     }
 
@@ -463,7 +525,7 @@ impl<'a> Reader<'a> {
         let mut p = self.skip(*pos + 1);
 
         if p < self.s.len() && self.s[p] == b'}' {
-            *pos = self.skip(p + 1);
+            *pos = p + 1;
             return Ok(Value::object());
         }
 
@@ -484,8 +546,17 @@ impl<'a> Reader<'a> {
             }
 
             p += 1;
-            let v = self.value(&mut p)?;
-            members.push((key, v));
+            if self.table.is_some() {
+                let colon = p;
+                p = self.skip(p);
+                let sub = mmap::mmap_member(&self.path, &key);
+                let before = (p - colon) as u64;
+                let v = self.located(&mut p, &sub, before)?;
+                members.push((key, v));
+            } else {
+                let v = self.value(&mut p)?;
+                members.push((key, v));
+            }
             p = self.skip(p);
 
             if p < self.s.len() && self.s[p] == b',' {
@@ -494,7 +565,7 @@ impl<'a> Reader<'a> {
             }
 
             if p < self.s.len() && self.s[p] == b'}' {
-                *pos = self.skip(p + 1);
+                *pos = p + 1;
                 return Ok(Value::map(members));
             }
 
@@ -507,15 +578,25 @@ impl<'a> Reader<'a> {
         let mut p = self.skip(*pos + 1);
 
         if p < self.s.len() && self.s[p] == b']' {
-            *pos = self.skip(p + 1);
+            *pos = p + 1;
             return Ok(Value::array());
         }
 
         let mut items: Vec<Value> = Vec::new();
+        let opened = *pos + 1;
 
         loop {
-            let v = self.value(&mut p)?;
-            items.push(v);
+            if self.table.is_some() {
+                let after = if items.is_empty() { opened } else { p };
+                p = self.skip(p);
+                let sub = mmap::mmap_item(&self.path, items.len() as u64);
+                let before = (p - after) as u64;
+                let v = self.located(&mut p, &sub, before)?;
+                items.push(v);
+            } else {
+                let v = self.value(&mut p)?;
+                items.push(v);
+            }
             p = self.skip(p);
 
             if p < self.s.len() && self.s[p] == b',' {
@@ -524,7 +605,7 @@ impl<'a> Reader<'a> {
             }
 
             if p < self.s.len() && self.s[p] == b']' {
-                *pos = self.skip(p + 1);
+                *pos = p + 1;
                 break;
             }
 
@@ -624,7 +705,13 @@ pub fn parse(text: &str) -> Result<Value> {
 ///
 /// [`Error::Malformed`] with the byte offset when the text is not JSON.
 pub fn parse_bytes(s: &[u8], o: &JsonReadOptions) -> Result<Value> {
-    let mut r = Reader { s, o, depth: 0 };
+    let mut r = Reader {
+        s,
+        o,
+        depth: 0,
+        table: None,
+        path: String::new(),
+    };
 
     // a UTF-8 byte order mark is skipped
     let mut at = if s.len() >= 3 && &s[..3] == b"\xEF\xBB\xBF" {
@@ -639,6 +726,64 @@ pub fn parse_bytes(s: &[u8], o: &JsonReadOptions) -> Result<Value> {
     while at < s.len() {
         docs.push(r.value(&mut at)?);
         at = r.skip(at);
+    }
+
+    if docs.is_empty() {
+        return Err(Error::bad("json: no data"));
+    }
+
+    Ok(if docs.len() == 1 {
+        docs.pop().unwrap()
+    } else {
+        Value::list(docs)
+    })
+}
+
+/// Read a whole buffer as [`parse_bytes`], recording a locator for every root,
+/// member and untyped-array item into `table` (the C++ `scan_mmap`'s JSON
+/// path). The values themselves are the same the plain parse returns; the
+/// caller that only wants the table drops them.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] with the byte offset when the text is not JSON.
+pub fn parse_bytes_scanned(s: &[u8], o: &JsonReadOptions, table: &mut MmapTable) -> Result<Value> {
+    let mut r = Reader {
+        s,
+        o,
+        depth: 0,
+        table: Some(table),
+        path: String::new(),
+    };
+
+    // a UTF-8 byte order mark is skipped
+    let mut at = if s.len() >= 3 && &s[..3] == b"\xEF\xBB\xBF" {
+        3
+    } else {
+        0
+    };
+    at = r.skip(at);
+
+    let mut docs: Vec<Value> = Vec::new();
+    let mut docstart = at;
+
+    while at < s.len() {
+        // the roots are `$`, `$1`, ...; `before` is the white space between the
+        // previous root's end and this one's start
+        let root = if docs.is_empty() {
+            "$".to_string()
+        } else {
+            format!("${}", docs.len())
+        };
+        let row = r.loc_open(&root, at, (at - docstart) as u64);
+        let base = std::mem::replace(&mut r.path, root);
+        let mut q = at;
+        let v = r.value_at(&mut q)?;
+        r.path = base;
+        r.loc_close(row, q, (r.skip(q) - q) as u64);
+        docs.push(v);
+        docstart = q;
+        at = r.skip(q);
     }
 
     if docs.is_empty() {
@@ -707,6 +852,8 @@ pub fn parse_one_at(
         s: &s[..end],
         o,
         depth: 0,
+        table: None,
+        path: String::new(),
     };
     let mut at = at.min(end);
     let v = r.value(&mut at)?;

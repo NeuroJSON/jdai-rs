@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use crate::dtype::{half_to_f32, DType};
 use crate::error::{Error, Result};
+use crate::mmap::{mmap_item, mmap_member, MmapEntry, MmapTable};
 use crate::value::{Buffer, NdArray, Order, Owner, Value};
 
 /// The deepest nesting a document may have, as C++ `ReadOptions::max_depth`.
@@ -191,6 +192,11 @@ struct Reader<'a> {
     /// multi-byte numbers need their bytes reversed
     swap: bool,
     depth: usize,
+    /// The JSON-Mmap table a scan records locators into (C++ `ReadOptions::mmap`);
+    /// `None` reads without recording.
+    table: Option<&'a mut MmapTable>,
+    /// The path of the value being read, `$` at the root (recording only).
+    path: String,
 }
 
 impl Reader<'_> {
@@ -202,6 +208,22 @@ impl Reader<'_> {
             big: o.ubjson,
             swap: o.ubjson == cfg!(target_endian = "little"),
             depth: 0,
+            table: None,
+            path: String::new(),
+        }
+    }
+
+    /// A reader that records a locator for every root, member and untyped-array
+    /// item into `table` (the C++ `scan_mmap`'s BJData path).
+    fn new_scanned<'a>(
+        p: &'a [u8],
+        at: usize,
+        o: &'a ReadOptions,
+        table: &'a mut MmapTable,
+    ) -> Reader<'a> {
+        Reader {
+            table: Some(table),
+            ..Self::new(p, at, o)
         }
     }
 
@@ -401,6 +423,66 @@ impl Reader<'_> {
         let v = self.value_of(m);
         self.depth -= 1;
         v
+    }
+
+    /// Record the opening of a locator: the value under the current path starts
+    /// at 0-based `start`, with `before` no-op bytes before it (the C++
+    /// `open_loc`). Returns the row, which the parse's own nested locators push
+    /// down; [`Self::loc_close`] closes it.
+    fn loc_open(&mut self, start: usize, before: u64) -> Option<usize> {
+        self.table.as_deref_mut().map(|t| {
+            t.entries.push(MmapEntry {
+                path: self.path.clone(),
+                start: (start + 1) as u64,
+                length: 0,
+                before,
+                after: 0,
+                fields: if before != 0 { 3 } else { 2 },
+            });
+            t.entries.len() - 1
+        })
+    }
+
+    /// Close the locator row `row`: the value ends at 0-based `end`
+    /// (exclusive).
+    fn loc_close(&mut self, row: Option<usize>, end: usize) {
+        if let (Some(t), Some(row)) = (self.table.as_deref_mut(), row) {
+            if let Some(e) = t.entries.get_mut(row) {
+                e.length = end as u64 + 1 - e.start;
+            }
+        }
+    }
+
+    /// The value at `at`, recorded as a locator under `sub` when a scan records
+    /// (the C++ `located`); `typed` is the object's or array's value type, or 0
+    /// when it has none (an untyped value skips its no-op bytes first, and
+    /// those are the locator's `before`).
+    fn located(&mut self, sub: &str, typed: u8) -> Result<Value> {
+        if self.table.is_none() {
+            return if typed != 0 {
+                self.value_of(typed)
+            } else {
+                self.value()
+            };
+        }
+
+        let before = self.at;
+
+        if typed == 0 {
+            self.skip_noop();
+        }
+
+        let start = self.at;
+        let base = std::mem::replace(&mut self.path, sub.to_string());
+        let row = self.loc_open(start, (start - before) as u64);
+        let v = if typed != 0 {
+            self.value_of(typed)?
+        } else {
+            self.value()?
+        };
+        self.loc_close(row, self.at);
+        self.path = base;
+        Ok(v)
     }
 
     // ---- N-D dimensions ----
@@ -629,22 +711,37 @@ impl Reader<'_> {
                 return Err(self.bad("a count larger than the data"));
             }
 
-            for _ in 0..k {
-                items.push(self.value()?);
+            for i in 0..k {
+                let sub = mmap_item(&self.path, i);
+                items.push(self.located(&sub, 0)?);
             }
 
             return Ok(Value::list(items));
         }
 
         loop {
-            self.skip_noop();
+            if self.table.is_some() {
+                // C++: look ahead over the no-ops to see whether the array
+                // ends, but do not consume them — the value that follows counts
+                // them as its `before` (located skips them)
+                let mut q = self.at;
+                while q < self.p.len() && self.p[q] == b'N' {
+                    q += 1;
+                }
+                if q < self.p.len() && self.p[q] == b']' {
+                    self.at = q;
+                }
+            } else {
+                self.skip_noop();
+            }
 
             if self.peek()? == b']' {
                 self.at += 1;
                 break;
             }
 
-            items.push(self.value()?);
+            let sub = mmap_item(&self.path, items.len() as u64);
+            items.push(self.located(&sub, 0)?);
         }
 
         Ok(Value::list(items))
@@ -682,11 +779,8 @@ impl Reader<'_> {
 
             for _ in 0..k {
                 let key = self.member_key(t)?;
-                let v = if t != 0 {
-                    self.value_of(t)?
-                } else {
-                    self.value()?
-                };
+                let sub = mmap_member(&self.path, &key);
+                let v = self.located(&sub, t)?;
                 m.push((key, v));
             }
 
@@ -702,7 +796,8 @@ impl Reader<'_> {
             }
 
             let key = self.member_key(0)?;
-            let v = self.value()?;
+            let sub = mmap_member(&self.path, &key);
+            let v = self.located(&sub, 0)?;
             m.push((key, v));
         }
 
@@ -1404,6 +1499,50 @@ pub fn parse(p: &[u8], o: &ReadOptions) -> Result<Value> {
         }
 
         docs.push(r.value()?);
+    }
+
+    if docs.is_empty() {
+        return Err(Error::bad("bjdata: no data"));
+    }
+
+    Ok(if docs.len() == 1 {
+        docs.pop().expect("one document")
+    } else {
+        Value::list(docs)
+    })
+}
+
+/// Read a whole buffer as [`parse`], recording a locator for every root,
+/// member and untyped-array item into `table` (the C++ `scan_mmap`'s BJData
+/// path). The values themselves are the same the plain parse returns; the
+/// caller that only wants the table drops them.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] with the byte position when the bytes are not documents.
+pub fn parse_scanned(p: &[u8], o: &ReadOptions, table: &mut MmapTable) -> Result<Value> {
+    let mut r = Reader::new_scanned(p, 0, o, table);
+    let mut docs = Vec::new();
+    let mut docstart = 0usize;
+
+    loop {
+        r.skip_noop();
+
+        if r.at >= r.p.len() {
+            break;
+        }
+
+        // the roots are `$`, `$1`, ...; `before` is the no-op bytes between the
+        // previous root's end and this one's start
+        r.path = if docs.is_empty() {
+            "$".to_string()
+        } else {
+            format!("${}", docs.len())
+        };
+        let row = r.loc_open(r.at, (r.at - docstart) as u64);
+        docs.push(r.value()?);
+        r.loc_close(row, r.at);
+        docstart = r.at;
     }
 
     if docs.is_empty() {

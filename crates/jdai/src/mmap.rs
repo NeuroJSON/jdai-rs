@@ -893,6 +893,32 @@ pub fn embedded_table(v: &Value, depth: i32, t: &mut MmapTable) -> bool {
     false
 }
 
+/// Parse a document and build a table of a locator for every root, member and
+/// untyped-array item in it (the C++ `scan_mmap`): the file need not carry a
+/// table, the scan reads it from the content. `json` picks the JSON parser,
+/// else the BJData one (`ubjson` for its big-endian numbers); the values
+/// themselves are dropped — only the locators matter.
+///
+/// # Errors
+///
+/// [`Error::Malformed`] with the byte position when the bytes are not a
+/// document of that format.
+pub fn scan_mmap(p: &[u8], json: bool, ubjson: bool) -> Result<MmapTable> {
+    let mut t = MmapTable::default();
+
+    if json {
+        crate::json::parse_bytes_scanned(p, &crate::json::JsonReadOptions::default(), &mut t)?;
+    } else {
+        let o = crate::bjdata::ReadOptions {
+            ubjson,
+            ..crate::bjdata::ReadOptions::default()
+        };
+        crate::bjdata::parse_scanned(p, &o, &mut t)?;
+    }
+
+    Ok(t)
+}
+
 /// The inline table at the start of `p`: the first root itself (direct form),
 /// or a member of it up to two levels down when it is an object (embedded
 /// form: jsonlab's jsave puts it at `WorkspaceHeader._MMap_`); its table, and
@@ -1870,5 +1896,76 @@ mod tests {
         let a = table_for_document(&mk(1), 100, 0).unwrap();
         let b = table_for_document(&mk(u64::MAX), 100, 0).unwrap();
         assert_eq!(a.len(), b.len());
+    }
+
+    /// The locator of `path`, as (start, length, before).
+    fn loc(t: &MmapTable, path: &str) -> (u64, u64, u64) {
+        let e = t
+            .find(path)
+            .unwrap_or_else(|| panic!("no locator for {path}"));
+        (e.start, e.length, e.before)
+    }
+
+    #[test]
+    fn scan_json_spec_example() {
+        // JSON-Mmap Draft 1, "Locator vector": the JSON example and its table
+        let s = b"{\"name\" :  \"Andy\" , \"schedule\": { \"Mon\": [ 10 , 14], \"Tue\": null, \"Wed\":10.5 } }";
+        let t = scan_mmap(s, true, false).unwrap();
+        assert_eq!(loc(&t, "$"), (1, 80, 0));
+        assert_eq!(loc(&t, "$.name"), (12, 6, 2));
+        assert_eq!(loc(&t, "$.schedule"), (33, 46, 1));
+        assert_eq!(loc(&t, "$.schedule.Mon"), (42, 10, 1));
+        assert_eq!(loc(&t, "$.schedule.Mon[1]"), (49, 2, 1));
+        assert_eq!(loc(&t, "$.schedule.Tue"), (61, 4, 1));
+        assert_eq!(loc(&t, "$.schedule.Wed"), (73, 4, 0));
+    }
+
+    #[test]
+    fn scan_bjdata_spec_example() {
+        // the same document as BJData
+        let mut b =
+            b"{U\x04nameSU\x04AndyU\x08schedule{U\x03Mon[i\x0ai\x0e]U\x03TueZU\x03Wedd".to_vec();
+        b.extend_from_slice(&10.5f32.to_le_bytes());
+        b.extend_from_slice(b"}}");
+        let t = scan_mmap(&b, false, false).unwrap();
+        assert_eq!(loc(&t, "$"), (1, 54, 0));
+        assert_eq!(loc(&t, "$.name"), (8, 7, 0));
+        assert_eq!(loc(&t, "$.schedule"), (25, 29, 0));
+        assert_eq!(loc(&t, "$.schedule.Mon"), (31, 6, 0));
+        assert_eq!(loc(&t, "$.schedule.Mon[1]"), (34, 2, 0));
+        assert_eq!(loc(&t, "$.schedule.Tue"), (42, 1, 0));
+        assert_eq!(loc(&t, "$.schedule.Wed"), (48, 5, 0));
+
+        // no-op bytes before a value are its 'before', not part of it (a no-op
+        // may precede an array element, not the value after a key)
+        let pad = b"{U\x01a[NNNU\x05]}";
+        let tp = scan_mmap(pad, false, false).unwrap();
+        assert_eq!(loc(&tp, "$.a[0]"), (9, 2, 3));
+
+        // several roots: $, $1, ...
+        let roots = b"[U\x01]{U\x01xZ}";
+        let tr = scan_mmap(roots, false, false).unwrap();
+        assert_eq!(loc(&tr, "$"), (1, 4, 0));
+        assert_eq!(loc(&tr, "$1"), (5, 6, 0));
+        assert_eq!(loc(&tr, "$1.x"), (9, 1, 0));
+    }
+
+    #[test]
+    fn scan_python_test_document() {
+        // the locator the Python binding's test expects for the spec's document
+        let s = b"{\"a\": [1, {\"b\": 2}], \"c\": \"x\"}";
+        let t = scan_mmap(s, true, false).unwrap();
+        let v = t.to_value();
+        let recs = v.as_array().unwrap();
+        assert!(recs.iter().any(|r| {
+            let rr = r.as_array().unwrap();
+            rr[0].as_str().unwrap() == "$.a[1].b"
+                && rr[1]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|n| n.as_i64().unwrap())
+                    .eq([17, 1, 1])
+        }));
     }
 }
