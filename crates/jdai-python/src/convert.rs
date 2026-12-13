@@ -20,7 +20,7 @@ use numpy::npyffi::{
 };
 use numpy::{PyArrayDescrMethods, PyUntypedArrayMethods};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::{PyCapsule, PyDict, PyString};
 use std::os::raw::{c_int, c_void};
 use std::ptr;
 
@@ -159,7 +159,16 @@ fn convert(v: &Value, py: Python<'_>, depth: usize, cache: &mut StrCache) -> PyR
             }
             dict.into_any().unbind()
         }
-        Kind::Nd => ndarray_to_py(v.as_ndarray().map_err(jdai_err)?, py)?.unbind(),
+        Kind::Nd => {
+            // the Arc, when the value holds one: a shared numpy view keeps
+            // it in a capsule, so jdai's bytes outlive the value tree (the
+            // C++ binding keeps the buffer's owner that way)
+            let keep = match v {
+                Value::Nd(a) => Some(std::sync::Arc::clone(a)),
+                _ => None,
+            };
+            ndarray_to_py(v.as_ndarray().map_err(jdai_err)?, py, keep.as_ref())?.unbind()
+        }
         Kind::Ext => {
             let e = v.as_extension().map_err(jdai_err)?;
             crate::Extension::from_jdai(e).into_py(py)
@@ -181,9 +190,9 @@ fn interned_str<'py>(
 
     if let Some((_, o)) = cache.get(&key) {
         let b: Bound<'_, PyAny> = o.bind(py).clone();
-        return Ok(b.downcast_into::<PyString>().map_err(|_| {
+        return b.downcast_into::<PyString>().map_err(|_| {
             pyo3::exceptions::PyRuntimeError::new_err("jdai: the string cache lost its object")
-        })?);
+        });
     }
 
     let ps = PyString::new_bound(py, s.as_ref());
@@ -213,7 +222,16 @@ fn bignum_to_py(v: &Value, py: Python<'_>) -> PyResult<PyObject> {
 
 /// A typed N-D array as a numpy array — or, for a 1-D `byte`/`char` array, the
 /// Python `bytes` / `str` it holds.
-fn ndarray_to_py<'py>(a: &NdArray, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+/// The size at or below which a conversion copies into numpy's own memory
+/// instead of sharing jdai's buffer with a capsule: the C++ binding's 64 KiB
+/// rule, a capsule round trip costing more than the copy for a small array.
+const SHARE_MIN: usize = 64 << 10;
+
+fn ndarray_to_py<'py>(
+    a: &NdArray,
+    py: Python<'py>,
+    keep: Option<&std::sync::Arc<NdArray>>,
+) -> PyResult<Bound<'py, PyAny>> {
     // a 1-D byte or char array is text/binary, not a numeric array
     if (a.dtype == DType::Byte || a.dtype == DType::Char) && a.dims.len() == 1 && !a.complex {
         if a.dtype == DType::Byte {
@@ -254,8 +272,55 @@ fn ndarray_to_py<'py>(a: &NdArray, py: Python<'py>) -> PyResult<Bound<'py, PyAny
         }
     }
 
-    // SAFETY: the descr, dims and strides are live for the call; data is null so
-    // numpy allocates the storage (OWNDATA) and it is writable.
+    let n = a.nbytes();
+
+    // A large array is a view of jdai's own bytes: the numpy array wraps the
+    // buffer and a capsule holds a handle to whatever owns it, so the memory
+    // outlives the value tree (the C++ binding's rule: share above 64 KiB; a
+    // buffer that is a view of a file or foreign bytes is always shared, the
+    // caller having asked for zero copy). A write through a view of the
+    // private file mapping copies its page instead of touching the file; a
+    // write through a view of jdai's own buffer changes the array the value
+    // still holds, as the C++ view does.
+    let (data, flags, owner): (*mut c_void, c_int, Option<Bound<'py, PyCapsule>>) = match &a.buf {
+        jdai::value::Buffer::View { owner, off, len } if *len > 0 => (
+            // the view's range is inside the owner's bytes by its
+            // invariant; the slice index checks it anyway
+            owner.bytes()[*off..*off + *len].as_ptr() as *mut c_void,
+            NPY_ARRAY_WRITEABLE,
+            Some(PyCapsule::new_bound(
+                py,
+                std::sync::Arc::clone(owner),
+                Some(std::ffi::CString::new("jdai.owner").unwrap()),
+            )?),
+        ),
+        jdai::value::Buffer::Owned(_) if n > SHARE_MIN => {
+            let k = keep.ok_or_else(|| {
+                pyo3::exceptions::PyRuntimeError::new_err(
+                    "jdai: no handle to the array's bytes to keep them alive",
+                )
+            })?;
+            (
+                a.bytes().as_ptr() as *mut c_void,
+                NPY_ARRAY_WRITEABLE,
+                Some(PyCapsule::new_bound(
+                    py,
+                    std::sync::Arc::clone(k),
+                    Some(std::ffi::CString::new("jdai.array").unwrap()),
+                )?),
+            )
+        }
+        // small or empty: numpy's own memory, copied into
+        _ => (
+            ptr::null_mut(),
+            NPY_ARRAY_WRITEABLE | NPY_ARRAY_OWNDATA,
+            None,
+        ),
+    };
+
+    // SAFETY: the descr, dims and strides are live for the call; `data` is
+    // either null (numpy allocates the storage, OWNDATA) or jdai's bytes,
+    // held alive by the capsule set as the array's base just below.
     let obj = unsafe {
         let arr_type = PY_ARRAY_API.get_type_object(py, NpyTypes::PyArray_Type);
         PY_ARRAY_API.PyArray_NewFromDescr(
@@ -265,8 +330,8 @@ fn ndarray_to_py<'py>(a: &NdArray, py: Python<'py>) -> PyResult<Bound<'py, PyAny
             nd as c_int,
             dims.as_mut_ptr(),
             strides.as_mut_ptr(),
-            ptr::null_mut(),
-            NPY_ARRAY_WRITEABLE | NPY_ARRAY_OWNDATA,
+            data,
+            flags,
             ptr::null_mut(),
         )
     };
@@ -276,6 +341,27 @@ fn ndarray_to_py<'py>(a: &NdArray, py: Python<'py>) -> PyResult<Bound<'py, PyAny
         ));
     }
 
+    if let Some(cap) = owner {
+        // The capsule is the array's base: it keeps jdai's bytes alive for as
+        // long as the array lives, and drops them after. PyArray_SetBaseObject
+        // takes no reference of its own (numpy 2.x also ignores the base-object
+        // parameter of PyArray_NewFromDescr), so hold one here — the same
+        // inc_ref pybind11's array constructor does.
+        unsafe {
+            pyo3::ffi::Py_INCREF(cap.as_ptr());
+            PY_ARRAY_API.PyArray_SetBaseObject(py, obj as *mut PyArrayObject, cap.as_ptr());
+        }
+    } else {
+        // SAFETY: obj is a live PyArrayObject numpy just allocated with room
+        // for numel * es bytes; copy jdai's bytes into it.
+        unsafe {
+            let arr = &*(obj as *mut PyArrayObject);
+            if n > 0 {
+                ptr::copy_nonoverlapping(a.bytes().as_ptr(), arr.data as *mut u8, n);
+            }
+        }
+    }
+
     // PyArray_NewFromDescr does not keep the dtype alive past the call, and the
     // `descr` bound below is dropped at the end of this function; hold one more
     // reference so the dtype outlives it. (jdai's element types are numpy's
@@ -283,16 +369,6 @@ fn ndarray_to_py<'py>(a: &NdArray, py: Python<'py>) -> PyResult<Bound<'py, PyAny
     // leaks anything that matters.)
     unsafe {
         pyo3::ffi::Py_INCREF(descr.as_dtype_ptr() as *mut pyo3::ffi::PyObject);
-    }
-
-    // SAFETY: obj is a live PyArrayObject numpy just allocated with room for
-    // numel * es bytes; copy jdai's bytes into it.
-    unsafe {
-        let arr = &*(obj as *mut PyArrayObject);
-        let n = a.nbytes();
-        if n > 0 {
-            ptr::copy_nonoverlapping(a.bytes().as_ptr(), arr.data as *mut u8, n);
-        }
     }
 
     // SAFETY: obj is a live Python object owned by this scope.

@@ -17,17 +17,21 @@
 //! `#![forbid(unsafe_code)]` and reach such memory only through this safe API.
 //!
 //! A mapping is only sound while the file it maps is not truncated, so jdai's
-//! in-place writes ([`save`](https://docs.rs/jdai)'s and `update`'s truncate
-//! and rewrite) **refuse a path that has a live mapping in this process** —
-//! [`is_mapped`] is what they check. A mapping that replaces its file through
-//! a temporary file and rename (`repack`) leaves the mapped inode intact, so
-//! it stays sound and is not refused. Foreign bytes carry their own contract
-//! (see [`ForeignOwner`]).
+//! in-place writes keep their hands off mapped files: `save` replaces a mapped
+//! path through a temporary file and a rename (the mapping keeps the old,
+//! still-valid inode), `update` truncates and rewrites and so **refuses a path
+//! that has a live mapping in this process** — [`is_mapped`] is what it
+//! checks. A mapping that replaces its file through a temporary file and rename
+//! (`repack`) leaves the mapped inode intact, so it stays sound and is not
+//! refused. Foreign bytes carry their own contract (see [`ForeignOwner`]).
 //!
-//! The mapping is read-only, like C++ jdai's `MAP_PRIVATE` mapping of a file
-//! opened `O_RDONLY`: a caller that needs to change mapped bytes copies them
-//! out first (jdai's [`Buffer`](https://docs.rs/jdai) views materialize on
-//! mutation, the same observable behaviour as C++'s private pages).
+//! The mapping is private and writable, like C++ jdai's: `PROT_READ |
+//! PROT_WRITE` of a file opened `O_RDONLY` with `MAP_PRIVATE`, so writing
+//! through a view copies that page instead of changing the file (and C++'s
+//! comment says as much: "private: writes into referenced arrays copy their
+//! pages instead of failing"). jdai's own mutation path keeps the same
+//! observable behaviour: [`Buffer`](https://docs.rs/jdai) views materialize
+//! on mutation rather than writing through the mapping.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -39,9 +43,10 @@ use std::sync::{Mutex, OnceLock};
 /// [`MappedFile`]s map it right now. An entry lives from the first mapping's
 /// [`MappedFile::map`] until its last one drops, so a path is in here exactly
 /// while some handle (or a jdai `Buffer` view keeping one alive) shows its
-/// bytes. jdai's in-place writes check [`is_mapped`] and refuse such a path:
-/// truncating a mapped file would fault the mapping's pages past the new end,
-/// and rewriting it in place would silently change what the mapping shows.
+/// bytes. jdai's in-place writes check [`is_mapped`]: `update` refuses such a
+/// path (truncating a mapped file would fault the mapping's pages past the new
+/// end, and rewriting it in place would silently change what the mapping
+/// shows), while `save` replaces it through a temporary file and a rename.
 fn live() -> &'static Mutex<HashMap<PathBuf, usize>> {
     static LIVE: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
     LIVE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -55,9 +60,11 @@ fn registry_key(path: &Path) -> PathBuf {
 }
 
 /// Whether `path` has a live mapping in this process: some [`MappedFile`]
-/// maps it, or a jdai value still holds a view into one. jdai's `save` and
-/// `update` refuse it, because they write in place (truncate and rewrite) and
-/// a mapping's soundness needs the file not to be truncated underneath it.
+/// maps it, or a jdai value still holds a view into one. jdai's `update`
+/// refuses it, because it rewrites in place (truncate and rewrite) and a
+/// mapping's soundness needs the file not to be truncated underneath it;
+/// `save` instead replaces a mapped path through a temporary file and a
+/// rename, which leaves the mapping on the old inode.
 ///
 /// A path that cannot be canonicalized is matched as given; the mapping and
 /// the check resolve the same way, so they agree.
@@ -70,7 +77,8 @@ pub fn is_mapped(path: &Path) -> bool {
     }
 }
 
-/// A file mapped read-only into memory.
+/// A file mapped into memory, private and writable (copy-on-write), as C++
+/// jdai maps it.
 ///
 /// The mapping lives as long as the `MappedFile` does; jdai shares one behind
 /// an `Arc` (its [`Owner`](https://docs.rs/jdai) `Owner::Mmap`), as C++ jdai's
@@ -79,13 +87,14 @@ pub fn is_mapped(path: &Path) -> bool {
 /// ([`is_mapped`]); the entry goes when the last one drops.
 #[derive(Debug)]
 pub struct MappedFile {
-    inner: memmap2::Mmap,
+    inner: memmap2::MmapMut,
     /// The registry entry this mapping added, removed when it drops.
     registered: Option<PathBuf>,
 }
 
 impl MappedFile {
-    /// Maps `path` read-only, registering it in the live-mapping registry.
+    /// Maps `path` private and writable (copy-on-write), registering it in
+    /// the live-mapping registry.
     ///
     /// # Errors
     ///
@@ -96,12 +105,16 @@ impl MappedFile {
     pub fn map(path: impl AsRef<Path>) -> io::Result<MappedFile> {
         let path = path.as_ref();
         let file = File::open(path)?;
-        // SAFETY: the file is opened read-only. jdai's in-place writes refuse
-        // a path with a live mapping (is_mapped), and the write that replaces
-        // a file through a temporary file and rename leaves this mapping on
-        // the old, still-valid inode, so the file under a mapping is never
-        // truncated. The mapping lives as long as the last handle.
-        let inner = unsafe { memmap2::MmapOptions::new().map(&file) }?;
+        // SAFETY: the file is opened read-only, and map_copy is private
+        // (MAP_PRIVATE): a write through it copies the page instead of
+        // touching the file, so the read-only open needs no more rights —
+        // the same mapping C++ jdai makes (PROT_READ | PROT_WRITE,
+        // MAP_PRIVATE). jdai's in-place writes refuse a path with a live
+        // mapping (is_mapped), and the write that replaces a file through a
+        // temporary file and rename leaves this mapping on the old,
+        // still-valid inode, so the file under a mapping is never truncated.
+        // The mapping lives as long as the last handle.
+        let inner = unsafe { memmap2::MmapOptions::new().map_copy(&file) }?;
         let key = registry_key(path);
 
         if let Ok(mut m) = live().lock() {

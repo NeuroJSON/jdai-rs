@@ -905,12 +905,13 @@ pub fn load(path: &str, o: &LoadOptions) -> Result<Value> {
 ///
 /// The returned arrays are views into the mapped file, so they mirror it: if
 /// the file changes while a view is alive, the arrays' bytes change with it.
-/// jdai's own writes do not do that silently — [`save`] and [`update`] refuse a
-/// path with a live zero-copy mapping in this process (truncating a mapped file
-/// would fault the mapping's pages past the new end, and rewriting it in place
-/// would change what it shows), so within jdai a view is stable for its whole
-/// life, and [`repack`] replaces the file through a temporary file and rename,
-/// which leaves the mapping on the old, still-valid inode.
+/// jdai's own writes do not do that silently — [`save`] replaces a path with a
+/// live zero-copy mapping through a temporary file and a rename, so the view
+/// keeps the old, still-valid inode (stable, never faulting, never silently
+/// changed) while the path gets the new bytes; [`update`] rewrites in place and
+/// still refuses such a path, so drop the view (or load with a copy) before
+/// updating. [`repack`] likewise replaces the file through a temporary file and
+/// rename.
 ///
 /// What jdai cannot govern is everything else: another process writing the
 /// file, or a direct file operation by the caller, can still change or truncate
@@ -940,16 +941,6 @@ pub fn load_zero_copy(path: &str, o: &LoadOptions) -> Result<Value> {
 /// [`Error::Io`](crate::error::Error) when the file cannot be written, else as
 /// [`save_bytes`].
 pub fn save(path: &str, v: &Value, o: &SaveOptions) -> Result<()> {
-    // An in-place write (truncate and rewrite) on a file this process has
-    // mapped is refused: the mapping's pages past the new end would fault, and
-    // rewriting it in place would silently change what the mapping shows. The
-    // zero-copy view must be dropped first (or `load`, which copies, used).
-    if jdai_mmap::is_mapped(std::path::Path::new(path)) {
-        return Err(Error::bad(format!(
-            "save: '{path}' has a live zero-copy mapping in this process; drop it (or load with a copy) before writing"
-        )));
-    }
-
     let mut so = o.clone();
 
     if so.format == Format::Auto {
@@ -972,6 +963,32 @@ pub fn save(path: &str, v: &Value, o: &SaveOptions) -> Result<()> {
         MmapMode::Off
     };
 
+    // A file this process has mapped is replaced through a temporary file and
+    // a rename, never truncated or rewritten in place: the live zero-copy view
+    // keeps the old inode — stable, never faulting, never silently changed —
+    // and the path gets the new bytes in one step. C++ `save` truncates in
+    // place, which would fault the mapping's pages past the new end.
+    let mapped = jdai_mmap::is_mapped(std::path::Path::new(path));
+    let tmp = format!("{path}.save-tmp");
+    let out: &str = if mapped { tmp.as_str() } else { path };
+
+    let r = write_save(out, v, &so);
+    match r {
+        Ok(()) if mapped => std::fs::rename(&tmp, path).map_err(Error::Io),
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if mapped {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// The bytes of `save`, written to `path`: a top-level native array's payload
+/// straight from the array's memory when it qualifies (C++
+/// `save_bjdata_prefixed`), else the document buffer.
+fn write_save(path: &str, v: &Value, so: &SaveOptions) -> Result<()> {
     // A top-level native array's payload is written straight from the array's
     // memory (C++ `save_bjdata_prefixed`): the header, then the payload, so a
     // large array reaches the file once instead of being copied into a document
@@ -1009,7 +1026,7 @@ pub fn save(path: &str, v: &Value, o: &SaveOptions) -> Result<()> {
         }
     }
 
-    std::fs::write(path, save_bytes(v, &so)?)?;
+    std::fs::write(path, save_bytes(v, so)?)?;
 
     Ok(())
 }
@@ -1974,7 +1991,7 @@ mod tests {
     }
 
     #[test]
-    fn a_live_zero_copy_view_refuses_in_place_writes() {
+    fn a_live_zero_copy_view_survives_a_save_and_refuses_an_update() {
         let dir = std::env::temp_dir().join(format!("jdai-zc-guard-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let v = sample();
@@ -1989,14 +2006,18 @@ mod tests {
             Buffer::View { .. }
         ));
 
-        // an in-place write to the mapped file is refused while the view is
-        // alive: truncating it would fault the mapping, rewriting it in place
-        // would silently change what the view shows
+        // a save while the view is alive replaces the file through a temporary
+        // file and a rename: the view keeps the old, still-valid inode (never
+        // faulting, never silently changed) and the path gets the new bytes.
+        // An update rewrites in place, so it is still refused while the view
+        // is alive.
         let w = sample();
-        let e = save(p.to_str().unwrap(), &w, &SaveOptions::default()).unwrap_err();
-        assert!(e.to_string().contains("live zero-copy mapping"), "{e}");
+        save(p.to_str().unwrap(), &w, &SaveOptions::default()).unwrap();
         let e = update(p.to_str().unwrap(), "matrix", &w, &SaveOptions::default()).unwrap_err();
         assert!(e.to_string().contains("live zero-copy mapping"), "{e}");
+        assert!(same_doc(&zc, &v), "the view still shows the old bytes");
+        let now = load(p.to_str().unwrap(), &LoadOptions::default()).unwrap();
+        assert!(same_doc(&now, &w), "the path holds the new bytes");
 
         // a plain load copies its arrays: its mapping is gone by the time it
         // returns, so it does not block a later write (a separate file)
