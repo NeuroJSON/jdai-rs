@@ -792,6 +792,71 @@ fn frame_end(p: &[u8], at_in: usize) -> Result<(usize, FrameHeader)> {
     Ok((at, h))
 }
 
+/// The most bytes the frame-buffer pool holds (the C++ `kPoolBytes`).
+const POOL_MAX: usize = 128 << 20;
+/// The smallest capacity worth pooling (the C++ gives back at 256 KiB).
+const POOL_MIN: usize = 256 << 10;
+
+struct FramePool {
+    bufs: Vec<Vec<u8>>,
+    held: usize,
+}
+
+/// The global pool of frame buffers (the C++ `g_pool`, with its `take_frame`
+/// and `give_frame`). Decoding a large stream writes many multi-megabyte
+/// buffers, and freshly mapped pages fault in on the first write; reusing
+/// buffers that have already faulted keeps a repeated decode — the common
+/// case, many arrays in one file — from paying that again.
+static FRAME_POOL: std::sync::OnceLock<std::sync::Mutex<FramePool>> = std::sync::OnceLock::new();
+
+fn pool() -> &'static std::sync::Mutex<FramePool> {
+    FRAME_POOL.get_or_init(|| {
+        std::sync::Mutex::new(FramePool {
+            bufs: Vec::new(),
+            held: 0,
+        })
+    })
+}
+
+/// An empty frame buffer with room for at least `cap` bytes: one from the pool
+/// when it has one (its pages already faulted in), else a fresh allocation.
+fn take_frame(cap: usize) -> Vec<u8> {
+    let mut b = {
+        let mut g = pool().lock().unwrap_or_else(|e| e.into_inner());
+        let at = g.bufs.iter().rposition(|buf| buf.capacity() >= cap);
+        match at {
+            Some(i) => {
+                let buf = std::mem::take(&mut g.bufs[i]);
+                g.held -= buf.capacity();
+                g.bufs.swap_remove(i);
+                buf
+            }
+            None => Vec::new(),
+        }
+    };
+    b.clear();
+    if b.capacity() < cap {
+        b.reserve(cap);
+    }
+    b
+}
+
+/// A frame buffer back to the pool, dropped when it is too small or the pool
+/// is full (the C++ `give_frame`).
+fn give_frame(b: Vec<u8>) {
+    let cap = b.capacity();
+    if cap < POOL_MIN {
+        return;
+    }
+    let mut g = pool().lock().unwrap_or_else(|e| e.into_inner());
+    if g.held + cap <= POOL_MAX {
+        g.held += cap;
+        let mut b = b;
+        b.clear();
+        g.bufs.push(b);
+    }
+}
+
 /// Several large frames with declared sizes: decoded on threads (the output
 /// is the same). Returns false when the stream is not of that shape or a
 /// frame fails (the serial decoder reports the problem in its own words).
@@ -866,14 +931,17 @@ fn decode_parallel(
         offset[i] = offset[i - 1] + frames[i - 1].size;
     }
 
-    // each frame decodes into its own buffer; a failure leaves it empty and
-    // the size check below hands the stream to the serial decoder
-    let cells: Vec<std::sync::Mutex<Vec<u8>>> = (0..frames.len())
-        .map(|_| std::sync::Mutex::new(Vec::new()))
+    // each frame decodes into a buffer from the global pool (its pages already
+    // faulted in from an earlier decode, as the C++ pool does); a failure
+    // leaves the slot empty and the size check below hands the stream to the
+    // serial decoder. The slots are filled by move (no copy through a lock),
+    // and the buffers go back to the pool once the output holds their bytes.
+    let slots: Vec<std::sync::Mutex<Option<Vec<u8>>>> = (0..frames.len())
+        .map(|_| std::sync::Mutex::new(None))
         .collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let next = &next;
-    let cells = &cells;
+    let slots = &slots;
     let frames = &frames;
     std::thread::scope(|s| {
         let nthreads = std::cmp::min(frames.len(), ncpu);
@@ -885,51 +953,66 @@ fn decode_parallel(
                 }
                 // `decode_frame` appends to what it is given, so the buffer
                 // starts empty and only carries the frame's content size
-                let mut part = Vec::with_capacity(frames[i].size);
+                let mut part = take_frame(frames[i].size);
                 let r = decode_frame(p, frames[i].at, frames[i].size, &mut part);
-                let mut g = cells[i].lock().unwrap();
                 if r.is_ok() && part.len() == frames[i].size {
-                    *g = part;
+                    // the slot starts empty, so this move cannot fail
+                    let mut g = slots[i].lock().unwrap();
+                    *g = Some(part);
+                } else {
+                    give_frame(part);
                 }
             });
         }
     });
 
-    let parts: Vec<Vec<u8>> = cells
+    let mut parts: Vec<Vec<u8>> = slots
         .iter()
         .map(|c| {
             let mut g = c.lock().unwrap();
-            std::mem::take(&mut *g)
+            std::mem::take(&mut *g).unwrap_or_default()
         })
         .collect();
 
-    for (i, part) in parts.iter().enumerate() {
-        if part.len() != frames[i].size {
-            return false;
-        }
-    }
+    let ok = parts
+        .iter()
+        .enumerate()
+        .all(|(i, part)| part.len() == frames[i].size);
 
     #[cfg(test)]
     PARALLEL_DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    if let Some(d) = dst {
-        for (i, part) in parts.iter().enumerate() {
-            d[offset[i]..offset[i] + part.len()].copy_from_slice(part);
+    if let (Some(k), Some(ko)) = (keep, keep_offset) {
+        if ok {
+            // the caller takes the buffers as they are, decoded and in order
+            k.extend(std::mem::take(&mut parts));
+            ko.extend_from_slice(&offset);
+            return true;
+        }
+    } else if ok {
+        if let Some(d) = dst {
+            for (i, part) in parts.iter().enumerate() {
+                d[offset[i]..offset[i] + part.len()].copy_from_slice(part);
+            }
+        } else {
+            // the frames are already in order, so appending them reserves once
+            // and copies each across, with no zero-fill of the whole output
+            out.reserve(total as usize);
+            for part in parts.iter() {
+                out.extend_from_slice(part);
+            }
+        }
+
+        // the output holds their bytes now: every buffer goes back to the pool
+        for part in parts {
+            give_frame(part);
         }
         return true;
     }
 
-    if let (Some(k), Some(ko)) = (keep, keep_offset) {
-        k.extend(parts);
-        ko.extend_from_slice(&offset);
-        return true;
-    }
-
-    out.resize(total as usize, 0);
-    for (i, part) in parts.iter().enumerate() {
-        out[offset[i]..offset[i] + part.len()].copy_from_slice(part);
-    }
-    true
+    // a frame failed (or the keep path did not fit): drop the buffers, and the
+    // serial decoder reports the problem in its own words
+    false
 }
 
 /// The element ranges the shuffle path splits the payload on.

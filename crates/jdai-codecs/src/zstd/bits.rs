@@ -24,22 +24,21 @@ pub fn put_le(out: &mut Vec<u8>, v: u64, n: usize) {
 /// Read a little-endian u32 from `p` (bounds-checked; callers validate first).
 #[inline]
 pub fn rd32(p: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]])
+    // one range check and one 4-byte load, not four checked byte loads: this
+    // sits on the bit-stream reload path (the C++ reads it with a memcpy)
+    let mut b = [0u8; 4];
+    b.copy_from_slice(&p[at..at + 4]);
+    u32::from_le_bytes(b)
 }
 
 /// Read a little-endian u64 from `p` (bounds-checked; callers validate first).
 #[inline]
 pub fn rd64(p: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes([
-        p[at],
-        p[at + 1],
-        p[at + 2],
-        p[at + 3],
-        p[at + 4],
-        p[at + 5],
-        p[at + 6],
-        p[at + 7],
-    ])
+    // one range check and one 8-byte load, not eight checked byte loads: this
+    // sits on the bit-stream reload path (the C++ reads it with a memcpy)
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&p[at..at + 8]);
+    u64::from_le_bytes(b)
 }
 
 /// A backward bit stream: written forward, read from its last byte down.
