@@ -257,6 +257,24 @@ def test_compressed_round_trip(fmt, compression):
     same(v, jdai.loads(text, format=fmt))
 
 
+@pytest.mark.parametrize("fmt", FORMATS)
+@pytest.mark.parametrize("compression", ["labelac", "slabelac"])
+def test_label_codec_round_trip(fmt, compression):
+    # label arrays: values that fit the dtype, a few distinct labels (slabelac
+    # wants sparse regions, labelac the neighbours' contexts), element sizes
+    # the codecs take (1, 2, 4 bytes). The round trip is checked against the
+    # original data, not only against the C++ bytes: both sides can be wrong
+    # the same way — C++'s slabelac decodes a stream of 65536 labels to zeros,
+    # which this build refuses to write.
+    v = {
+        "u8": (np.arange(400) % 7).astype(np.uint8).reshape(20, 20),
+        "u16": (np.arange(500) % 5).astype(np.uint16),
+        "i32": (np.arange(1000) % 13).astype(np.int32).reshape(10, 100),
+    }
+    text = jdai.dumps(v, format=fmt, compression=compression, compress_min=0)
+    same(v, jdai.loads(text, format=fmt))
+
+
 def test_shuffle_and_chunks():
     a = np.random.default_rng(2).standard_normal((64, 64))
     for kw in ({"shuffle": 1}, {"shuffle": 8}, {"chunks": [1000]}, {"shuffle": 8, "chunks": [16]}):

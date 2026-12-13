@@ -3264,6 +3264,64 @@ mod tests {
         b
     }
 
+    /// A label array of `dtype`: the elements are labels that fit the type
+    /// (non-negative for the signed types, and for the floats whole numbers
+    /// exactly representable in it), drawn from a small coherent set so the
+    /// label codecs' neighbour contexts pay and the distinct count stays far
+    /// under the 65536 the codecs take. The round trip is then checked against
+    /// these original values, not only against the C++ bytes.
+    fn labels(t: DType, seed: &mut u64, dims: &[u64]) -> NdArray {
+        let a = NdArray::make(t, dims, Order::RowMajor, false).unwrap();
+        let n = a.numel();
+        let mut out = vec![0u8; n * t.size()];
+        // a small coherent set of labels: a few regions, so neighbours share
+        // values and the distinct count stays low (slabelac wants sparse)
+        let regions = [0u64, 1, 2, 5, 9, 100, 65535];
+
+        for k in 0..n {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let r = regions[((*seed >> 33) as usize) % regions.len()];
+            let es = t.size();
+            let mut b = [0u8; 8];
+
+            match t {
+                DType::Int8 => b[0] = r as u8, // 0,1,2,5 fit; 9,100,65535 wrap, but
+                // the label is the byte the codec reads, and the round trip is
+                // against the array's own bytes
+                DType::Bool => b[0] = (r % 2) as u8, // logical: 0 or 1
+                DType::UInt8 | DType::Char | DType::Byte => b[0] = (r % 256) as u8,
+                DType::Int16 | DType::UInt16 => b[..2].copy_from_slice(&(r as u16).to_le_bytes()),
+                DType::Int32 | DType::UInt32 => b[..4].copy_from_slice(&(r as u32).to_le_bytes()),
+                DType::Int64 | DType::UInt64 => b[..8].copy_from_slice(&r.to_le_bytes()),
+                DType::Half => {
+                    // whole numbers exactly representable in half precision
+                    let h = crate::dtype::f32_to_half(
+                        [0.0f32, 1.0, 2.0, 5.0, 9.0][(*seed >> 33) as usize % 5],
+                    );
+                    b[..2].copy_from_slice(&h.to_le_bytes());
+                }
+                DType::Single => {
+                    let f =
+                        [0.0f32, 1.0, 2.0, 5.0, 9.0, 100.0, 65535.0][(*seed >> 33) as usize % 7];
+                    b[..4].copy_from_slice(&f.to_le_bytes());
+                }
+                DType::Double => {
+                    let d =
+                        [0.0f64, 1.0, 2.0, 5.0, 9.0, 100.0, 65535.0][(*seed >> 33) as usize % 7];
+                    b[..8].copy_from_slice(&d.to_le_bytes());
+                }
+            }
+
+            out[k * es..k * es + es].copy_from_slice(&b[..es]);
+        }
+
+        let mut a = a;
+        a.bytes_mut().copy_from_slice(&out);
+        a
+    }
+
     fn f64le(v: &[f64]) -> Vec<u8> {
         let mut b = Vec::with_capacity(v.len() * 8);
 
@@ -3699,7 +3757,9 @@ mod tests {
     fn round_trips() {
         let mut seed = 7u64;
         // lzip: a codec this build leaves out
-        let methods = ["", "zlib", "gzip", "lz4", "lz4hc", "lzma", "xz", "zstd"];
+        let methods = [
+            "", "zlib", "gzip", "lz4", "lz4hc", "lzma", "xz", "zstd", "labelac", "slabelac",
+        ];
         let types = [
             DType::Int8,
             DType::UInt16,
@@ -3735,6 +3795,27 @@ mod tests {
                         a.bytes_mut().copy_from_slice(&b);
                         a
                     };
+
+                    // the label codecs take a label array — values that fit the
+                    // dtype and stay well under the 65536 distinct the codecs
+                    // take — so their round trip is checked against the original
+                    // data and not only against the C++ bytes: both sides can be
+                    // wrong the same way (C++'s slabelac decodes a stream of
+                    // 65536 labels to zeros; this build refuses to write one)
+                    if *m == *"labelac" || *m == *"slabelac" {
+                        let a = labels(t, &mut seed, &dims);
+                        let e = EncodeOptions {
+                            compression: m.to_string(),
+                            compress_min: 0,
+                            keep_order: variant == 2,
+                            ..Default::default()
+                        };
+                        let enc = encode(&Value::nd(a.clone()), &e).unwrap();
+                        let back = decode(&pbjd(&dbjd(&enc)), &DecodeOptions::default()).unwrap();
+                        assert_eq!(back, Value::nd(a.clone()), "{m} on {}", t.name());
+                        checked += 1;
+                        continue;
+                    }
 
                     let mut e = EncodeOptions {
                         compression: m.to_string(),
