@@ -999,23 +999,24 @@ impl<'a> Writer<'a> {
         // a whole number a double holds exactly: its integer digits, whatever
         // the number of digits asks for
         if d == d.floor() && d.abs() < 9007199254740992.0 && !(d == 0.0 && d.is_sign_negative()) {
-            self.ws(&(d as i64).to_string());
+            ryu::write_i64(d as i64, &mut self.out);
             self.point(start);
             return;
         }
 
+        // the digits go straight into the buffer: a document of many numbers
+        // must not allocate a String per number (C++'s writer does the same)
         if self.o.float_digits <= 0 {
-            let t = if single {
-                ryu::real_f32(d as f32)
+            if single {
+                ryu::write_real_f32(d as f32, &mut self.out);
             } else {
-                ryu::real_f64(d)
-            };
-            self.ws(&t);
+                ryu::write_real_f64(d, &mut self.out);
+            }
         } else {
             // a double has at most 17 significant digits: more would only print
             // noise
             let n = std::cmp::min(self.o.float_digits, 17) as usize;
-            self.ws(&ryu::printf_g(d, n));
+            ryu::write_printf_g(d, n, &mut self.out);
         }
 
         self.point(start);
@@ -1314,7 +1315,7 @@ pub fn dump_bytes(v: &Value, o: &JsonWriteOptions) -> Result<Vec<u8>> {
 /// # Errors
 ///
 /// As [`dump`].
-pub fn dump_located(v: &Value, o: &JsonWriteOptions) -> Result<(String, MmapTable)> {
+pub fn dump_located(v: &Value, o: &JsonWriteOptions) -> Result<(Vec<u8>, MmapTable)> {
     let mut loc = MmapTable::default();
     let mut out = {
         let mut w = Writer::new(o, Some(&mut loc));
@@ -1349,7 +1350,11 @@ pub fn dump_located(v: &Value, o: &JsonWriteOptions) -> Result<(String, MmapTabl
         out.push(b'\n');
     }
 
-    Ok((String::from_utf8_lossy(&out).into_owned(), loc))
+    // the bytes as the writer made them: a `String` here would validate and
+    // copy the document, and replace any byte that is not UTF-8 -- the writer
+    // keeps those bytes as they are (a `Vec<u8>`, not a `String`), so hand them
+    // on as they are
+    Ok((out, loc))
 }
 
 #[cfg(test)]

@@ -282,6 +282,232 @@ pub fn printf_g(d: f64, precision: usize) -> String {
     out
 }
 
+// ---- buffer-based writers ------------------------------------------------
+//
+// The same digits as `shortest_f64`/`printf_g`, appended straight to the
+// caller's buffer with only stack scratch, so writing a document of many
+// numbers does not allocate a String (and re-parse it) per number. The C++
+// writer does the same (`shortest` lays out into a `char*`).
+
+/// A double's significant digits and the power of ten of its first one, in a
+/// stack buffer: the same `Shortest` [`parse_ryu`] builds, without its `Vec`.
+struct StackShortest {
+    neg: bool,
+    digits: [u8; 24],
+    nd: usize,
+    e10: i32,
+}
+
+/// The digits of a number's text (ryu's `[-]D[.DDDD][(e|E)[+-]XX]`, or Rust's
+/// `[-]D[.DDDD]e[+-]XX`) into a stack buffer, with the place value of the first
+/// significant digit. A double needs at most 17 of them.
+fn parse_into(s: &str, digits: &mut [u8; 24]) -> StackShortest {
+    let (mantissa, exp) = match s.find(['e', 'E']) {
+        Some(i) => (&s[..i], &s[i + 1..]),
+        None => (s, ""),
+    };
+
+    let neg = mantissa.starts_with('-');
+    let mantissa = if neg { &mantissa[1..] } else { mantissa };
+    let (int, frac) = match mantissa.find('.') {
+        Some(i) => (&mantissa[..i], &mantissa[i + 1..]),
+        None => (mantissa, ""),
+    };
+
+    let mut nd = 0usize;
+    let push = |b: u8, digits: &mut [u8; 24], nd: &mut usize| {
+        if b.is_ascii_digit() && *nd < digits.len() {
+            digits[*nd] = b;
+            *nd += 1;
+        }
+    };
+    for b in int.bytes() {
+        push(b, digits, &mut nd);
+    }
+    for b in frac.bytes() {
+        push(b, digits, &mut nd);
+    }
+
+    let mut e10 = if exp.is_empty() {
+        int.bytes().filter(|b| b.is_ascii_digit()).count() as i32 - 1
+    } else {
+        // the exponent of the first digit, as written; for ryu's and Rust's
+        // exponential form the mantissa has one digit before the point, so this
+        // is that digit's place value (C++ `shortest`'s `atoi(q + 1)`)
+        let v: i32 = exp.trim_start_matches(['+', '-']).parse().unwrap_or(0);
+        if exp.trim_start_matches('+').starts_with('-') {
+            -v
+        } else {
+            v
+        }
+    };
+
+    // the zeros of a leading "0." are not significant, and each one pushes the
+    // first significant digit one place down
+    let mut first = 0usize;
+    while first < nd && digits[first] == b'0' {
+        first += 1;
+        e10 -= 1;
+    }
+
+    // and the zeros the pretty printer wrote out to fill the integer part are
+    // not significant either; they sit after the first digit
+    let mut end = nd;
+    while end > first + 1 && digits[end - 1] == b'0' {
+        end -= 1;
+    }
+
+    let mut out = [0u8; 24];
+    let n = end - first;
+    out[..n].copy_from_slice(&digits[first..end]);
+    let mut on = n;
+
+    // zero has no significant digits left: one zero at the units place
+    if on == 0 {
+        out[0] = b'0';
+        on = 1;
+        e10 = 0;
+    }
+
+    StackShortest {
+        neg,
+        digits: out,
+        nd: on,
+        e10,
+    }
+}
+
+/// Lays a [`StackShortest`] out as `%.Pg` would, P at least `minprec`, appended
+/// to `out` — the same bytes [`layout`] returns as a `String`.
+fn layout_into(s: &StackShortest, minprec: usize, out: &mut Vec<u8>) {
+    let nd = s.nd;
+    let p = if nd > minprec { nd } else { minprec };
+    let e = s.e10;
+    let digits = &s.digits[..nd];
+
+    if s.neg {
+        out.push(b'-');
+    }
+
+    if e < -4 || e >= p as i32 {
+        // scientific: one digit before the point
+        out.push(digits[0]);
+        if nd > 1 {
+            out.push(b'.');
+            out.extend_from_slice(&digits[1..]);
+        }
+        out.push(b'e');
+        out.push(if e < 0 { b'-' } else { b'+' });
+        let a = if e < 0 { -e } else { e };
+        if a < 10 {
+            out.push(b'0');
+        }
+        let mut t = [0u8; 12];
+        let mut n = a.unsigned_abs() as usize;
+        let mut k = t.len();
+        while n > 0 {
+            k -= 1;
+            t[k] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+        out.extend_from_slice(&t[k..]);
+    } else if e < 0 {
+        // 0.000ddd
+        out.extend_from_slice(b"0.");
+        for _ in 0..(-e - 1) {
+            out.push(b'0');
+        }
+        out.extend_from_slice(digits);
+    } else {
+        // ddd.ddd, with the zeros of a whole number written out
+        for k in 0..=e {
+            out.push(if (k as usize) < nd {
+                digits[k as usize]
+            } else {
+                b'0'
+            });
+        }
+        if nd > e as usize + 1 {
+            out.push(b'.');
+            out.extend_from_slice(&digits[e as usize + 1..]);
+        }
+    }
+}
+
+/// Appends the digits of an integer (no allocation, no `to_string`).
+pub fn write_i64(v: i64, out: &mut Vec<u8>) {
+    let mut t = [0u8; 20];
+    let mut k = t.len();
+    let neg = v < 0;
+    // unsigned magnitude: i64::MIN has no positive counterpart
+    let mut m = v.unsigned_abs();
+    if m == 0 {
+        out.push(b'0');
+        return;
+    }
+    while m > 0 {
+        k -= 1;
+        t[k] = b'0' + (m % 10) as u8;
+        m /= 10;
+    }
+    if neg {
+        out.push(b'-');
+    }
+    out.extend_from_slice(&t[k..]);
+}
+
+/// [`real_f64`] appended to `out`: a whole number's digits while it is whole and
+/// exact and below 2^53, else the shortest round trip laid out as `%.15g`.
+pub fn write_real_f64(d: f64, out: &mut Vec<u8>) {
+    if d == d.floor() && d.abs() < 9007199254740992.0 && !(d == 0.0 && d.is_sign_negative()) {
+        write_i64(d as i64, out);
+        return;
+    }
+
+    let mut buf = ryu::Buffer::new();
+    let s = buf.format(d);
+    let mut digits = [0u8; 24];
+    let sh = parse_into(s, &mut digits);
+    layout_into(&sh, 15, out);
+}
+
+/// [`real_f32`] appended to `out`, as `%.6g`.
+pub fn write_real_f32(f: f32, out: &mut Vec<u8>) {
+    let d = f64::from(f);
+    if d == d.floor() && d.abs() < 9007199254740992.0 && !(d == 0.0 && d.is_sign_negative()) {
+        write_i64(d as i64, out);
+        return;
+    }
+
+    let mut buf = ryu::Buffer::new();
+    let s = buf.format(f);
+    let mut digits = [0u8; 24];
+    let sh = parse_into(s, &mut digits);
+    layout_into(&sh, 6, out);
+}
+
+/// [`printf_g`] appended to `out`: N significant digits, fixed notation while
+/// the decimal exponent of the first digit is from -4 to N - 1, else `d.ddde±XX`.
+pub fn write_printf_g(d: f64, precision: usize, out: &mut Vec<u8>) {
+    let n = precision.max(1);
+
+    if d == 0.0 {
+        out.extend_from_slice(if d.is_sign_negative() { b"-0" } else { b"0" });
+        return;
+    }
+
+    // Rust's exponential form is correctly rounded to N significant digits, and
+    // its exponent is the one of the first digit
+    let t = format!("{:.*e}", n - 1, d);
+    let mut digits = [0u8; 24];
+    let sh = parse_into(&t, &mut digits);
+
+    // printf_g strips trailing zeros in the fixed and scientific forms but
+    // keeps the first digit; parse_into already dropped the insignificant ones
+    // the same way, so the layout matches.
+    layout_into(&sh, n, out);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,5 +692,115 @@ mod tests {
         assert_eq!(printf_g(0.12345, 3), "0.123");
         // a precision below one is C's one significant digit
         assert_eq!(printf_g(1.5, 0), "2");
+    }
+
+    /// The buffer-based writers append exactly the bytes the String-returning
+    /// ones return, over a wide spread of doubles (and the float_digits path),
+    /// so the faster path is byte-identical.
+    #[test]
+    fn buffer_writers_match_the_string_writers() {
+        let mut vals: Vec<f64> = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            100.0,
+            1e6,
+            1e14,
+            1e16,
+            1e300,
+            -1e300,
+            0.1,
+            0.00012345,
+            1.5e-7,
+            -2.5e-7,
+            123.456,
+            1234.5,
+            1.0 / 3.0,
+            2.0 / 3.0,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            5e-324,
+            9007199254740991.0,
+            9007199254740992.0,
+            1e-300,
+            1e308,
+        ];
+        // a deterministic spread of bit patterns and magnitudes
+        let mut x: u64 = 0x12345678;
+        for _ in 0..20000 {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let d = f64::from_bits(x);
+            if d.is_finite() {
+                vals.push(d);
+            }
+            // and small magnitudes across the fixed/scientific boundary
+            let m = (x % 10000) as f64;
+            vals.push(m * f64::powf(10.0, ((x >> 20) % 40) as f64 - 20.0));
+        }
+
+        for &d in &vals {
+            let mut got = Vec::new();
+            write_real_f64(d, &mut got);
+            let want = real_f64(d);
+            assert_eq!(
+                std::str::from_utf8(&got).unwrap(),
+                want,
+                "write_real_f64({d:?}) differs"
+            );
+
+            for &n in &[1usize, 3, 4, 6, 10, 15, 17] {
+                let mut got = Vec::new();
+                write_printf_g(d, n, &mut got);
+                let want = printf_g(d, n);
+                assert_eq!(
+                    std::str::from_utf8(&got).unwrap(),
+                    want,
+                    "write_printf_g({d:?}, {n}) differs"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn buffer_writer_matches_for_f32() {
+        let mut x: u32 = 1;
+        for _ in 0..20000 {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            let f = f32::from_bits(x);
+            if !f.is_finite() {
+                continue;
+            }
+            let mut got = Vec::new();
+            write_real_f32(f, &mut got);
+            let want = real_f32(f);
+            assert_eq!(
+                std::str::from_utf8(&got).unwrap(),
+                want,
+                "write_real_f32({f:?}) differs"
+            );
+        }
+    }
+
+    #[test]
+    fn write_i64_matches_to_string() {
+        for v in [
+            0i64,
+            1,
+            -1,
+            100,
+            -100,
+            1_000_000,
+            i64::MAX,
+            i64::MIN,
+            i64::MIN + 1,
+            -9007199254740991,
+        ] {
+            let mut got = Vec::new();
+            write_i64(v, &mut got);
+            assert_eq!(std::str::from_utf8(&got).unwrap(), v.to_string(), "i64 {v}");
+        }
     }
 }

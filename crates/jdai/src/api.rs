@@ -588,7 +588,7 @@ fn json_with_table(e: &Value, o: &SaveOptions) -> Result<Vec<u8>> {
     // does not grow the buffer by doubling
     out.reserve(doc.len() + 2);
     out.extend_from_slice(b"\n");
-    out.extend_from_slice(doc.as_bytes());
+    out.extend_from_slice(&doc);
     out.extend_from_slice(b"\n");
     Ok(out)
 }
