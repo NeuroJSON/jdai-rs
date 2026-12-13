@@ -78,10 +78,15 @@ the codecs below, and several paths are now ahead. Case by case:
   array's own buffer on a load from memory (the mapped-file view path is the
   one that avoids the copy), and the output buffer's page faults show;
 - **the member files' full-document saves** — writing a whole `.pmat`/`.jmat`
-  is 144 ms against 45 and 488 against 227 ms; the read side above is ahead,
-  the write of the entire document is not. The document is serialised into a
-  buffer that then grows again to hold it beside the table, so the payload is
-  copied two or three times over;
+  is 148 ms against 50 and 276 against 229 ms; the read side above is ahead,
+  the write of the entire document is not. A `.jmat` save was about twice the
+  C++ one until recently: it formatted every double into a temporary `String`
+  and re-parsed it, two allocations and a parse per number. Numbers now go
+  straight into the document buffer (stack scratch only), which brought it to
+  276 ms. What is left is the document being serialised into a buffer that then
+  grows again to hold it beside the table, so the payload is copied two or
+  three times over — the `.pmat` gap (a binary document, where formatting was
+  never the cost) and part of the `.jmat` one;
 
 Paths that were once further behind are now closed or nearly so. A `.pmat`
 member read used to read the whole file with `std::fs` and now maps it
