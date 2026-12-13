@@ -1345,7 +1345,7 @@ impl Parser<'_> {
                     *pos = at;
                     return Ok(r);
                 }
-                r.push(c as char);
+                push_char(&mut r, t, c, &mut at);
                 continue;
             }
 
@@ -1355,7 +1355,7 @@ impl Parser<'_> {
             }
 
             if c != b'\\' {
-                r.push(c as char);
+                push_char(&mut r, t, c, &mut at);
                 continue;
             }
 
@@ -1464,7 +1464,7 @@ impl Parser<'_> {
             let c = b[at];
             at += 1;
             if c != b'\n' {
-                r.push(c as char);
+                push_char(&mut r, t, c, &mut at);
                 continue;
             }
             while !r.is_empty()
@@ -1859,24 +1859,43 @@ fn plain_ok(s: &str) -> bool {
     reads_as_string(s) && !yaml11_typed(s)
 }
 
+/// Appends the character whose first byte `c` is `t[*at - 1]`: an ASCII byte
+/// as it is, a multi-byte one whole (`at` moves past it). Pushing `c as char`
+/// would read each byte of a UTF-8 sequence as a Latin-1 character ("é" as
+/// "Ã©").
+fn push_char(r: &mut String, t: &str, c: u8, at: &mut usize) {
+    if c < 0x80 {
+        r.push(c as char);
+        return;
+    }
+    let start = *at - 1;
+    match t.get(start..).and_then(|s| s.chars().next()) {
+        Some(ch) => {
+            r.push(ch);
+            *at = start + ch.len_utf8();
+        }
+        None => r.push('\u{FFFD}'), // not at a character's start: cannot happen for a &str walked this way
+    }
+}
+
 /// A double-quoted scalar.
 fn quote(out: &mut String, s: &str) {
     out.push('"');
-    for &c in s.as_bytes() {
+    for c in s.chars() {
         match c {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            b'\n' => out.push_str("\\n"),
-            b'\t' => out.push_str("\\t"),
-            b'\r' => out.push_str("\\r"),
-            0x08 => out.push_str("\\b"),
-            0x0C => out.push_str("\\f"),
-            0 => out.push_str("\\0"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\0' => out.push_str("\\0"),
             _ => {
-                if c < 0x20 || c == 0x7F {
-                    out.push_str(&format!("\\x{c:02x}"));
+                if c < ' ' || c == '\u{7f}' {
+                    out.push_str(&format!("\\x{:02x}", c as u32));
                 } else {
-                    out.push(c as char);
+                    out.push(c); // a non-ASCII character as its UTF-8, as C++ jdai
                 }
             }
         }
@@ -1901,8 +1920,9 @@ fn yaml_numbers(json: &str) -> String {
             r.push_str(".inf");
             k += 8;
         } else {
-            r.push(b[k] as char);
+            let c = b[k];
             k += 1;
+            push_char(&mut r, json, c, &mut k);
         }
     }
     r
@@ -2069,9 +2089,9 @@ impl YamlWriter<'_> {
     /// A JSON array of numbers as a YAML flow row: ", " between the items.
     fn flow_row(json: &str) -> String {
         let mut r = String::with_capacity(json.len() + json.len() / 4);
-        for c in json.bytes() {
-            r.push(c as char);
-            if c == b',' {
+        for c in json.chars() {
+            r.push(c);
+            if c == ',' {
                 r.push(' ');
             }
         }
@@ -2682,6 +2702,28 @@ mod tests {
             dump(&Value::string("yes"), &YamlWriteOptions::default()).unwrap(),
             "\"yes\"\n"
         );
+    }
+
+    #[test]
+    fn non_ascii_text_in_quoted_and_folded_scalars() {
+        // reading: each UTF-8 character whole, in every scalar style
+        let v = y(
+            "a: \"h\u{e9}\\t\"\nb: 'caf\u{e9} \u{2603}'\nc: line \u{e9}\n  two \u{1F600}\nd: \"x\n  \u{e9}y\"\n",
+            false,
+        );
+        assert_eq!(s_of(&v, "a"), "h\u{e9}\t");
+        assert_eq!(s_of(&v, "b"), "caf\u{e9} \u{2603}");
+        assert_eq!(s_of(&v, "c"), "line \u{e9} two \u{1F600}");
+        assert_eq!(s_of(&v, "d"), "x \u{e9}y");
+        // writing: a quoted string keeps its characters as UTF-8, as C++ jdai
+        let s = "h\u{e9}llo \u{2603} \u{1F600} \"q\" \\ \n\t\u{1}";
+        let text = dump(&Value::string(s), &YamlWriteOptions::default()).unwrap();
+        assert_eq!(
+            text,
+            "\"h\u{e9}llo \u{2603} \u{1F600} \\\"q\\\" \\\\ \\n\\t\\x01\"\n"
+        );
+        let back = parse(&text, &JsonReadOptions::default()).unwrap();
+        assert_eq!(back, Value::string(s));
     }
 
     #[test]
