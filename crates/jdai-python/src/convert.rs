@@ -101,12 +101,20 @@ fn jdai_dtype(kind: u8, itemsize: usize) -> Option<(DType, bool)> {
 // jdai values to Python
 // ----------------------------------------------------------------------
 
+/// The string cache of one conversion: copies of a Value share their
+/// string's storage, so a list made of the same few strings (an enumeration
+/// read back) gets the same few str objects. The cache is keyed by the
+/// string's address and holds the `Arc` with it, so an address cannot be
+/// reused by another string while its entry stands (the C++ `ToPython`'s
+/// `string` cache, which keeps its entries for the converter's life).
+type StrCache = std::collections::HashMap<usize, (std::sync::Arc<str>, PyObject)>;
+
 /// A jdai value as the Python object it reads as.
 pub fn value_to_py(v: &Value, py: Python<'_>) -> PyResult<PyObject> {
-    convert(v, py, 0)
+    convert(v, py, 0, &mut std::collections::HashMap::new())
 }
 
-fn convert(v: &Value, py: Python<'_>, depth: usize) -> PyResult<PyObject> {
+fn convert(v: &Value, py: Python<'_>, depth: usize, cache: &mut StrCache) -> PyResult<PyObject> {
     if depth > MAX_DEPTH {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "jdai: nesting deeper than 1024 (a circular reference?)",
@@ -127,21 +135,27 @@ fn convert(v: &Value, py: Python<'_>, depth: usize) -> PyResult<PyObject> {
                 v.as_double().map_err(jdai_err)?.into_py(py)
             }
         }
-        Kind::String => PyString::new_bound(py, v.as_str().map_err(jdai_err)?)
-            .into_any()
-            .unbind(),
+        Kind::String => {
+            if let Value::String(s) = v {
+                interned_str(s, py, cache)?.into_any().unbind()
+            } else {
+                PyString::new_bound(py, v.as_str().map_err(jdai_err)?)
+                    .into_any()
+                    .unbind()
+            }
+        }
         Kind::BigNum => bignum_to_py(v, py)?,
         Kind::Array => {
             let list = pyo3::types::PyList::empty_bound(py);
             for item in v.as_array().map_err(jdai_err)? {
-                list.append(convert(item, py, depth + 1)?)?;
+                list.append(convert(item, py, depth + 1, cache)?)?;
             }
             list.into_any().unbind()
         }
         Kind::Object => {
             let dict = PyDict::new_bound(py);
             for (k, val) in v.as_object().map_err(jdai_err)? {
-                dict.set_item(k, convert(val, py, depth + 1)?)?;
+                dict.set_item(k, convert(val, py, depth + 1, cache)?)?;
             }
             dict.into_any().unbind()
         }
@@ -153,6 +167,28 @@ fn convert(v: &Value, py: Python<'_>, depth: usize) -> PyResult<PyObject> {
     };
 
     Ok(out)
+}
+
+/// A string as the Python `str` of its storage: the same `Arc<str>` gives the
+/// same object within one conversion, so an enumeration read back holds its
+/// keys once each (as the C++ binding's cache does).
+fn interned_str<'py>(
+    s: &std::sync::Arc<str>,
+    py: Python<'py>,
+    cache: &mut StrCache,
+) -> PyResult<Bound<'py, PyString>> {
+    let key = std::sync::Arc::as_ptr(s) as *const u8 as usize;
+
+    if let Some((_, o)) = cache.get(&key) {
+        let b: Bound<'_, PyAny> = o.bind(py).clone();
+        return Ok(b.downcast_into::<PyString>().map_err(|_| {
+            pyo3::exceptions::PyRuntimeError::new_err("jdai: the string cache lost its object")
+        })?);
+    }
+
+    let ps = PyString::new_bound(py, s.as_ref());
+    cache.insert(key, (s.clone(), ps.clone().into_any().unbind()));
+    Ok(ps)
 }
 
 /// A big number (or a JData byte stream) as a Python `int` when it is a whole
@@ -399,6 +435,32 @@ fn from_py(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult<Valu
     // PyTorch/JAX/CuPy tensor on the host, ...) goes through asarray here too.
     if let Ok(arr) = ob.downcast::<numpy::PyUntypedArray>() {
         return ndarray_to_value(arr, py, depth);
+    }
+
+    // objects that offer __dlpack__ (PyTorch, JAX, CuPy ... tensors) go
+    // through a numpy view of them — no copy; those that refuse it (on a
+    // GPU) go through __array__ below, where numpy copies them to the host
+    // (C++ jdai_python.cpp's py_to_value does the same)
+    if ob.hasattr("__dlpack__")? {
+        let np = py.import_bound("numpy")?;
+        let from_dlpack = np.getattr("from_dlpack")?;
+
+        match from_dlpack.call1((ob,)) {
+            Ok(o) => {
+                if let Ok(arr) = o.downcast::<numpy::PyUntypedArray>() {
+                    return ndarray_to_value(arr, py, depth);
+                }
+
+                return from_py(o.as_any(), py, depth);
+            }
+            Err(e) => {
+                // a device tensor refuses the capsule: try __array__ only
+                // when the object offers one, else the error stands
+                if !ob.hasattr("__array__")? {
+                    return Err(e);
+                }
+            }
+        }
     }
 
     if ob.hasattr("__array__")? {
