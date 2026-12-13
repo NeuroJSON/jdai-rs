@@ -28,3 +28,9 @@ jdai-bench = { path = "crates/jdai-bench", version = "0.1.0" }
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+# The .lzip container needs LZMA's end-of-stream marker, which the published
+# lzma-sdk-rs does not write; the vendored copy adds `encode_with_end_marker`
+# (see third_party/lzma-sdk-rs/VENDOR.md). Everything else is upstream 0.2301.1.
+[patch.crates-io]
+lzma-sdk-rs = { path = "third_party/lzma-sdk-rs" }
