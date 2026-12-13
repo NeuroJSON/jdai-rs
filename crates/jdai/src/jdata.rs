@@ -23,7 +23,7 @@ use crate::chunks::Grid;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::ndops;
-use crate::value::{NdArray, Order, Value};
+use crate::value::{try_zeroed_vec, NdArray, Order, Value};
 
 /// One node's slot in a parallel decode: the decoded array, or `None` for a
 /// byte stream, once its worker is done (an `Err` carries the failure).
@@ -528,7 +528,7 @@ fn inflate_into(
             };
         }
 
-        let mut tmp = vec![0u8; size];
+        let mut tmp = try_zeroed_vec(size)?;
 
         if !jdai_codecs::lz4::lz4_decompress_into(&z.p, &mut tmp, size) {
             return Err(bad("a compressed array has the wrong size or is damaged"));
@@ -965,10 +965,10 @@ impl<'a, 'b> Decoder<'a, 'b> {
         let sizes: Vec<usize> = (0..ntiles as u64)
             .map(|c| g.tile_numel(c) as usize * es * g.planes)
             .collect();
-        let tiles: Vec<Arc<Mutex<Vec<u8>>>> = sizes
-            .iter()
-            .map(|&sz| Arc::new(Mutex::new(vec![0u8; sz])))
-            .collect();
+        let mut tiles: Vec<Arc<Mutex<Vec<u8>>>> = Vec::with_capacity(sizes.len());
+        for &sz in &sizes {
+            tiles.push(Arc::new(Mutex::new(try_zeroed_vec(sz)?)));
+        }
         let failed = AtomicBool::new(false);
 
         on_threads(ntiles, total, |c| {
@@ -1130,13 +1130,13 @@ impl<'a, 'b> Decoder<'a, 'b> {
         }
 
         let rn = product(&rdims)?;
-        let mut buf = vec![0u8; rn as usize * es * planes];
+        let mut buf = try_zeroed_vec(rn as usize * es * planes)?;
         let need = g.meeting(&lo, &hi);
         let fill = jdata_field(a, "_ArrayFillValue_");
 
         for &c in &need {
             let tb = g.tile_numel(c) as usize * es * planes;
-            let mut tile = vec![0u8; tb];
+            let mut tile = try_zeroed_vec(tb)?;
             let el = if let Some(f) = fetch {
                 f(c)?
             } else {
@@ -1310,7 +1310,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
         }
 
         // through a buffer: complex planes, or a transpose to come
-        let mut pre = vec![0u8; total];
+        let mut pre = try_zeroed_vec(total)?;
 
         if let Some(zd) = zd {
             self.inflated(
@@ -1374,7 +1374,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
             // compressed char data: one byte per element (8-bit, as the spec
             // has it); bytes have no byte order, so `big` does not apply
             let n1 = numel as usize;
-            let mut pre = vec![0u8; n1];
+            let mut pre = try_zeroed_vec(n1)?;
             self.inflated(
                 a,
                 zd,
@@ -1461,7 +1461,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
             let total = product(zipsize)? as usize * 8;
             v.resize(total / 8, 0.0);
 
-            let mut buf = vec![0u8; total];
+            let mut buf = try_zeroed_vec(total)?;
             let z = payload_of(zd)?;
             inflate_into(method, &z, &mut buf, total, 0, total)?;
 
@@ -2051,7 +2051,7 @@ impl Encoder<'_> {
 
         let shuffled;
         let data: &[u8] = if shuffle > 1 && n.is_multiple_of(shuffle) {
-            let mut s = vec![0u8; n];
+            let mut s = try_zeroed_vec(n)?;
             shuffle::shuffle_bytes(p, &mut s, n / shuffle, shuffle);
             shuffled = s;
             &shuffled
@@ -2192,6 +2192,8 @@ impl Encoder<'_> {
                 let off = g.first(c) as usize * es;
                 src = &pre.bytes()[off..off + tb];
             } else {
+                // tb is bounded by the real `pre` array being encoded, so this
+                // allocation cannot fail where the array's own could not
                 tile = vec![0u8; tb];
                 g.gather(c, pre.bytes(), &mut tile);
                 src = &tile;
@@ -4389,5 +4391,20 @@ mod tests {
             4
         );
         assert!(jdata_field(&w, "_Nope_").is_none());
+    }
+
+    #[test]
+    fn a_huge_declared_size_is_an_error_not_an_abort() {
+        // A document whose _ArraySize_ claims an array far beyond memory (here
+        // ~800 GB of doubles) must surface as a catchable error — the C++ side
+        // throws std::bad_alloc there — not end the process the way a failed
+        // `vec![0; n]` allocation does. The result's memory is reserved before
+        // the (tiny) payload is read, so the declared size is what fails.
+        let doc = pjson(
+            "{\"_ArrayType_\":\"double\",\"_ArraySize_\":[100000000000],\"_ArrayZipType_\":\"zlib\",\"_ArrayZipData_\":\"eJ4=\"}",
+        );
+        let e =
+            decode(&doc, &DecodeOptions::default()).expect_err("an 800 GB array must not allocate");
+        assert!(e.to_string().contains("beyond"), "{e}");
     }
 }

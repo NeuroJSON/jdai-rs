@@ -71,7 +71,7 @@ impl std::fmt::Debug for Owner {
 }
 
 /// A block of bytes an [`NdArray`] holds: owned, or a view into a file mapped
-/// read-only (the zero-copy load path, C++ `Buffer {data, size, owner}`).
+/// private and writable (the zero-copy load path, C++ `Buffer {data, size, owner}`).
 ///
 /// jdai keeps its array memory 64-byte aligned so the SIMD paths can load from
 /// it without a peephole; here the owned buffer is an ordinary `Vec<u8>`, and
@@ -95,10 +95,35 @@ pub enum Buffer {
     },
 }
 
+/// `n` zeroed bytes as a `Vec`, or an error rather than the process's abort
+/// when the allocator cannot satisfy `n`: `vec![0u8; n]` ends the process on
+/// a failed allocation, and a size a document declares must surface as a
+/// catchable error instead — the C++ side throws `std::bad_alloc` there.
+pub fn try_zeroed_vec(n: usize) -> Result<Vec<u8>> {
+    let mut v: Vec<u8> = Vec::new();
+    // the reservation is the fallible step; the resize below only writes into
+    // the capacity it secured, so nothing after it can fail the allocation
+    v.try_reserve(n).map_err(|_| {
+        Error::OutOfRange(format!(
+            "an allocation of {n} bytes is beyond what this process can get"
+        ))
+    })?;
+    v.resize(n, 0);
+    Ok(v)
+}
+
 impl Buffer {
     /// `n` zeroed bytes.
     pub fn zeroed(n: usize) -> Buffer {
         Buffer::Owned(vec![0u8; n])
+    }
+
+    /// `n` zeroed bytes, or an error rather than the process's abort when the
+    /// allocator cannot satisfy `n`: `vec![0u8; n]` ends the process on a
+    /// failed allocation, and a size a document declares must surface as a
+    /// catchable error instead — the C++ side throws `std::bad_alloc` there.
+    pub fn try_zeroed(n: usize) -> Result<Buffer> {
+        Ok(Buffer::Owned(try_zeroed_vec(n)?))
     }
 
     /// Takes ownership of these bytes.
@@ -246,7 +271,7 @@ impl NdArray {
             dims: dims.to_vec(),
             order,
             complex,
-            buf: Buffer::zeroed(n),
+            buf: Buffer::try_zeroed(n)?,
         })
     }
 
