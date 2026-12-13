@@ -231,7 +231,7 @@ struct SoaField {
     bools: bool,
     arrsize: u64,
     fixedlen: u64,
-    dict: Vec<String>,
+    dict: Vec<Vec<u8>>,
     idxtype: u8,
     sub: Vec<SoaField>,
 }
@@ -413,17 +413,17 @@ impl<'a> BjWriter<'a> {
     }
 
     /// An object key or a counted string's bytes: the count, then the bytes.
-    fn key(&mut self, s: &str) {
+    fn key(&mut self, s: &[u8]) {
         self.count(s.len() as u64);
-        self.put_slice(s.as_bytes());
+        self.put_slice(s);
     }
 
-    /// A string value: a one-character ASCII string is a `C`, else an `S`.
-    fn string(&mut self, s: &str) {
-        let b = s.as_bytes();
-        if b.len() == 1 && b[0] < 128 {
+    /// A string value: a one-character ASCII string is a `C`, else an `S`. The
+    /// bytes are the string's own, which need not be UTF-8 (as C++'s writes them).
+    fn string(&mut self, s: &[u8]) {
+        if s.len() == 1 && s[0] < 128 {
             self.put(b'C');
-            self.put(b[0]);
+            self.put(s[0]);
             return;
         }
 
@@ -480,7 +480,7 @@ impl<'a> BjWriter<'a> {
                 if n.dtype() == DType::UInt64 && n.as_u64() > i64::MAX as u64 {
                     let t = n.as_u64().to_string();
                     self.put(b'H');
-                    self.key(&t);
+                    self.key(t.as_bytes());
                     return;
                 }
             }
@@ -503,7 +503,7 @@ impl<'a> BjWriter<'a> {
                 if saturating {
                     self.put(b'H');
                     let text = format!("{:.0}", v.as_double().unwrap_or(0.0));
-                    self.key(&text);
+                    self.key(text.as_bytes());
                 } else {
                     self.put(m);
                     self.word(if neg { mag.wrapping_neg() } else { mag }, marker_bytes(m));
@@ -513,7 +513,7 @@ impl<'a> BjWriter<'a> {
                 // too large for any integer type: a high-precision number
                 self.put(b'H');
                 let text = format!("{:.0}", v.as_double().unwrap_or(0.0));
-                self.key(&text);
+                self.key(text.as_bytes());
             }
         }
     }
@@ -879,7 +879,7 @@ impl<'a> BjWriter<'a> {
         self.put(b'{');
 
         for f in fs {
-            self.key(&f.name);
+            self.key(f.name.as_bytes());
 
             match f.kind {
                 SoaKind::Num => self.put(f.dt.marker() as u8),
@@ -981,7 +981,7 @@ impl<'a> BjWriter<'a> {
                         let mut t = if x.is_null() {
                             Vec::new()
                         } else {
-                            x.as_str().unwrap_or("").as_bytes().to_vec()
+                            x.as_bytes().unwrap_or(&[]).to_vec()
                         };
                         t.resize(fd.fixedlen as usize, 0);
                         b.extend_from_slice(&t);
@@ -989,12 +989,12 @@ impl<'a> BjWriter<'a> {
                 }
                 SoaKind::DictString => {
                     for x in col {
-                        let t = if x.is_null() {
-                            String::new()
+                        let t: &[u8] = if x.is_null() {
+                            &[]
                         } else {
-                            x.as_str().unwrap_or("").to_string()
+                            x.as_bytes().unwrap_or(&[])
                         };
-                        let idx = fd.dict.iter().position(|d| *d == t).unwrap_or(0);
+                        let idx = fd.dict.iter().position(|d| d.as_slice() == t).unwrap_or(0);
                         le(&mut b, idx as u64, marker_bytes(fd.idxtype));
                     }
                 }
@@ -1007,7 +1007,7 @@ impl<'a> BjWriter<'a> {
                     for (r, x) in col.iter().enumerate() {
                         le(&mut b, r as u64, w);
                         if !x.is_null() {
-                            buf.extend_from_slice(x.as_str().unwrap_or("").as_bytes());
+                            buf.extend_from_slice(x.as_bytes().unwrap_or(&[]));
                         }
                         le(&mut offsets, buf.len() as u64, w);
                     }
@@ -1078,7 +1078,7 @@ impl<'a> BjWriter<'a> {
             if first.is_string() {
                 // text: a text field has no form for null, so a column holding
                 // one keeps the records as objects
-                let mut uniq: Vec<String> = Vec::new();
+                let mut uniq: Vec<Vec<u8>> = Vec::new();
                 let mut maxlen = 0u64;
                 let mut total = 0u64;
 
@@ -1087,10 +1087,11 @@ impl<'a> BjWriter<'a> {
                         return None;
                     }
 
-                    let s = if x.is_null() {
-                        String::new()
+                    // the bytes the string holds, which need not be UTF-8
+                    let s: Vec<u8> = if x.is_null() {
+                        Vec::new()
                     } else {
-                        x.as_str().unwrap_or("").to_string()
+                        x.as_bytes().unwrap_or(&[]).to_vec()
                     };
                     maxlen = maxlen.max(s.len() as u64);
                     total += s.len() as u64;
@@ -1312,7 +1313,7 @@ impl<'a> BjWriter<'a> {
                 self.count(members.len() as u64);
 
                 for (k, val) in members {
-                    self.key(k);
+                    self.key(k.as_bytes());
                     self.number_bits(val, mk);
                 }
 
@@ -1332,7 +1333,7 @@ impl<'a> BjWriter<'a> {
                 }
             }
 
-            self.key(k);
+            self.key(k.as_bytes());
 
             if self.loc.is_some() && (self.level == 1 || (self.level == 2 && mmap::payload_key(k)))
             {
@@ -1521,7 +1522,7 @@ impl<'a> BjWriter<'a> {
                 b'F'
             }),
             Kind::Number => self.number(v),
-            Kind::String => self.string(v.as_str().unwrap_or("")),
+            Kind::String => self.string(v.as_bytes().unwrap_or(&[])),
             Kind::BigNum => {
                 // H carries the raw bytes, which need not be UTF-8
                 self.put(b'H');

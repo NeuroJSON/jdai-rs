@@ -214,7 +214,7 @@ pub(crate) fn decode_surrogateescape<'py>(
 /// surrogate escape (U+DC80..U+DCFF — a byte that was not UTF-8 when it was
 /// read) goes back to that same byte, so the round trip is exact (as the C++
 /// binding's does). Ordinary text encodes as its UTF-8.
-fn encode_surrogateescape(s: &Bound<'_, PyString>) -> PyResult<Vec<u8>> {
+pub(crate) fn encode_surrogateescape(s: &Bound<'_, PyString>) -> PyResult<Vec<u8>> {
     let py = s.py();
     let encoding = std::ffi::CString::new("utf-8")
         .map_err(|_| pyo3::exceptions::PyUnicodeError::new_err("jdai: a bad encoding"))?;

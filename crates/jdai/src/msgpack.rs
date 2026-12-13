@@ -238,7 +238,9 @@ impl MpReader<'_> {
         let key;
 
         if kv.is_string() {
-            key = kv.as_str()?.to_string();
+            // a key is a Rust String here (as JSON keys are), so bytes that are
+            // not UTF-8 become U+FFFD rather than failing the whole document
+            key = String::from_utf8_lossy(kv.as_bytes().unwrap_or(&[])).into_owned();
         } else if kv.is_number() {
             let t = kv.dtype();
 
@@ -285,14 +287,14 @@ impl MpReader<'_> {
         Ok(Value::map(m))
     }
 
-    /// `len` bytes of text.
+    /// `len` bytes of text. The bytes are kept as they are: a msgpack str that
+    /// holds bytes which are not UTF-8 round-trips exactly, as C++'s std::string
+    /// does (it does not reject them).
     fn text(&mut self, len: u64) -> Result<Value> {
         self.need(len)?;
-        let s = std::str::from_utf8(&self.p[self.at..self.at + len as usize])
-            .map_err(|_| Error::malformed("msgpack: the text is not UTF-8", self.at))?
-            .to_string();
+        let s = self.p[self.at..self.at + len as usize].to_vec();
         self.at += len as usize;
-        Ok(Value::string(s))
+        Ok(Value::string_bytes(s))
     }
 
     /// `len` bytes of binary: a Byte N-D array.
@@ -1196,8 +1198,18 @@ mod tests {
         err(&hx("da0005ab"), "msgpack: unexpected end");
         // a map whose first value is an array: the key is not text
         err(&[0x81, 0x90, 0x01], "msgpack: a map key");
-        // text that is not UTF-8
-        err(&[0xA1, 0xFF], "msgpack: the text is not UTF-8");
+        // (text that is not UTF-8 is no longer an error: the bytes are kept, as
+        // C++ does -- see the_bytes_of_a_string_are_kept)
+    }
+
+    #[test]
+    fn the_bytes_of_a_string_are_kept() {
+        // a str1 holding 0xFF: C++ reads it and keeps the byte, so jdai does too
+        let v = mp(&[0xA1, 0xFF]);
+        assert_eq!(v.as_bytes().unwrap(), &[0xFF][..]);
+        // and a round trip writes the same byte back
+        let back = dump(&v, false, false).unwrap();
+        assert_eq!(back, vec![0xA1, 0xFF]);
     }
 
     #[test]

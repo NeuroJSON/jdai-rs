@@ -121,6 +121,43 @@ def test_surrogate_escapes_keep_invalid_utf8():
     assert jdai.dumps(s, format="json").encode("utf-8", "surrogateescape") == raw
 
 
+def test_invalid_utf8_round_trips_in_every_format():
+    # A string holding bytes that are not UTF-8, as a value and inside an array:
+    # the bytes must survive the round trip exactly, as C++'s std::string keeps
+    # them (a value must never be written as "" or as U+FFFD).
+    val = "a\udcffb"  # holds 0xff
+    arr = ["x\udcfey", "plain"]  # holds 0xfe
+    for fmt in ("bjdata", "ubjson", "msgpack"):
+        out = jdai.dumps(val, format=fmt)
+        assert b"\xff" in out, fmt
+        assert jdai.loads(out, format=fmt) == val
+        out = jdai.dumps(arr, format=fmt)
+        assert b"\xfe" in out, fmt
+        assert jdai.loads(out, format=fmt) == arr
+    # JSON: dumps returns the text, whose raw bytes surrogateescape reveals
+    out = jdai.dumps(val, format="json")
+    assert b"\xff" in out.encode("utf-8", "surrogateescape")
+    assert jdai.loads(out, format="json") == val
+    out = jdai.dumps(arr, format="json")
+    assert b"\xfe" in out.encode("utf-8", "surrogateescape")
+    assert jdai.loads(out, format="json") == arr
+
+
+def test_invalid_utf8_object_key_is_lossy():
+    # An object key is a Rust String here (as a JSON key is), so a key holding
+    # bytes that are not UTF-8 cannot survive exactly -- it comes back lossy.
+    # The value beside it is kept. (C++'s std::string key keeps the bytes;
+    # jdai-rs does not, by design.)
+    v = {"a\udcffb": "x\udcfey"}
+    for fmt in ("bjdata", "ubjson", "msgpack", "json"):
+        out = jdai.dumps(v, format=fmt)
+        back = jdai.loads(out, format=fmt)
+        assert len(back) == 1, fmt
+        assert list(back.values()) == ["x\udcfey"], fmt
+        # the key does not survive: a Rust String cannot hold the byte
+        assert list(back.keys())[0] != "a\udcffb", fmt
+
+
 def test_unpaired_surrogate_escapes_read_as_replacement_characters():
     for fmt in ("json", "yaml"):
         assert jdai.loads(b'["\\ud800", "\\udc00x", "\\ud800\\u0041"]', format=fmt) == [

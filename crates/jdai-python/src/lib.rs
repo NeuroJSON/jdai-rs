@@ -165,8 +165,8 @@ fn load(
             };
 
             let o = options::load_options(fmt, decode, order, soa, false, keys, mmap)?;
-            let v =
-                ::jdai::api::load_bytes(s.to_str()?.as_bytes(), &o).map_err(convert::jdai_err)?;
+            let v = ::jdai::api::load_bytes(&convert::encode_surrogateescape(s)?, &o)
+                .map_err(convert::jdai_err)?;
             let v = keyed(v, &o.keys, single)?;
 
             return convert::value_to_py(&v, py);
@@ -209,7 +209,10 @@ fn loads(
 ) -> PyResult<PyObject> {
     let single = keys_single(keys);
     let bytes = if let Ok(s) = data.downcast::<pyo3::types::PyString>() {
-        s.to_str()?.as_bytes().to_vec()
+        // a str is encoded with surrogateescape, the mirror of what `dumps`
+        // returns: a lone surrogate (a byte that was not UTF-8) goes back to
+        // that byte, so a document round-trips through text exactly
+        convert::encode_surrogateescape(s)?
     } else if let Ok(b) = data.downcast::<pyo3::types::PyBytes>() {
         b.as_bytes().to_vec()
     } else {

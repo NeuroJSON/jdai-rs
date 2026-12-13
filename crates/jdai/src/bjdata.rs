@@ -336,7 +336,10 @@ impl Reader<'_> {
         self.need(len)?;
         let q = self.at;
         self.at += len as usize;
-        Ok(string_at(self.p, q, len as usize))
+        // a key or a field name: a Rust String, so bytes that are not UTF-8
+        // become U+FFFD (object keys are Strings here, as C++'s Members are not
+        // -- see the byte-preserving `text_bytes` for values)
+        Ok(String::from_utf8_lossy(&string_at(self.p, q, len as usize)).into_owned())
     }
 
     /// A length-prefixed run of bytes as they are (a `H` bignum or JData byte
@@ -357,7 +360,7 @@ impl Reader<'_> {
             b'i' => Value::integer(i64::from(self.p[q] as i8), DType::Int8),
             b'U' => Value::uinteger(u64::from(self.p[q]), DType::UInt8),
             b'B' => Value::uinteger(u64::from(self.p[q]), DType::Byte),
-            b'C' => Value::string(string_at(self.p, q, 1)),
+            b'C' => Value::string_bytes(string_at(self.p, q, 1)),
             b'I' => Value::integer(i64::from(self.word(q, 2) as u16 as i16), DType::Int16),
             b'u' => Value::uinteger(self.word(q, 2), DType::UInt16),
             b'l' => Value::integer(i64::from(self.word(q, 4) as u32 as i32), DType::Int32),
@@ -392,7 +395,7 @@ impl Reader<'_> {
             b'Z' => Ok(Value::Null),
             b'T' => Ok(Value::Bool(true)),
             b'F' => Ok(Value::Bool(false)),
-            b'S' => Ok(Value::string(self.text()?)),
+            b'S' => Ok(Value::string_bytes(self.text_bytes()?)),
             b'H' => Ok(Value::bignum(self.text_bytes()?)),
             b'[' => self.array(),
             b'{' => self.object(),
@@ -608,7 +611,7 @@ impl Reader<'_> {
         if dt == DType::Char && dims.len() == 1 {
             let s = string_at(self.p, self.at, bytes);
             self.at += bytes;
-            return Ok(Value::string(s));
+            return Ok(Value::string_bytes(s));
         }
 
         // a zero-copy view into the input (C++ bjdata_read.cpp's typed_array:
@@ -852,9 +855,9 @@ impl Reader<'_> {
                     f.kind = b'd';
 
                     for _ in 0..k {
-                        let s = self.text()?;
+                        let s = self.text_bytes()?;
                         f.dict.push(if t == b'S' {
-                            Value::string(s)
+                            Value::string_bytes(s)
                         } else {
                             Value::bignum(s)
                         });
@@ -943,7 +946,7 @@ impl Reader<'_> {
                     .unwrap_or(f.width);
                 let s = string_at(self.p, q, end);
                 Ok(if f.kind == b'S' {
-                    Value::string(s)
+                    Value::string_bytes(s)
                 } else {
                     Value::bignum(s)
                 })
@@ -968,7 +971,7 @@ impl Reader<'_> {
 
                 let a = tt.off[k as usize] as usize;
                 let b = tt.off[k as usize + 1] as usize;
-                Ok(Value::string(string_at(self.p, tt.text + a, b - a)))
+                Ok(Value::string_bytes(string_at(self.p, tt.text + a, b - a)))
             }
             _ => Ok(Value::Null),
         }
@@ -1458,15 +1461,11 @@ fn field_at_mut<'a>(fs: &'a mut [Field], path: &[usize]) -> &'a mut Field {
     f
 }
 
-/// `len` bytes at `q` as a string; the bytes a `String` cannot hold become
-/// U+FFFD, as they do in jdai's JSON text.
-fn string_at(p: &[u8], q: usize, len: usize) -> String {
-    let s = &p[q..q + len];
-
-    match std::str::from_utf8(s) {
-        Ok(t) => t.to_string(),
-        Err(_) => String::from_utf8_lossy(s).into_owned(),
-    }
+/// `len` bytes at `q`, as they are: a BJData/UBJSON string holds raw bytes,
+/// which need not be UTF-8 (as C++'s std::string keeps them), so the round trip
+/// is exact.
+fn string_at(p: &[u8], q: usize, len: usize) -> Vec<u8> {
+    p[q..q + len].to_vec()
 }
 
 /// Read one value at the start of `p`, returning it and the position after it.
