@@ -452,7 +452,10 @@ impl Reader<'_> {
     /// (the C++ `located`); `typed` is the object's or array's value type, or 0
     /// when it has none (an untyped value skips its no-op bytes first, and
     /// those are the locator's `before`).
-    fn located(&mut self, sub: &str, typed: u8) -> Result<Value> {
+    ///
+    /// `sub` builds the path from the parent's; it runs only when a table is
+    /// being recorded, so a plain parse makes no path strings.
+    fn located(&mut self, sub: impl FnOnce(&str) -> String, typed: u8) -> Result<Value> {
         if self.table.is_none() {
             return if typed != 0 {
                 self.value_of(typed)
@@ -468,7 +471,8 @@ impl Reader<'_> {
         }
 
         let start = self.at;
-        let base = std::mem::replace(&mut self.path, sub.to_string());
+        let sub = sub(&self.path);
+        let base = std::mem::replace(&mut self.path, sub);
         let row = self.loc_open(start, (start - before) as u64);
         let v = if typed != 0 {
             self.value_of(typed)?
@@ -709,8 +713,7 @@ impl Reader<'_> {
             }
 
             for i in 0..k {
-                let sub = mmap_item(&self.path, i);
-                items.push(self.located(&sub, 0)?);
+                items.push(self.located(|b| mmap_item(b, i), 0)?);
             }
 
             return Ok(Value::list(items));
@@ -737,8 +740,8 @@ impl Reader<'_> {
                 break;
             }
 
-            let sub = mmap_item(&self.path, items.len() as u64);
-            items.push(self.located(&sub, 0)?);
+            let i = items.len() as u64;
+            items.push(self.located(|b| mmap_item(b, i), 0)?);
         }
 
         Ok(Value::list(items))
@@ -779,10 +782,7 @@ impl Reader<'_> {
                 // the locator path is text: a member name that is not UTF-8 has
                 // no text path, so it is read inline (a locator cannot match it)
                 let v = match std::str::from_utf8(key.as_bytes()) {
-                    Ok(ks) => {
-                        let sub = mmap_member(&self.path, ks);
-                        self.located(&sub, t)?
-                    }
+                    Ok(ks) => self.located(|b| mmap_member(b, ks), t)?,
                     Err(_) => {
                         if t != 0 {
                             self.value_of(t)?
@@ -807,10 +807,7 @@ impl Reader<'_> {
 
             let key = self.member_key(0)?;
             let v = match std::str::from_utf8(key.as_bytes()) {
-                Ok(ks) => {
-                    let sub = mmap_member(&self.path, ks);
-                    self.located(&sub, 0)?
-                }
+                Ok(ks) => self.located(|b| mmap_member(b, ks), 0)?,
                 Err(_) => self.value()?,
             };
             m.push((key, v));

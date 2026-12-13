@@ -37,7 +37,7 @@ use crate::json::{self, JsonReadOptions, JsonWriteOptions, NonFinite};
 use crate::mmap::{self, MmapEntry, MmapTable};
 use crate::msgpack;
 use crate::replace;
-use crate::value::{Order, Owner, Value};
+use crate::value::{Buffer, Order, Owner, Value};
 use crate::yaml;
 
 /// The library's version (C++ `jdai::version`).
@@ -495,6 +495,22 @@ pub fn load_bytes(p: &[u8], o: &LoadOptions) -> Result<Value> {
                 };
                 return finish(v, o);
             }
+
+            // a BJData document was parsed with the default options too, its
+            // typed arrays as views of the input: it stands in for a whole
+            // read under the same options. The decode reads the compressed
+            // payloads straight from the input, and whatever views remain are
+            // copied out afterwards unless zero copy was asked for, so the
+            // result is what the second parse would have given.
+            if f == Format::Bjdata && reads_as_default(&o.binary) {
+                let v = if o.keys.is_empty() {
+                    v
+                } else {
+                    select_keys(&v, &o.keys)
+                };
+                let v = finish(v, o)?;
+                return Ok(if o.binary.zero_copy { v } else { owned(v) });
+            }
         }
     }
 
@@ -511,6 +527,53 @@ pub fn load_bytes(p: &[u8], o: &LoadOptions) -> Result<Value> {
 
 /// Whether a format reads its document as JSON text (C++ passes
 /// `f == Format::JSON` to the table readers; YAML has no JSON-Mmap table).
+/// Whether a BJData read with these options parses as the default options do
+/// (zero copy and its owner aside): the condition for reusing the parse that
+/// looked for a table.
+fn reads_as_default(r: &ReadOptions) -> bool {
+    let d = ReadOptions::default();
+    !r.ubjson
+        && r.max_depth == d.max_depth
+        && r.soa_columns == d.soa_columns
+        && r.soa_marker == d.soa_marker
+}
+
+/// Whether a value holds a view of memory it does not own anywhere inside.
+fn has_view(v: &Value) -> bool {
+    match v {
+        Value::Nd(a) => matches!(a.buf, Buffer::View { .. }),
+        Value::Array(items) => items.iter().any(has_view),
+        Value::Object(m) => m.iter().any(|(_, x)| has_view(x)),
+        _ => false,
+    }
+}
+
+/// The value with every view inside it copied into memory of its own (what a
+/// parse without zero copy gives); untouched when it holds none.
+fn owned(v: Value) -> Value {
+    if !has_view(&v) {
+        return v;
+    }
+
+    match v {
+        Value::Nd(a) => {
+            let mut a = Arc::unwrap_or_clone(a);
+            a.buf = Buffer::copy_of(&a.buf);
+            Value::Nd(Arc::new(a))
+        }
+        Value::Array(items) => Value::Array(Arc::new(
+            Arc::unwrap_or_clone(items).into_iter().map(owned).collect(),
+        )),
+        Value::Object(m) => Value::Object(Arc::new(
+            Arc::unwrap_or_clone(m)
+                .into_iter()
+                .map(|(k, x)| (k, owned(x)))
+                .collect(),
+        )),
+        other => other,
+    }
+}
+
 fn json_of(f: Format) -> bool {
     matches!(f, Format::Json)
 }
@@ -1973,6 +2036,54 @@ mod tests {
             ..Default::default()
         };
         assert!(same_doc(&load(p, &lo).unwrap(), &v));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_plain_load_owns_its_arrays_and_holds_no_mapping() {
+        // the table sniff parses a BJData document with its arrays as views of
+        // the mapping, and a plain load reuses that parse: every view must be
+        // copied out, so the result holds no mapping (update and save treat a
+        // mapped path differently)
+        let dir = std::env::temp_dir().join(format!("jdai-owned-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.bjd");
+        let p = p.to_str().unwrap();
+        let mut v = Value::object();
+        let big = NdArray::make(DType::Double, &[1024, 1024], Order::RowMajor, false).unwrap();
+        v.set("big", Value::nd(big)); // 8 MiB: the large-buffer path
+        v.set(
+            "small",
+            Value::nd(NdArray::make(DType::Int32, &[3], Order::RowMajor, false).unwrap()),
+        );
+        v.set(
+            "zip",
+            Value::nd(NdArray::make(DType::Double, &[10, 10], Order::RowMajor, false).unwrap()),
+        );
+        let mut so = SaveOptions::default();
+        so.jdata.compression = "zstd".into();
+        so.jdata.compress_min = 1000; // "zip" is compressed, "small" is not
+        save(p, &v, &so).unwrap();
+
+        let back = load(p, &LoadOptions::default()).unwrap();
+        assert!(same_doc(&back, &v));
+        for k in ["big", "small", "zip"] {
+            let a = back.get(k).unwrap().as_ndarray().unwrap();
+            assert!(!matches!(a.buf, Buffer::View { .. }), "{k} is a view");
+        }
+        assert!(
+            !jdai_mmap::is_mapped(std::path::Path::new(p)),
+            "no mapping left"
+        );
+
+        // a keyed read of a plain file selects from the same parse
+        let ko = LoadOptions {
+            keys: vec!["small".into()],
+            ..Default::default()
+        };
+        let one = load(p, &ko).unwrap();
+        assert!(one.get("small").is_some() && one.get("big").is_none());
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

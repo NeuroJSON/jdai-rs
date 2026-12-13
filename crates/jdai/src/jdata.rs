@@ -152,20 +152,31 @@ impl Default for EncodeOptions {
 /// The keyword's value in an object, with or without jsonlab's name prefixes
 /// (`x0x5F` for MATLAB, `x` for Octave).
 pub fn jdata_field<'a>(v: &'a Value, keyword: &str) -> Option<&'a Value> {
-    if !v.is_object() {
-        return None;
+    let o = v.as_object().ok()?;
+    let kw = keyword.as_bytes();
+
+    // the name itself first, then jsonlab's encodevarname forms of a leading
+    // '_' ("x0x5F" + name, then "x" + name), each the first member so named;
+    // one pass and no formatted names (this runs for every member of every
+    // object a decode visits)
+    let mut hex = None;
+    let mut short = None;
+
+    for (k, x) in o {
+        let b = k.as_bytes();
+
+        if b == kw {
+            return Some(x);
+        }
+
+        if hex.is_none() && b.len() == kw.len() + 5 && b.starts_with(b"x0x5F") && &b[5..] == kw {
+            hex = Some(x);
+        } else if short.is_none() && b.len() == kw.len() + 1 && b[0] == b'x' && &b[1..] == kw {
+            short = Some(x);
+        }
     }
 
-    if let Some(x) = v.get(keyword) {
-        return Some(x);
-    }
-
-    // jsonlab's encodevarname forms of a leading '_'
-    if let Some(x) = v.get(&format!("x0x5F{keyword}")) {
-        return Some(x);
-    }
-
-    v.get(&format!("x{keyword}"))
+    hex.or(short)
 }
 
 /// The error of a JData failure, prefixed as the C++ throws it.

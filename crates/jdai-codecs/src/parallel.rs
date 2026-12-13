@@ -17,10 +17,16 @@ pub fn threads() -> usize {
     if t > 0 {
         return t as usize;
     }
-    let hw = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    hw.clamp(1, 8)
+    // asked once, as C++ keeps it in a static: available_parallelism reads
+    // the cgroup files on every call, which cost more than decoding a small
+    // array (a third of loading 1000 small zstd arrays)
+    static HW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *HW.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+    })
 }
 
 /// Set the worker count (0: back to the machine default).

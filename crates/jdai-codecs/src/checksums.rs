@@ -112,10 +112,7 @@ const PARALLEL_PIECE: usize = 4 * 1024 * 1024;
 /// [`adler32_combine`].
 pub fn adler32_parallel(p: &[u8], nthread: usize) -> u32 {
     let nthread = if nthread == 0 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(8)
+        crate::parallel::threads()
     } else {
         nthread
     };
