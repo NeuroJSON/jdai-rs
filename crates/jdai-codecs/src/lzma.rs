@@ -27,11 +27,36 @@ use crate::{BadData, Result};
 /// ask for more than this.
 const MAX_AUTO: usize = 1 << 30;
 
+/// Whether the five LZMA properties bytes name a configuration the SDK's
+/// decoder runs without panicking. Byte 0 packs `(pb*5 + lp)*9 + lc`; the
+/// decoder's position-state tables hold `1 << 4` entries, so `pb` must be 0..4
+/// — a larger `pb` both overflows the `(1 << pb) - 1` mask (a shift overflow on
+/// a debug build) and indexes past those tables. `lc` and `lp` only size the
+/// literal table (`0x300 << (lc + lp)`, at most a few MB here) and stay in
+/// range on their own, so they are not bounded further. A stream whose header
+/// fails this is corrupt; rejecting it here turns what would otherwise be a
+/// decoder panic into a [`BadData`] on every build — including the
+/// `panic = "abort"` ones (wasm), where [`catch_unwind`] cannot catch.
+fn props_ok(props: &[u8; 5]) -> bool {
+    // byte 0 packs (pb*5 + lp)*9 + lc: dividing out the 9 drops lc, the 5
+    // drops lp (lp < 5), leaving pb
+    let pb = (u32::from(props[0]) / 9) / 5;
+    pb <= 4
+}
+
 /// Decode a raw LZMA stream, turning any panic the SDK's decoder raises on
 /// corrupt data (an out-of-range state, a malformed match, a props byte it will
 /// not accept) into a [`BadData`], as every other codec here does. `decode_raw`
 /// is infallible — it returns a `Vec`, not a `Result` — so a malformed stream
 /// would otherwise take the process down; the C++ side throws `BadData` instead.
+///
+/// This is a backstop, not a proof: the header's properties are validated by
+/// [`props_ok`] before the call (the panic a corrupt header could cause), but a
+/// corrupt *body* can still raise a panic the decoder does not expect, and only
+/// an unwinding build can catch it. On a `panic = "abort"` build (wasm) such a
+/// stream aborts instead; the C++ side, over liblzma, returns an error code
+/// there, so this is the one place the two cannot behave identically on data
+/// that is corrupt past recovery.
 fn decode_raw_checked(body: &[u8], props: &[u8; 5], out_len: usize) -> Result<Vec<u8>> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         decode_raw(body, props, out_len)
@@ -84,6 +109,13 @@ pub fn lzma_decompress(p: &[u8], expected: usize) -> Result<Vec<u8>> {
 
     let mut props = [0u8; 5];
     props.copy_from_slice(&p[..5]);
+
+    // a header whose properties the decoder cannot run without panicking is
+    // corrupt; reject it here, as a clean error on every build
+    if !props_ok(&props) {
+        return Err(BadData("the .lzma properties are not valid".into()));
+    }
+
     let size = u64::from_le_bytes(p[5..13].try_into().expect("twelve bytes"));
     let body = &p[13..];
 
@@ -180,6 +212,26 @@ mod tests {
         real[n - 1] ^= 0xFF;
         real[n / 2] ^= 0xFF;
         let _ = lzma_decompress(&real, 0); // must not panic
+    }
+
+    #[test]
+    fn invalid_properties_are_rejected_before_the_decoder() {
+        // pb > 4 is what the decoder's position-state tables cannot hold (the
+        // mask overflows and the index runs past them); a header claiming it is
+        // a clean BadData without ever reaching the decoder — so it stays an
+        // error even on a panic = "abort" build, where catch_unwind cannot catch
+        // props[0]: pb=5, lp=0, lc=3 -> (5*5 + 0)*9 + 3 = 228
+        let mut bad = vec![228u8];
+        bad.extend_from_slice(&16u64.to_le_bytes());
+        bad.extend_from_slice(&[0u8; 8]);
+        let e = lzma_decompress(&bad, 0).expect_err("pb=5 is not valid");
+        assert!(e.to_string().contains("properties"), "{e}");
+
+        // props_ok itself: byte 0 packs (pb*5 + lp)*9 + lc, so the standard
+        // (lc=3, lp=0, pb=2) = 0x5D and pb=4 = 183 pass, while pb=5 = 228 fails
+        assert!(props_ok(&[0x5D, 0, 0, 0, 0]));
+        assert!(props_ok(&[183, 0, 0, 0, 0]));
+        assert!(!props_ok(&[228, 0, 0, 0, 0]));
     }
 
     #[test]
