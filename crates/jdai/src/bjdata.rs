@@ -633,18 +633,20 @@ impl Reader<'_> {
         // (NdArray::make) was a full extra pass over a large array. No
         // dimensions at all is one element of one, as the view branch above
         // takes it.
-        let mut buf = Vec::with_capacity(bytes);
-        buf.extend_from_slice(&self.p[self.at..self.at + bytes]);
+        // A large payload is copied on jdai's threads into huge pages (see
+        // Buffer::copy_of).
+        let mut buf = Buffer::copy_of(&self.p[self.at..self.at + bytes]);
 
         if self.swap && es > 1 {
+            let b = buf.as_mut_slice();
             for k in 0..total as usize {
-                let e = &mut buf[k * es..k * es + es];
+                let e = &mut b[k * es..k * es + es];
                 e.reverse();
             }
         }
 
         self.at += bytes;
-        let a = NdArray::from_bytes(
+        let a = NdArray::from_buffer(
             dt,
             if dims.is_empty() { vec![1] } else { dims },
             order,

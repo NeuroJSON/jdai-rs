@@ -358,7 +358,7 @@ fn ndarray_to_py<'py>(
                 Some(std::ffi::CString::new("jdai.owner").unwrap()),
             )?),
         ),
-        jdai::value::Buffer::Owned(_) if n > SHARE_MIN => {
+        jdai::value::Buffer::Owned(_) | jdai::value::Buffer::Large(_) if n > SHARE_MIN => {
             let k = keep.ok_or_else(|| {
                 pyo3::exceptions::PyRuntimeError::new_err(
                     "jdai: no handle to the array's bytes to keep them alive",

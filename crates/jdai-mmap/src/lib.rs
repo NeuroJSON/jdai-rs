@@ -252,9 +252,140 @@ impl std::fmt::Debug for ForeignOwner {
     }
 }
 
+/// The huge-page size the large-array path aligns to (x86-64 and AArch64 with
+/// 4 KiB base pages).
+const HUGE: usize = 2 << 20;
+
+/// Zeroed anonymous memory for a large array (C++ value.cpp's
+/// `allocate_bytes` large path): a private anonymous mapping, its usable range
+/// aligned to 2 MiB and advised `MADV_HUGEPAGE` while the kernel has free 2 MiB
+/// blocks to spare, so filling the array takes one fault per 2 MiB instead of
+/// one per 4 KiB. When memory is fragmented, asking for huge pages makes each
+/// fault wait for compaction (C++ measured 3x slower than small pages), so
+/// small pages are used then.
+///
+/// Mapping anonymous memory and advising it are safe calls in `memmap2`; this
+/// type adds no `unsafe`. It lives here with the other mappings so `jdai`
+/// needs no direct dependency on `memmap2`.
+pub struct AnonBuf {
+    map: memmap2::MmapMut,
+    off: usize,
+    len: usize,
+}
+
+impl AnonBuf {
+    /// `len` zeroed bytes. The pages are not touched: the caller faults them
+    /// in, on as many threads as it likes.
+    ///
+    /// # Errors
+    ///
+    /// The mapping's error: out of address space or memory, or a platform
+    /// without anonymous mappings (WebAssembly).
+    pub fn zeroed(len: usize) -> io::Result<AnonBuf> {
+        let span = len
+            .checked_add(HUGE)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "size overflows"))?;
+        let map = memmap2::MmapMut::map_anon(span)?;
+        let addr = map.as_ptr() as usize;
+        let off = (HUGE - addr % HUGE) % HUGE;
+        let a = AnonBuf { map, off, len };
+
+        #[cfg(target_os = "linux")]
+        if huge_pages_to_spare(len) {
+            // advice only: a kernel without transparent huge pages refuses it,
+            // and the memory is as good without
+            let n = std::cmp::min(len.div_ceil(HUGE) * HUGE, span - off);
+            let _ = a.map.advise_range(memmap2::Advice::HugePage, off, n);
+        }
+
+        Ok(a)
+    }
+
+    /// The bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.map[self.off..self.off + self.len]
+    }
+
+    /// The bytes, mutably.
+    pub fn as_mut_bytes(&mut self) -> &mut [u8] {
+        &mut self.map[self.off..self.off + self.len]
+    }
+
+    /// The number of bytes.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether there are no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl std::fmt::Debug for AnonBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Anon").field(&self.len).finish()
+    }
+}
+
+/// Whether the kernel has enough free 2 MiB blocks for `len` bytes of huge
+/// pages with room to spare (C++ `free_huge_blocks`: the Normal and Movable
+/// zones' orders 9 and up in /proc/buddyinfo, at least twice the blocks needed
+/// plus 64). False when the file cannot be read.
+#[cfg(target_os = "linux")]
+fn huge_pages_to_spare(len: usize) -> bool {
+    let Ok(info) = std::fs::read_to_string("/proc/buddyinfo") else {
+        return false;
+    };
+
+    let mut total: u64 = 0;
+
+    for line in info.lines() {
+        let Some(z) = line.find("zone") else {
+            continue;
+        };
+        let mut words = line[z + 4..].split_whitespace();
+
+        match words.next() {
+            Some("Normal") | Some("Movable") => {}
+            _ => continue, // DMA zones: kept for devices
+        }
+
+        for (order, w) in words.enumerate() {
+            let Ok(count) = w.parse::<u64>() else {
+                break;
+            };
+
+            if (9..16).contains(&order) {
+                total = total.saturating_add(count << (order - 9));
+            }
+        }
+    }
+
+    let need = len.div_ceil(HUGE) as u64;
+    total >= 2 * need + 64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anonymous_memory_is_zeroed_aligned_and_writable() {
+        let mut a = AnonBuf::zeroed(5 << 20).unwrap();
+        assert_eq!(a.len(), 5 << 20);
+        assert!(!a.is_empty());
+        assert_eq!(a.as_bytes().as_ptr() as usize % HUGE, 0);
+        assert!(a.as_bytes().iter().all(|&b| b == 0));
+        a.as_mut_bytes()[(5 << 20) - 1] = 7;
+        assert_eq!(a.as_bytes()[(5 << 20) - 1], 7);
+        assert_eq!(format!("{a:?}"), format!("Anon({})", 5 << 20));
+    }
+
+    #[test]
+    fn an_impossible_size_is_an_error() {
+        assert!(AnonBuf::zeroed(usize::MAX - 16).is_err());
+    }
 
     #[test]
     fn a_mapped_file_reads_its_bytes() {

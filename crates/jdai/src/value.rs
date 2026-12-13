@@ -77,10 +77,14 @@ impl std::fmt::Debug for Owner {
 /// it without a peephole; here the owned buffer is an ordinary `Vec<u8>`, and
 /// the aligned allocation arrives with the zero-copy file views (a mapping is
 /// page-aligned).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum Buffer {
     /// Bytes this buffer owns.
     Owned(Vec<u8>),
+    /// A large block this buffer owns (4 MiB and up): anonymous memory in
+    /// huge pages when the kernel has them to spare, its pages faulted in on
+    /// jdai's threads (C++ `allocate_bytes`' large path).
+    Large(jdai_mmap::AnonBuf),
     /// A view into an owner's bytes: the bytes are the owner's, the view is
     /// this buffer's. A mutable access materializes an owned copy first (as
     /// C++'s `MAP_PRIVATE` pages copy on write), so writing a view never
@@ -119,10 +123,85 @@ pub fn try_zeroed_vec(n: usize) -> Result<Vec<u8>> {
     Ok(vec![0u8; n])
 }
 
+/// Arrays from this size on take the large-array path (C++ `kLarge`).
+const LARGE: usize = 4 << 20;
+
+/// Fault fresh memory in now, a write per 4 KiB page, on jdai's threads: the
+/// kernel faults the pages of separate threads in parallel, where one thread
+/// filling the array later would take every fault in turn (C++
+/// `touch_pages`).
+fn touch_pages(p: &mut [u8]) {
+    let n = p.len();
+    let nt = std::cmp::min(jdai_codecs::parallel::threads(), n >> 20);
+
+    if nt <= 1 {
+        p.iter_mut().step_by(4096).for_each(|b| *b = 0);
+        return;
+    }
+
+    let chunk = n.div_ceil(nt).div_ceil(4096) * 4096;
+    std::thread::scope(|s| {
+        for c in p.chunks_mut(chunk) {
+            s.spawn(move || c.iter_mut().step_by(4096).for_each(|b| *b = 0));
+        }
+    });
+}
+
+/// Copy `src` into `dst` (the same length) on jdai's threads when it is
+/// large: one thread copying 32 MiB into fresh memory spends most of its time
+/// in page faults that several threads take in parallel.
+fn copy_parallel(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len();
+    let nt = std::cmp::min(jdai_codecs::parallel::threads(), n >> 20);
+
+    if nt <= 1 {
+        dst.copy_from_slice(src);
+        return;
+    }
+
+    let chunk = n.div_ceil(nt).div_ceil(4096) * 4096;
+    std::thread::scope(|s| {
+        for (d, c) in dst.chunks_mut(chunk).zip(src.chunks(chunk)) {
+            s.spawn(move || d.copy_from_slice(c));
+        }
+    });
+}
+
 impl Buffer {
+    /// `n` zeroed bytes in a large block, its pages faulted in; `None` below
+    /// [`LARGE`] or when the mapping fails (then the caller falls back to an
+    /// ordinary vector, and an impossible size surfaces as its error).
+    fn large(n: usize, touch: bool) -> Option<Buffer> {
+        if n < LARGE {
+            return None;
+        }
+
+        let mut a = jdai_mmap::AnonBuf::zeroed(n).ok()?;
+
+        if touch {
+            touch_pages(a.as_mut_bytes());
+        }
+
+        Some(Buffer::Large(a))
+    }
+
     /// `n` zeroed bytes.
     pub fn zeroed(n: usize) -> Buffer {
-        Buffer::Owned(vec![0u8; n])
+        Buffer::large(n, true).unwrap_or_else(|| Buffer::Owned(vec![0u8; n]))
+    }
+
+    /// A copy of these bytes, in a large block (copied on jdai's threads) when
+    /// it is large.
+    pub fn copy_of(src: &[u8]) -> Buffer {
+        match Buffer::large(src.len(), false) {
+            Some(mut b) => {
+                if let Buffer::Large(a) = &mut b {
+                    copy_parallel(a.as_mut_bytes(), src);
+                }
+                b
+            }
+            None => Buffer::Owned(src.to_vec()),
+        }
     }
 
     /// `n` zeroed bytes, or an error rather than the process's abort when the
@@ -130,6 +209,10 @@ impl Buffer {
     /// failed allocation, and a size a document declares must surface as a
     /// catchable error instead — the C++ side throws `std::bad_alloc` there.
     pub fn try_zeroed(n: usize) -> Result<Buffer> {
+        if let Some(b) = Buffer::large(n, true) {
+            return Ok(b);
+        }
+
         Ok(Buffer::Owned(try_zeroed_vec(n)?))
     }
 
@@ -154,6 +237,7 @@ impl Buffer {
     pub fn as_slice(&self) -> &[u8] {
         match self {
             Buffer::Owned(b) => b,
+            Buffer::Large(a) => a.as_bytes(),
             Buffer::View { owner, off, len } => &owner.bytes()[*off..*off + *len],
         }
     }
@@ -162,12 +246,13 @@ impl Buffer {
     /// so the owner and any other view of it are untouched.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         if let Buffer::View { owner, off, len } = self {
-            let bytes = owner.bytes()[*off..*off + *len].to_vec();
-            *self = Buffer::Owned(bytes);
+            let bytes = Buffer::copy_of(&owner.bytes()[*off..*off + *len]);
+            *self = bytes;
         }
 
         match self {
             Buffer::Owned(b) => b,
+            Buffer::Large(a) => a.as_mut_bytes(),
             // the branch above turned every view into an owned buffer, so this
             // arm is never reached; the borrow checker cannot see that, and an
             // empty slice is returned rather than panicking
@@ -179,6 +264,7 @@ impl Buffer {
     pub fn len(&self) -> usize {
         match self {
             Buffer::Owned(b) => b.len(),
+            Buffer::Large(a) => a.len(),
             Buffer::View { len, .. } => *len,
         }
     }
@@ -193,9 +279,24 @@ impl Buffer {
         match self {
             Buffer::Owned(b) => b.clear(),
             // a view drops itself; the owner keeps the bytes for the others
-            Buffer::View { .. } => {
+            Buffer::Large(_) | Buffer::View { .. } => {
                 *self = Buffer::Owned(Vec::new());
             }
+        }
+    }
+}
+
+impl Clone for Buffer {
+    /// A view clones as a view of the same owner; owned bytes are copied.
+    fn clone(&self) -> Buffer {
+        match self {
+            Buffer::Owned(b) => Buffer::Owned(b.clone()),
+            Buffer::Large(a) => Buffer::copy_of(a.as_bytes()),
+            Buffer::View { owner, off, len } => Buffer::View {
+                owner: Arc::clone(owner),
+                off: *off,
+                len: *len,
+            },
         }
     }
 }
@@ -295,6 +396,22 @@ impl NdArray {
         complex: bool,
         bytes: Vec<u8>,
     ) -> Result<NdArray> {
+        NdArray::from_buffer(dtype, dims, order, complex, Buffer::from_bytes(bytes))
+    }
+
+    /// An array over this buffer, its length checked as
+    /// [`from_bytes`](NdArray::from_bytes) checks it.
+    ///
+    /// # Errors
+    ///
+    /// As [`from_bytes`](NdArray::from_bytes).
+    pub fn from_buffer(
+        dtype: DType,
+        dims: Vec<u64>,
+        order: Order,
+        complex: bool,
+        bytes: Buffer,
+    ) -> Result<NdArray> {
         let numel = NdArray::count(&dims)?;
         let elem = dtype.size() * if complex { 2 } else { 1 };
 
@@ -313,7 +430,7 @@ impl NdArray {
             dims,
             order,
             complex,
-            buf: Buffer::from_bytes(bytes),
+            buf: bytes,
         })
     }
 
