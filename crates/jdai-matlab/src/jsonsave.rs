@@ -827,53 +827,54 @@ impl JsonSaver {
     /// ASCII (no quote or backslash) goes as it is; otherwise the JSON escapes,
     /// then a spelled-out `\uXXXX` stays an escape, then the other control
     /// characters as `\u00XX` (the gateway's `ctrl_escapes`).
-    fn escape(out: &mut String, s: &str) {
+    fn escape(out: &mut String, s: &[u8]) {
         let plain = s
-            .bytes()
-            .all(|c| (32..=126).contains(&c) && c != b'"' && c != b'\\');
+            .iter()
+            .all(|c| (32..=126).contains(c) && *c != b'"' && *c != b'\\');
 
         if plain {
-            out.push_str(s);
+            // the bytes as they are (the gateway's std::string keeps them); a String
+            // can only hold them when they are UTF-8, which lossy keeps for the rest
+            out.push_str(&String::from_utf8_lossy(s));
             return;
         }
 
-        let mut e = String::with_capacity(s.len() + 8);
-        for c in s.chars() {
+        // the bytes as the gateway's std::string holds them: the JSON escapes for the
+        // ASCII specials, every other byte kept as it is
+        let mut e = Vec::with_capacity(s.len() + 8);
+        for &c in s {
             match c {
-                '\\' => e.push_str("\\\\"),
-                '"' => e.push_str("\\\""),
-                '\u{8}' => e.push_str("\\b"),
-                '\u{c}' => e.push_str("\\f"),
-                '\n' => e.push_str("\\n"),
-                '\r' => e.push_str("\\r"),
-                '\t' => e.push_str("\\t"),
+                b'\\' => e.extend_from_slice(b"\\\\"),
+                b'"' => e.extend_from_slice(b"\\\""),
+                8 => e.extend_from_slice(b"\\b"),
+                12 => e.extend_from_slice(b"\\f"),
+                b'\n' => e.extend_from_slice(b"\\n"),
+                b'\r' => e.extend_from_slice(b"\\r"),
+                b'\t' => e.extend_from_slice(b"\\t"),
                 _ => e.push(c),
             }
         }
 
-        if e.len() < 6 || !e.contains('\\') {
+        if e.len() < 6 || !e.contains(&b'\\') {
             Self::ctrl_escapes(out, &e);
             return;
         }
 
         // a \uXXXX the text spelled out stays an escape: \\uXXXX back to \uXXXX
-        let b = e.as_bytes();
-        let mut r = String::with_capacity(e.len());
+        let mut r = Vec::with_capacity(e.len());
         let mut k = 0;
         while k < e.len() {
-            if b[k] == b'\\'
+            if e[k] == b'\\'
                 && k + 6 < e.len()
-                && b[k + 1] == b'\\'
-                && b[k + 2] == b'u'
-                && (k + 3..k + 7).all(|m| b.get(m).is_some_and(|c| c.is_ascii_hexdigit()))
+                && e[k + 1] == b'\\'
+                && e[k + 2] == b'u'
+                && (k + 3..k + 7).all(|m| e.get(m).is_some_and(|c| c.is_ascii_hexdigit()))
             {
-                r.push('\\');
-                for &m in &b[k + 2..k + 7] {
-                    r.push(m as char);
-                }
+                r.push(b'\\');
+                r.extend_from_slice(&e[k + 2..k + 7]);
                 k += 7;
             } else {
-                r.push(b[k] as char);
+                r.push(e[k]);
                 k += 1;
             }
         }
@@ -881,15 +882,20 @@ impl JsonSaver {
         Self::ctrl_escapes(out, &r);
     }
 
-    /// The other control characters as `\u00XX` (the gateway's `ctrl_escapes`).
-    fn ctrl_escapes(out: &mut String, e: &str) {
-        for c in e.bytes() {
+    /// The other control characters as `\u00XX` (the gateway's `ctrl_escapes`). The
+    /// bytes go as they are — a control byte (always ASCII, never a UTF-8 continuation)
+    /// becomes `\u00XX`, the rest is kept; the gateway pushes its std::string bytes
+    /// through, and a String can only hold UTF-8, which lossy keeps for the remainder.
+    fn ctrl_escapes(out: &mut String, e: &[u8]) {
+        let mut r = Vec::with_capacity(e.len());
+        for &c in e {
             if c < 32 {
-                out.push_str(&format!("\\u{c:04x}"));
+                r.extend_from_slice(format!("\\u{c:04x}").as_bytes());
             } else {
-                out.push(c as char);
+                r.push(c);
             }
         }
+        out.push_str(&String::from_utf8_lossy(&r));
     }
 
     /// regexprep(txt, '([-+]*)Inf', opt.inf) and strrep(txt, 'NaN', opt.nan)
@@ -906,7 +912,7 @@ impl JsonSaver {
                     e += 1;
                 }
 
-                if e + 3 <= t.len() && &t[e..e.min(e + 3)] == "Inf" && e + 3 <= t.len() {
+                if e + 3 <= t.len() && &t[e..e + 3] == "Inf" {
                     let sign = &t[k..e];
                     // the inf_ template: $1 is the captured sign
                     let ib = self.inf.as_bytes();
@@ -992,7 +998,7 @@ impl JsonSaver {
                 if f.name == "_ArrayZipData_" {
                     out.push_str(&f.text);
                 } else {
-                    Self::escape(out, &f.text);
+                    Self::escape(out, f.text.as_bytes());
                 }
                 out.push('"');
             } else if f.kind == 1 {
@@ -1305,11 +1311,10 @@ impl JsonSaver {
                 self.named(out, &name.s);
             }
             out.push('"');
-            let t = String::from_utf8_lossy(&bytes).into_owned();
             if zipdata {
-                out.push_str(&t);
+                out.push_str(&String::from_utf8_lossy(&bytes));
             } else {
-                Self::escape(out, &t);
+                Self::escape(out, &bytes);
             }
             out.push('"');
             return Ok(());
@@ -1327,11 +1332,10 @@ impl JsonSaver {
         for (ri, row) in rows.iter().enumerate() {
             self.pad(out, level + 1);
             out.push('"');
-            let t = String::from_utf8_lossy(row).into_owned();
             if zipdata {
-                out.push_str(&t);
+                out.push_str(&String::from_utf8_lossy(row));
             } else {
-                Self::escape(out, &t);
+                Self::escape(out, row);
             }
             out.push('"');
             if ri + 1 < rows.len() {
@@ -1449,14 +1453,18 @@ impl JsonSaver {
         let bracketlevel = if self.singletcell { 0 } else { 1 };
         let brackets = len > bracketlevel;
         let name = Name::none();
+        // the elements' level: this row's own brackets add one (the gateway's cell
+        // recursion with rows == 1 computes next for its elements)
+        let next = level + if brackets { 1 } else { 0 };
 
         if brackets {
+            self.pad(out, level);
             out.push('[');
             out.push_str(&self.nl);
         }
 
         for (k, item) in items.iter().enumerate().take(len) {
-            self.any(out, &name, item, level, nosub)?;
+            self.any(out, &name, item, next, nosub)?;
             if k + 1 < len {
                 out.push(',');
                 out.push_str(&self.nl);
@@ -1465,6 +1473,7 @@ impl JsonSaver {
 
         if brackets {
             out.push_str(&self.nl);
+            self.pad(out, level);
             out.push(']');
         }
 
@@ -1707,8 +1716,8 @@ impl JsonSaver {
         } else {
             // _ArrayData_: the row-major values as one row
             let mut row_vals = Vec::with_capacity(n);
-            for c in 0..m.cols {
-                for r in 0..m.rows {
+            for r in 0..m.rows {
+                for c in 0..m.cols {
                     row_vals.push(m.at(r + c * m.rows));
                 }
             }
@@ -1720,8 +1729,8 @@ impl JsonSaver {
             if m.cls == JD_CL_INT64 || m.cls == JD_CL_UINT64 {
                 // the 64-bit integers: the numbers themselves, printed exactly
                 let mut rb = Vec::with_capacity(n);
-                for c in 0..m.cols {
-                    for r in 0..m.rows {
+                for r in 0..m.rows {
+                    for c in 0..m.cols {
                         let at = (r + c * m.rows) * 8;
                         let mut u = 0u64;
                         for i in 0..8 {
@@ -1734,8 +1743,8 @@ impl JsonSaver {
                 row.data = m.data.clone();
                 // the row-major order: rebuild the data row-major
                 let mut rdata = Vec::with_capacity(n * 8);
-                for c in 0..m.cols {
-                    for r in 0..m.rows {
+                for r in 0..m.rows {
+                    for c in 0..m.cols {
                         let at = (r + c * m.rows) * 8;
                         rdata.extend_from_slice(&m.data[at..(at + 8).min(m.data.len())]);
                     }
