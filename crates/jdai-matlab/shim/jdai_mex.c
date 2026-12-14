@@ -52,6 +52,10 @@ extern int jdai_mex_load_json(const uint8_t *input, int64_t input_len,
                               int wantmap, int mmaponly,
                               jd_result *res,
                               char *err_id, int err_idlen, char *err_msg, int err_msglen);
+extern int jdai_mex_load_msgpack(const uint8_t *input, int64_t input_len,
+                                 int jdata_decode, int simplify,
+                                 jd_result *res,
+                                 char *err_id, int err_idlen, char *err_msg, int err_msglen);
 extern int jdai_mex_save(const jd_sval *obj, const char *root, const jd_sopt *opt,
                          int forceroot, int octave,
                          uint8_t **out, int64_t *out_len,
@@ -1073,6 +1077,54 @@ static void do_load(int nlhs, mxArray *plhs[], const mxArray *input, const mxArr
 }
 
 /* ----------------------------------------------------------------------
+ * loadmsgpack
+ * ---------------------------------------------------------------------- */
+
+static void do_load_msgpack(int nlhs, mxArray *plhs[], const mxArray *input, const mxArray *opt)
+{
+    char err_id[JDAI_ERR_ID_LEN], err_msg[JDAI_ERR_MSG_LEN];
+    jd_result res;
+    mat c;
+    int64_t len = 0;
+    int owned;
+    const uint8_t *bytes;
+    int st;
+    int jdata_decode, simplify;
+
+    err_id[0] = err_msg[0] = '\0';
+    memset(&res, 0, sizeof(res));
+
+    /* the gateway's load_msgpack: the options it refuses leave it to loadmsgpack.m */
+    if (opt_num(opt, "UseMap", 0) != 0 || nlhs > 2) {
+        mexErrMsgIdAndTxt("jdai:unsupported", "these options");
+    }
+
+    jdata_decode = (int)opt_num(opt, "JDataDecode", 1);
+    simplify = (int)opt_num(opt, "SimplifyCell", 1);
+
+    bytes = input_bytes(input, &len, &owned);
+    st = jdai_mex_load_msgpack(bytes, len, jdata_decode, simplify, &res,
+                               err_id, (int)sizeof(err_id), err_msg, (int)sizeof(err_msg));
+    if (owned) {
+        mxFree((void *)bytes);
+    }
+    if (st != 0) {
+        raise_error(err_id, err_msg);
+    }
+
+    c.nodes = res.nodes;
+    c.n_nodes = res.n_nodes;
+    c.bytes = res.bytes;
+
+    if (nlhs > 0) {
+        plhs[0] = res.n_nodes > 0 ? mat_node(&c, (int)res.root) : mxCreateDoubleMatrix(0, 0, mxREAL);
+    }
+    if (nlhs > 1) {
+        plhs[1] = mxCreateLogicalScalar(res.needdecode != 0);
+    }
+}
+
+/* ----------------------------------------------------------------------
  * loadjson
  * ---------------------------------------------------------------------- */
 
@@ -1849,6 +1901,16 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
             mexErrMsgIdAndTxt("jdai:usage", "jdai.loadjson(input): no input");
         }
         do_load_json(nlhs, plhs, prhs[1], opt);
+        return;
+    }
+
+    if (strcmp(cmd, "loadmsgpack") == 0) {
+        const mxArray *opt = nrhs > 2 ? prhs[2] : NULL;
+        mxFree(cmd);
+        if (nrhs < 2) {
+            mexErrMsgIdAndTxt("jdai:usage", "jdai.loadmsgpack(input): no input");
+        }
+        do_load_msgpack(nlhs, plhs, prhs[1], opt);
         return;
     }
 

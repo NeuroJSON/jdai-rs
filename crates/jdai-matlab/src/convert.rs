@@ -30,6 +30,9 @@ use std::borrow::Cow;
 pub struct Ctx {
     pub needdecode: bool,
     pub simplify: bool,
+    /// loadmsgpack's rules: an extension a `struct('type', int8, 'data', uint8 row)`,
+    /// an empty object `struct()` (the gateway's `msgpack_`).
+    pub msgpack: bool,
 }
 
 impl Ctx {
@@ -37,6 +40,7 @@ impl Ctx {
         Ctx {
             needdecode: false,
             simplify,
+            msgpack: false,
         }
     }
 }
@@ -117,7 +121,13 @@ pub fn convert(v: &Value, a: &mut Arena, ctx: &mut Ctx, pos: &mut Pos) -> i32 {
         Value::Nd(nd) => ndarray_node(nd, a),
         Value::Array(items) => list_node(items.as_slice(), a, ctx, pos),
         Value::Object(pairs) => object_node(pairs, a, ctx, pos),
-        Value::Ext(e) => extension_node(e, a),
+        Value::Ext(e) => {
+            if ctx.msgpack {
+                ext_msgpack_node(e, a)
+            } else {
+                extension_node(e, a)
+            }
+        }
     }
 }
 
@@ -220,6 +230,48 @@ pub(crate) fn extension_node(e: &jdai::value::Extension, a: &mut Arena) -> i32 {
         }
         _ => panic!("jdai:unsupported|extension values other than complex numbers"),
     }
+}
+
+/// A MessagePack extension as loadmsgpack.m builds it (the gateway's `msgpack_` Ext
+/// case): `struct('type', int8, 'data', uint8 row)` — the type the signed marker byte,
+/// the data the payload bytes (a `1x0` uint8 when there are none).
+fn ext_msgpack_node(e: &jdai::value::Extension, a: &mut Arena) -> i32 {
+    // the type: the marker byte reinterpreted as a signed int8
+    let t = e.type_id as i64 as i8 as i64;
+    let type_node = a.scalar(crate::node::JD_CL_INT8, t, 0.0);
+
+    // the data: the payload as a uint8 row (1x0 when empty)
+    let (off, len) = a.add_bytes(&e.bytes);
+    let dims_off = a.add_u32s(&[1, e.bytes.len() as u32]);
+    let data_node = a.push(Node {
+        kind: JD_NDARRAY,
+        cls: crate::node::JD_CL_UINT8,
+        off,
+        len,
+        dims_off,
+        ndims: 2,
+        ..Default::default()
+    });
+
+    // the two field names, then the struct over the two children
+    let fields_off = {
+        let off = a.bytes.len() as i32;
+        for n in [&b"type"[..], &b"data"[..]] {
+            a.bytes.extend_from_slice(&(n.len() as u32).to_le_bytes());
+            a.bytes.extend_from_slice(n);
+        }
+        off
+    };
+    let first = a.add_i32s(&[type_node, data_node]);
+
+    a.push(Node {
+        kind: JD_STRUCT,
+        first,
+        count: 2,
+        fields_off,
+        nfields: 2,
+        ..Default::default()
+    })
 }
 
 /// A list (the gateway's `list`): items converted, then joined by loadbj's rule when
@@ -477,6 +529,17 @@ fn object_node(pairs: &[(Key, Value)], a: &mut Arena, ctx: &mut Ctx, pos: &mut P
     }
 
     if pairs.is_empty() {
+        if ctx.msgpack {
+            // loadmsgpack: an empty object is struct() (loadbj's is [])
+            return a.push(Node {
+                kind: JD_STRUCT,
+                first: 0,
+                count: 0,
+                fields_off: 0,
+                nfields: 0,
+                ..Default::default()
+            });
+        }
         return a.null();
     }
 

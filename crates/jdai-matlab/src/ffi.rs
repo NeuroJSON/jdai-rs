@@ -529,6 +529,121 @@ pub unsafe extern "C" fn jdai_mex_load_json(
     )
 }
 
+/// Decode MessagePack from `input` into the node tree the shim materialises,
+/// mirroring the gateway's `load_msgpack`: one or more documents (several become
+/// a cell), the JData arrays decoded natively (the JDataDecode option, on by
+/// default), and the msgpack conversion rules — an extension a
+/// `struct('type', int8, 'data', uint8 row)`, an empty object `struct()`.
+/// `simplify` is the SimplifyCell option (on by default). `0` on success; on
+/// failure the error id and message go into the caller's buffers.
+///
+/// # Safety
+/// `input` is readable for `input_len` bytes (or null when `input_len` is 0);
+/// `res` is a writable [`JdResult`]; `err_id` and `err_msg` are each either null
+/// or a writable buffer of `err_idlen` / `err_msglen` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_mex_load_msgpack(
+    input: *const u8,
+    input_len: i64,
+    jdata_decode: c_int,
+    simplify: c_int,
+    res: *mut JdResult,
+    err_id: *mut c_char,
+    err_idlen: c_int,
+    err_msg: *mut c_char,
+    err_msglen: c_int,
+) -> c_int {
+    // SAFETY: the caller guarantees `input` is readable for `input_len` bytes.
+    let bytes: &[u8] = if input.is_null() || input_len <= 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(input, input_len as usize) }
+    };
+
+    guarded(
+        || {
+            let ro = jdai::bjdata::ReadOptions::default();
+
+            // the documents: concatenated MessagePack values, as jsonlab writes them
+            let mut docs: Vec<jdai::value::Value> = Vec::new();
+            let mut at = 0usize;
+            while at < bytes.len() {
+                let (v, next) =
+                    jdai::msgpack::parse_at(&bytes[at..], &ro).map_err(|e| e.to_string())?;
+                docs.push(v);
+                at += next;
+            }
+
+            let mut arena = crate::node::Arena::new();
+            let mut needdecode = false;
+            let root;
+
+            if docs.is_empty() {
+                root = arena.null();
+            } else if docs.len() == 1 {
+                let (v, nd, decoded) = crate::jdata::decode_tree(&docs[0], jdata_decode != 0)?;
+                needdecode = nd;
+                let mut ctx = crate::convert::Ctx::new(simplify != 0);
+                ctx.msgpack = true;
+                let mut pos = crate::convert::Pos::new(Vec::new(), &decoded);
+                root = crate::convert::convert(&v, &mut arena, &mut ctx, &mut pos);
+                needdecode |= ctx.needdecode;
+            } else {
+                // several documents: a cell of the converted ones
+                let mut roots: Vec<i32> = Vec::with_capacity(docs.len());
+                for d in &docs {
+                    let (v, nd, decoded) = crate::jdata::decode_tree(d, jdata_decode != 0)?;
+                    needdecode |= nd;
+                    let mut ctx = crate::convert::Ctx::new(simplify != 0);
+                    ctx.msgpack = true;
+                    let mut pos = crate::convert::Pos::new(Vec::new(), &decoded);
+                    let idx = crate::convert::convert(&v, &mut arena, &mut ctx, &mut pos);
+                    needdecode |= ctx.needdecode;
+                    roots.push(idx);
+                }
+                let first = arena.add_i32s(&roots);
+                root = arena.push(crate::node::Node {
+                    kind: crate::node::JD_CELL,
+                    first,
+                    count: roots.len() as i32,
+                    ..Default::default()
+                });
+            }
+
+            OUT.with(|o| {
+                *o.borrow_mut() = Some(Box::new(LoadOut {
+                    arena,
+                    needdecode,
+                    mmap: -1,
+                }));
+            });
+
+            if res.is_null() {
+                return Ok(0);
+            }
+            // SAFETY: `res` is a writable JdResult per the contract; the pointers come
+            // from this thread's OUT, which keeps the arena alive until the next load.
+            let r = unsafe { &mut *res };
+            OUT.with(|o| {
+                let b = o.borrow();
+                let out = b.as_ref().unwrap();
+                r.nodes = out.arena.nodes.as_ptr();
+                r.n_nodes = out.arena.nodes.len() as i64;
+                r.root = root as i64;
+                r.bytes = out.arena.bytes.as_ptr();
+                r.n_bytes = out.arena.bytes.len() as i64;
+                r.needdecode = out.needdecode as i32;
+                r.mmap = out.mmap;
+            });
+            Ok(0)
+        },
+        err_id,
+        err_idlen,
+        err_msg,
+        err_msglen,
+    )
+}
+
 /// savebj: the BJData bytes of the value `obj` (the tree the shim described)
 /// under the root `root` (null or empty for none), with the options `opt` and
 /// `forceroot` (ForceRootName). The bytes come back malloc'd in `*out` with
