@@ -49,10 +49,15 @@ fn guarded<F>(
     err_msglen: c_int,
 ) -> c_int
 where
-    F: FnOnce() -> c_int,
+    F: FnOnce() -> std::result::Result<c_int, String>,
 {
     match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(status) => status,
+        Ok(Ok(status)) => status,
+        Ok(Err(msg)) => {
+            write_cstr("jdai:error", err_id, err_idlen);
+            write_cstr(&msg, err_msg, err_msglen);
+            -1
+        }
         Err(p) => {
             let msg = if let Some(s) = p.downcast_ref::<&str>() {
                 (*s).to_string()
@@ -61,7 +66,14 @@ where
             } else {
                 "a panic inside jdai".to_string()
             };
-            write_cstr("jdai:panic", err_id, err_idlen);
+            // a panic whose message is "id|msg" raises that id (the gateway's
+            // Unsupported: jsonlab's .m code takes the input over); any other panic
+            // raises jdai:panic
+            let (id, msg) = match msg.split_once('|') {
+                Some((id, msg)) if id.starts_with("jdai:") => (id.to_string(), msg.to_string()),
+                _ => ("jdai:panic".to_string(), msg),
+            };
+            write_cstr(&id, err_id, err_idlen);
             write_cstr(&msg, err_msg, err_msglen);
             -1
         }
@@ -86,7 +98,7 @@ pub unsafe extern "C" fn jdai_mex_version(
     guarded(
         || {
             write_cstr(jdai::api::version(), out, outlen);
-            0
+            Ok(0)
         },
         err_id,
         err_idlen,
@@ -114,7 +126,7 @@ pub unsafe extern "C" fn jdai_mex_threads(
                 // SAFETY: `out` is a writable `int` per the contract above.
                 unsafe { *out = n as c_int };
             }
-            0
+            Ok(0)
         },
         err_id,
         err_idlen,
@@ -140,7 +152,122 @@ pub unsafe extern "C" fn jdai_mex_set_threads(
     guarded(
         || {
             jdai_codecs::parallel::set_threads(n);
-            0
+            Ok(0)
+        },
+        err_id,
+        err_idlen,
+        err_msg,
+        err_msglen,
+    )
+}
+
+// ----------------------------------------------------------------------
+// loadbj / loadubjson
+// ----------------------------------------------------------------------
+
+use std::cell::RefCell;
+
+/// The node tree a `jdai_mex_load` produced and the `needdecode` flag, kept on this
+/// thread so the tree outlives the call: the shim materialises it into mxArrays before
+/// it makes another jdai call, and the next load replaces it.
+struct LoadOut {
+    arena: crate::node::Arena,
+    needdecode: bool,
+}
+
+thread_local! {
+    static OUT: RefCell<Option<Box<LoadOut>>> = const { RefCell::new(None) };
+}
+
+/// The node tree for the shim to materialise — mirrors `jd_result` in `jdai_node.h`.
+/// The pointers are into this thread's [`OUT`] and stay valid until the next load;
+/// `root` is the index of the tree's root node (the conversion pushes children before
+/// their parents, so it is not 0).
+#[repr(C)]
+pub struct JdResult {
+    pub nodes: *const crate::node::Node,
+    pub n_nodes: i64,
+    pub root: i64,
+    pub bytes: *const u8,
+    pub n_bytes: i64,
+    pub needdecode: i32,
+}
+
+/// Decode BJData (`ubjson` 0) or UBJSON (`ubjson` 1) from `input` into the node tree
+/// the shim materialises, mirroring the gateway's `load_binary`. `jdata_decode` decodes
+/// the annotated arrays natively (the gateway's JDataDecode option, on by default);
+/// `simplify` is the SimplifyCell option (on by default). `0` on success; on failure
+/// the error id and message go into the caller's buffers.
+///
+/// # Safety
+/// `input` is readable for `input_len` bytes (or null when `input_len` is 0); `res` is
+/// a writable [`JdResult`]; `err_id` and `err_msg` are each either null or a writable
+/// buffer of `err_idlen` / `err_msglen` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_mex_load(
+    input: *const u8,
+    input_len: i64,
+    ubjson: c_int,
+    jdata_decode: c_int,
+    simplify: c_int,
+    res: *mut JdResult,
+    err_id: *mut c_char,
+    err_idlen: c_int,
+    err_msg: *mut c_char,
+    err_msglen: c_int,
+) -> c_int {
+    // SAFETY: the caller guarantees `input` is readable for `input_len` bytes.
+    let bytes: &[u8] = if input.is_null() || input_len <= 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(input, input_len as usize) }
+    };
+
+    guarded(
+        || {
+            let ro = jdai::bjdata::ReadOptions {
+                ubjson: ubjson != 0,
+                soa_columns: true,
+                soa_marker: true,
+                ..Default::default()
+            };
+            let v = jdai::bjdata::parse(bytes, &ro).map_err(|e| e.to_string())?;
+
+            // the annotated arrays decoded natively before the tree is built, as the
+            // gateway decodes them (column-major); a refused annotation keeps its
+            // place and sets needdecode
+            let (v, mut needdecode, decoded) = crate::jdata::decode_tree(&v, jdata_decode != 0)?;
+
+            let mut ctx = crate::convert::Ctx::new(simplify != 0);
+            let mut arena = crate::node::Arena::new();
+            let mut pos = crate::convert::Pos {
+                path: Vec::new(),
+                decoded: &decoded,
+            };
+            let root = crate::convert::convert(&v, &mut arena, &mut ctx, &mut pos);
+            needdecode |= ctx.needdecode;
+
+            OUT.with(|o| {
+                *o.borrow_mut() = Some(Box::new(LoadOut { arena, needdecode }));
+            });
+
+            if res.is_null() {
+                return Ok(0);
+            }
+            // SAFETY: `res` is a writable JdResult per the contract; the pointers come
+            // from this thread's OUT, which keeps the arena alive until the next load.
+            let r = unsafe { &mut *res };
+            OUT.with(|o| {
+                let b = o.borrow();
+                let out = b.as_ref().unwrap();
+                r.nodes = out.arena.nodes.as_ptr();
+                r.n_nodes = out.arena.nodes.len() as i64;
+                r.root = root as i64;
+                r.bytes = out.arena.bytes.as_ptr();
+                r.n_bytes = out.arena.bytes.len() as i64;
+                r.needdecode = out.needdecode as i32;
+            });
+            Ok(0)
         },
         err_id,
         err_idlen,
