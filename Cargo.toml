@@ -9,6 +9,7 @@ members = [
     "crates/jdai-ffi",
     "crates/jdai-python",
     "crates/jdai-wasm",
+    "crates/jdai-matlab",
 ]
 # the vendored LZMA encoder is a patched dependency ([patch.crates-io] below),
 # not a member: kept out of the workspace so its own tests can run on their own

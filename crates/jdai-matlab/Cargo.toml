@@ -1,0 +1,18 @@
+[package]
+name = "jdai-matlab"
+description = "jdai's MATLAB/Octave MEX binding: a Rust staticlib behind a small C shim compiled against the host's own mex.h, the port of jdi's bindings/matlab/jdai_mex.cpp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "jdai_matlab"
+# the C shim (shim/jdai_mex.c) is compiled by mex/mkoctfile against the host's
+# mex.h and linked with this static library; the rlib is for `cargo test`
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+jdai = { path = "../jdai", version = "0.1.0" }
+jdai-codecs = { path = "../jdai-codecs", version = "0.1.0" }
