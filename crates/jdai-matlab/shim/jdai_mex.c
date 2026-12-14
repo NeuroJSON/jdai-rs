@@ -60,6 +60,10 @@ extern int jdai_mex_save(const jd_sval *obj, const char *root, const jd_sopt *op
                          int forceroot, int octave,
                          uint8_t **out, int64_t *out_len,
                          char *err_id, int err_idlen, char *err_msg, int err_msglen);
+extern int jdai_mex_zip(const uint8_t *input, int64_t input_len, const char *method,
+                        int level, int unzip,
+                        uint8_t **out, int64_t *out_len,
+                        char *err_id, int err_idlen, char *err_msg, int err_msglen);
 
 #define JDAI_ERR_ID_LEN 64
 #define JDAI_ERR_MSG_LEN 1024
@@ -1824,6 +1828,62 @@ static void do_save_json(int nlhs, mxArray *plhs[], const mxArray *rootin,
     free(out);
 }
 
+/* ----------------------------------------------------------------------
+ * zip / unzip
+ * ---------------------------------------------------------------------- */
+
+/* the bytes of a real, full numeric, logical or char array, compressed or
+ * decompressed with a zmat method (the gateway's zip/unzip, which jsonlab's
+ * zlibencode/zlibdecode and gzipencode/gzipdecode reach before ZMat) */
+static void do_zip(int nlhs, mxArray *plhs[], const mxArray *in,
+                   const mxArray *method_in, const mxArray *level_in, int unzip)
+{
+    char err_id[JDAI_ERR_ID_LEN], err_msg[JDAI_ERR_MSG_LEN];
+    uint8_t *out = NULL;
+    int64_t out_len = 0;
+    char *method;
+    int64_t n;
+    const uint8_t *p;
+    int level = 0;
+    int st;
+
+    err_id[0] = err_msg[0] = '\0';
+
+    if (mxIsComplex(in) || mxIsSparse(in) ||
+            !(mxIsNumeric(in) || mxIsLogical(in) || mxIsChar(in))) {
+        mexErrMsgIdAndTxt("jdai:usage",
+                          "jdai.%s: input must be a real, full numeric, logical or char array",
+                          unzip ? "unzip" : "zip");
+    }
+
+    method = mxArrayToString(method_in);
+    n = (int64_t)mxGetNumberOfElements(in) * (int64_t)mxGetElementSize(in);
+    p = (const uint8_t *)mxGetData(in);
+
+    if (level_in) {
+        level = (int)mxGetScalar(level_in);
+    }
+
+    st = jdai_mex_zip(p, n, method, level, unzip, &out, &out_len,
+                      err_id, (int)sizeof(err_id), err_msg, (int)sizeof(err_msg));
+    mxFree(method);
+
+    if (st != 0) {
+        raise_error(err_id, err_msg);
+    }
+
+    if (nlhs > 0) {
+        mxArray *a = mxCreateNumericMatrix(1, (mwSize)out_len, mxUINT8_CLASS, mxREAL);
+
+        if (a && out_len > 0) {
+            memcpy(mxGetData(a), out, (size_t)out_len);
+        }
+        plhs[0] = a;
+    }
+
+    free(out);
+}
+
 /* ---------------------------------------------------------------------- */
 
 void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
@@ -1933,6 +1993,19 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
             mexErrMsgIdAndTxt("jdai:usage", "jdai.savejson(rootname, obj, opt)");
         }
         do_save_json(nlhs, plhs, prhs[1], prhs[2], opt);
+        return;
+    }
+
+    if (strcmp(cmd, "zip") == 0 || strcmp(cmd, "unzip") == 0) {
+        const int unzip = strcmp(cmd, "unzip") == 0;
+        const mxArray *method_in = nrhs > 2 ? prhs[2] : NULL;
+        const mxArray *level_in = nrhs > 3 ? prhs[3] : NULL;
+        mxFree(cmd);
+        if (nrhs < 3 || !mxIsChar(method_in)) {
+            mexErrMsgIdAndTxt("jdai:usage", "jdai_mex('%s', bytes, method[, level])",
+                              unzip ? "unzip" : "zip");
+        }
+        do_zip(nlhs, plhs, prhs[1], method_in, level_in, unzip);
         return;
     }
 

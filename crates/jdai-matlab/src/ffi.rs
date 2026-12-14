@@ -801,6 +801,84 @@ pub unsafe extern "C" fn jdai_mex_save_json(
     )
 }
 
+/// zip / unzip: the bytes of `input` compressed or decompressed with the zmat
+/// `method` ('zlib', 'gzip', 'zstd', ...), as the gateway's zip/unzip do --
+/// jsonlab's zlibencode/zlibdecode and gzipencode/gzipdecode reach them before
+/// ZMat. `level` is the compression level (0: the method's default) and `unzip`
+/// picks the direction. The bytes come back malloc'd in `*out` with their length
+/// in `*out_len` (the system allocator, as the staticlib uses it); the shim
+/// copies them into the mxArray and frees `*out` with free(). `0` on success; a
+/// refused method or value raises `jdai:unsupported`, any other failure
+/// `jdai:error`.
+///
+/// # Safety
+/// `input` is readable for `input_len` bytes (or null when `input_len` is 0),
+/// `method` is a NUL-terminated C string, and `out`/`out_len` are writable;
+/// `err_id` and `err_msg` are each either null or a writable buffer of
+/// `err_idlen` / `err_msglen` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_mex_zip(
+    input: *const u8,
+    input_len: i64,
+    method: *const c_char,
+    level: c_int,
+    unzip: c_int,
+    out: *mut *mut u8,
+    out_len: *mut i64,
+    err_id: *mut c_char,
+    err_idlen: c_int,
+    err_msg: *mut c_char,
+    err_msglen: c_int,
+) -> c_int {
+    guarded(
+        || {
+            if method.is_null() || out.is_null() || out_len.is_null() {
+                return Err("a missing zip input".to_string());
+            }
+            // SAFETY: `method` is a NUL-terminated C string per the contract
+            let method = unsafe { std::ffi::CStr::from_ptr(method) }
+                .to_string_lossy()
+                .into_owned();
+            let data: &[u8] = if input.is_null() || input_len <= 0 {
+                &[]
+            } else {
+                // SAFETY: `input` is readable for `input_len` bytes per the contract
+                unsafe { std::slice::from_raw_parts(input, input_len as usize) }
+            };
+
+            let o = jdai_codecs::zmat::Options::default();
+            let z = if unzip != 0 {
+                jdai_codecs::zmat::decompress(&method, data, &o).map_err(|e| e.to_string())?
+            } else {
+                jdai_codecs::zmat::compress(&method, data, level, &o).map_err(|e| e.to_string())?
+            };
+
+            let n = z.len();
+            let layout = match std::alloc::Layout::from_size_align(n.max(1), 1) {
+                Ok(l) => l,
+                Err(_) => panic!("jdai:error|a too large zip"),
+            };
+            // SAFETY: the layout is non-zero sized; the allocation is handed to the
+            // shim, which frees it with free()
+            let p = std::alloc::alloc(layout);
+            if p.is_null() {
+                panic!("jdai:error|out of memory");
+            }
+            std::ptr::copy_nonoverlapping(z.as_ptr(), p, n);
+            // SAFETY: `out` and `out_len` are writable per the contract
+            unsafe {
+                *out = p;
+                *out_len = n as i64;
+            }
+            Ok(0)
+        },
+        err_id,
+        err_idlen,
+        err_msg,
+        err_msglen,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
