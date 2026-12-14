@@ -173,6 +173,8 @@ use std::cell::RefCell;
 struct LoadOut {
     arena: crate::node::Arena,
     needdecode: bool,
+    /// the JSON-Mmap table's root node index, or -1 when no table was asked for
+    mmap: i64,
 }
 
 thread_local! {
@@ -191,6 +193,9 @@ pub struct JdResult {
     pub bytes: *const u8,
     pub n_bytes: i64,
     pub needdecode: i32,
+    /// the JSON-Mmap table's root node index, or -1 when no table was asked for
+    /// (MmapOnly or a third output)
+    pub mmap: i64,
 }
 
 /// Decode BJData (`ubjson` 0) or UBJSON (`ubjson` 1) from `input` into the node tree
@@ -210,6 +215,9 @@ pub unsafe extern "C" fn jdai_mex_load(
     ubjson: c_int,
     jdata_decode: c_int,
     simplify: c_int,
+    wantmap: c_int,
+    mmaponly: c_int,
+    octave: c_int,
     res: *mut JdResult,
     err_id: *mut c_char,
     err_idlen: c_int,
@@ -231,24 +239,49 @@ pub unsafe extern "C" fn jdai_mex_load(
                 soa_marker: true,
                 ..Default::default()
             };
-            let v = jdai::bjdata::parse(bytes, &ro).map_err(|e| e.to_string())?;
-
-            // the annotated arrays decoded natively before the tree is built, as the
-            // gateway decodes them (column-major); a refused annotation keeps its
-            // place and sets needdecode
-            let (v, mut needdecode, decoded) = crate::jdata::decode_tree(&v, jdata_decode != 0)?;
-
-            let mut ctx = crate::convert::Ctx::new(simplify != 0);
-            let mut arena = crate::node::Arena::new();
-            let mut pos = crate::convert::Pos {
-                path: Vec::new(),
-                decoded: &decoded,
+            let wantmap = wantmap != 0;
+            let mmaponly = mmaponly != 0;
+            let mut table = jdai::mmap::MmapTable::default();
+            let v = if wantmap {
+                jdai::bjdata::parse_scanned(bytes, &ro, &mut table).map_err(|e| e.to_string())?
+            } else {
+                jdai::bjdata::parse(bytes, &ro).map_err(|e| e.to_string())?
             };
-            let root = crate::convert::convert(&v, &mut arena, &mut ctx, &mut pos);
-            needdecode |= ctx.needdecode;
+
+            let mut arena = crate::node::Arena::new();
+            let m = crate::jsonconv::Mode::new(simplify != 0, simplify != 0, 1, octave != 0);
+            let mut mmap = -1i64;
+
+            if wantmap {
+                // loadbj lists the roots that are containers, with their subtrees
+                let es = crate::mmap::bj_entries(&table, bytes);
+                mmap = crate::mmap::table_node(&es, &mut arena, &m) as i64;
+            }
+
+            let mut needdecode = false;
+            let root;
+
+            if mmaponly {
+                // MmapOnly: the table alone — the gateway returns before converting
+                root = mmap.max(0) as i32;
+            } else {
+                // the annotated arrays decoded natively before the tree is built, as
+                // the gateway decodes them (column-major); a refused annotation keeps
+                // its place and sets needdecode
+                let (v, nd, decoded) = crate::jdata::decode_tree(&v, jdata_decode != 0)?;
+                needdecode = nd;
+                let mut ctx = crate::convert::Ctx::new(simplify != 0);
+                let mut pos = crate::convert::Pos::new(Vec::new(), &decoded);
+                root = crate::convert::convert(&v, &mut arena, &mut ctx, &mut pos);
+                needdecode |= ctx.needdecode;
+            }
 
             OUT.with(|o| {
-                *o.borrow_mut() = Some(Box::new(LoadOut { arena, needdecode }));
+                *o.borrow_mut() = Some(Box::new(LoadOut {
+                    arena,
+                    needdecode,
+                    mmap,
+                }));
             });
 
             if res.is_null() {
@@ -266,6 +299,226 @@ pub unsafe extern "C" fn jdai_mex_load(
                 r.bytes = out.arena.bytes.as_ptr();
                 r.n_bytes = out.arena.bytes.len() as i64;
                 r.needdecode = out.needdecode as i32;
+                r.mmap = out.mmap;
+            });
+            Ok(0)
+        },
+        err_id,
+        err_idlen,
+        err_msg,
+        err_msglen,
+    )
+}
+
+// ----------------------------------------------------------------------
+// loadjson
+// ----------------------------------------------------------------------
+
+/// Decode JSON text from `input` into the node tree the shim materialises, mirroring
+/// the gateway's `load_json`: the outer level is one or more objects or arrays (a scalar
+/// root is refused, as the gateway refuses it), each document's JData arrays decoded
+/// natively, and the documents converted in json mode. `0` on success; on failure the
+/// error id and message go into the caller's buffers.
+///
+/// # Safety
+/// As [`jdai_mex_load`].
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn jdai_mex_load_json(
+    input: *const u8,
+    input_len: i64,
+    jdata_decode: c_int,
+    simplify: c_int,
+    simplify_array: c_int,
+    fastarray: c_int,
+    octave: c_int,
+    data_replace: c_int,
+    wantmap: c_int,
+    mmaponly: c_int,
+    res: *mut JdResult,
+    err_id: *mut c_char,
+    err_idlen: c_int,
+    err_msg: *mut c_char,
+    err_msglen: c_int,
+) -> c_int {
+    // SAFETY: the caller guarantees `input` is readable for `input_len` bytes.
+    let bytes: &[u8] = if input.is_null() || input_len <= 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(input, input_len as usize) }
+    };
+
+    guarded(
+        || {
+            let jo = jdai::json::JsonReadOptions {
+                big_integers: true, // loadjson keeps integers above 2^53 as uint64/int64
+                allow_nan: false,
+                ..Default::default()
+            };
+            let wantmap = wantmap != 0;
+            let mmaponly = mmaponly != 0;
+            let mut table = jdai::mmap::MmapTable::default();
+
+            // the documents: the outer level must be an object or an array, as the
+            // gateway requires (a scalar root is refused). With a table wanted the
+            // scan records the locators as it parses
+            let mut docs: Vec<jdai::value::Value> = Vec::new();
+
+            if wantmap {
+                let v = jdai::json::parse_bytes_scanned(bytes, &jo, &mut table)
+                    .map_err(|e| e.to_string())?;
+
+                // the gateway checks every root's first byte; the scan takes a scalar
+                // root in its stride, so the roots it recorded are checked here, and
+                // counted to tell one document from several. A root: a path with no
+                // member/item step (the gateway's find_first_of)
+                let mut nroots = 0usize;
+
+                for e in &table.entries {
+                    if e.path.as_bytes().iter().any(|&c| c == b'.' || c == b'[') {
+                        continue;
+                    }
+                    nroots += 1;
+                    let c = bytes.get((e.start - 1) as usize).copied().unwrap_or(b'{');
+                    if c != b'{' && c != b'[' {
+                        return Err(format!(
+                            "json: the outer level must be an object or an array at byte {}",
+                            e.start
+                        ));
+                    }
+                }
+
+                // several documents come back as one list; one document is itself
+                docs = if nroots > 1 {
+                    match v {
+                        jdai::value::Value::Array(items) => (*items).clone(),
+                        other => vec![other],
+                    }
+                } else {
+                    vec![v]
+                };
+            } else {
+                let mut at = 0usize;
+                while at < bytes.len() && matches!(bytes[at], b' ' | b'\t' | b'\n' | b'\r') {
+                    at += 1;
+                }
+                while at < bytes.len() {
+                    if bytes[at] != b'{' && bytes[at] != b'[' {
+                        return Err(format!(
+                            "json: the outer level must be an object or an array at byte {}",
+                            at + 1
+                        ));
+                    }
+                    let (v, next) = jdai::json::parse_one_at(bytes, bytes.len(), at, &jo)
+                        .map_err(|e| e.to_string())?;
+                    docs.push(v);
+                    at = next;
+                    while at < bytes.len() && matches!(bytes[at], b' ' | b'\t' | b'\n' | b'\r') {
+                        at += 1;
+                    }
+                }
+            }
+
+            // values and chunks moved by in-place updates (JData _DataReplace_ stubs)
+            // put back, as the gateway does for three or more documents
+            if docs.len() >= 3 && data_replace != 0 {
+                let mut rv = jdai::value::Value::list(docs.clone());
+                if jdai::replace::jdata_replace(&mut rv).unwrap_or(false) {
+                    if let jdai::value::Value::Array(items) = rv {
+                        docs = (*items).clone();
+                    }
+                }
+            }
+
+            let m = crate::jsonconv::Mode::new(
+                simplify != 0,
+                simplify_array != 0,
+                fastarray,
+                octave != 0,
+            );
+
+            let mut arena = crate::node::Arena::new();
+            let mut mmap = -1i64;
+
+            if wantmap {
+                // what loadjson lists: the roots, then the entries of the subtrees
+                // it does not read as one block (the gateway's mmap_keep)
+                let es = crate::mmap::json_keep(&docs, &table, &m);
+                mmap = crate::mmap::table_node(&es, &mut arena, &m) as i64;
+            }
+
+            let mut needdecode = false;
+            let root;
+
+            if mmaponly {
+                // MmapOnly: the table alone — the gateway returns before converting
+                root = mmap.max(0) as i32;
+            } else if docs.is_empty() {
+                root = arena.null();
+            } else if docs.len() == 1 {
+                // the tree stays as it parsed: the gateway decodes into a side map and
+                // checks it while converting, so loadjson's list scan still sees the
+                // annotation objects
+                let (v, d) = crate::jdata::decode_tree_keep(&docs[0], jdata_decode != 0)?;
+                needdecode = d.needdecode;
+                let mut ctx = crate::convert::Ctx::new(simplify != 0);
+                let mut pos = crate::convert::Pos {
+                    path: Vec::new(),
+                    decoded: &d.paths,
+                    dmap: &d.map,
+                };
+                root = crate::jsonconv::convert_json(&v, &mut arena, &mut ctx, &mut pos, &m, 0);
+                needdecode |= ctx.needdecode;
+            } else {
+                // several documents: a cell of the converted ones
+                let mut roots: Vec<i32> = Vec::with_capacity(docs.len());
+                for d in &docs {
+                    let (v, dec) = crate::jdata::decode_tree_keep(d, jdata_decode != 0)?;
+                    needdecode |= dec.needdecode;
+                    let mut ctx = crate::convert::Ctx::new(simplify != 0);
+                    let mut pos = crate::convert::Pos {
+                        path: Vec::new(),
+                        decoded: &dec.paths,
+                        dmap: &dec.map,
+                    };
+                    let idx =
+                        crate::jsonconv::convert_json(&v, &mut arena, &mut ctx, &mut pos, &m, 0);
+                    needdecode |= ctx.needdecode;
+                    roots.push(idx);
+                }
+                let first = arena.add_i32s(&roots);
+                root = arena.push(crate::node::Node {
+                    kind: crate::node::JD_CELL,
+                    first,
+                    count: roots.len() as i32,
+                    ..Default::default()
+                });
+            }
+
+            OUT.with(|o| {
+                *o.borrow_mut() = Some(Box::new(LoadOut {
+                    arena,
+                    needdecode,
+                    mmap,
+                }));
+            });
+
+            if res.is_null() {
+                return Ok(0);
+            }
+            // SAFETY: `res` is a writable JdResult per the contract; the pointers come
+            // from this thread's OUT, which keeps the arena alive until the next load.
+            let r = unsafe { &mut *res };
+            OUT.with(|o| {
+                let b = o.borrow();
+                let out = b.as_ref().unwrap();
+                r.nodes = out.arena.nodes.as_ptr();
+                r.n_nodes = out.arena.nodes.len() as i64;
+                r.root = root as i64;
+                r.bytes = out.arena.bytes.as_ptr();
+                r.n_bytes = out.arena.bytes.len() as i64;
+                r.needdecode = out.needdecode as i32;
+                r.mmap = out.mmap;
             });
             Ok(0)
         },

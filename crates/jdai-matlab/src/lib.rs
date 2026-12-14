@@ -33,4 +33,6 @@
 mod convert;
 pub mod ffi;
 mod jdata;
+mod jsonconv;
+mod mmap;
 mod node;

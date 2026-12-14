@@ -29,6 +29,15 @@ pub const JD_SOA_CELL: i32 = 7;
 /// the record dims (uint64 each) and `ndims` their number; `complex` says whether an
 /// N-D permutation follows at `off`/`len` (uint64 column-major positions).
 pub const JD_SOA: i32 = 8;
+/// A char array whose codes are the u32 at `off + 4*k` (loadjson's eval'd text: code
+/// points above a byte, as MATLAB's chars are); `len` is the number of codes. A JD_TEXT
+/// with `count` 1 and no codes is a 0x0 char array (the eval'd `''`).
+pub const JD_TEXT: i32 = 9;
+/// An N-D struct array (loadjson's struct join): `fields_off`/`nfields` the names,
+/// `dims_off`/`ndims` the dimensions (uint32 each), `first`/`count` a byte-arena range
+/// of the elements' field-value node indices (i32 each, `nfields` per element, in
+/// column-major element order).
+pub const JD_STRUCTARRAY: i32 = 10;
 
 /// The MATLAB class a scalar / N-D array node holds (mirrors `jd_node.h`).
 pub const JD_CL_DOUBLE: i32 = 0;
@@ -202,6 +211,43 @@ impl Arena {
     pub fn chars_of_size(&mut self, _n: i32) -> i32 {
         self.push(Node {
             kind: JD_CHARS,
+            off: 0,
+            len: 0,
+            count: 1,
+            ..Default::default()
+        })
+    }
+
+    /// A char array whose codes are `cps` (loadjson's eval'd text: code points, as
+    /// MATLAB's chars are). An empty `cps` gives a 0 x 0 char array (the eval'd `''`).
+    pub fn text_codes(&mut self, cps: &[u32]) -> i32 {
+        let off = self.add_u32s(cps);
+        self.push(Node {
+            kind: JD_TEXT,
+            off,
+            len: cps.len() as i32,
+            count: i32::from(cps.is_empty()),
+            ..Default::default()
+        })
+    }
+
+    /// A 0 x 0 cell array (loadjson's eval'd empty list, cell2mat's empty result): a
+    /// JD_CELL with `count` 0 and `ndims` 1.
+    pub fn cell0x0(&mut self) -> i32 {
+        let first = self.add_i32s(&[]);
+        self.push(Node {
+            kind: JD_CELL,
+            first,
+            count: 0,
+            ndims: 1,
+            ..Default::default()
+        })
+    }
+
+    /// A 0 x 0 char array (the eval'd `''`).
+    pub fn char0x0(&mut self) -> i32 {
+        self.push(Node {
+            kind: JD_TEXT,
             off: 0,
             len: 0,
             count: 1,

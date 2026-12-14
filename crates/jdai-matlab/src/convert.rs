@@ -44,21 +44,47 @@ impl Ctx {
 /// The tree position the conversion is at, and the paths the JData decoder decoded:
 /// the gateway's `list` classifies an item by the value it parsed (`is_object`), not by
 /// what the decode left, so a decoded annotation still counts as a struct there.
+/// `dmap` holds the decoded values by path (the gateway's `decoded` map): loadjson's
+/// conversion checks it before converting a node, as the gateway's `object` does.
 pub struct Pos<'a> {
     pub path: Vec<u32>,
     pub decoded: &'a [Vec<u32>],
+    pub dmap: &'a std::collections::HashMap<Vec<u32>, jdai::value::Value>,
 }
 
-impl Pos<'_> {
+static EMPTY_DECODED: std::sync::OnceLock<std::collections::HashMap<Vec<u32>, jdai::value::Value>> =
+    std::sync::OnceLock::new();
+
+fn empty_decoded() -> &'static std::collections::HashMap<Vec<u32>, jdai::value::Value> {
+    EMPTY_DECODED.get_or_init(std::collections::HashMap::new)
+}
+
+impl<'a> Pos<'a> {
+    /// A position with no decoded-value map (loadbj: the tree comes rewritten).
+    pub(crate) fn new(path: Vec<u32>, decoded: &'a [Vec<u32>]) -> Pos<'a> {
+        Pos {
+            path,
+            decoded,
+            dmap: empty_decoded(),
+        }
+    }
+
     /// Whether the node at the current path was a decoded annotation.
-    fn decoded_here(&self) -> bool {
+    pub(crate) fn decoded_here(&self) -> bool {
         self.decoded.contains(&self.path)
+    }
+
+    /// The value the decoder left at the current path, when it decoded an annotation there.
+    /// The result outlives the borrow of `self`: it comes from the map, not the position.
+    pub(crate) fn decoded_value(&self) -> Option<&'a jdai::value::Value> {
+        let dmap: &'a std::collections::HashMap<Vec<u32>, jdai::value::Value> = self.dmap;
+        dmap.get(&self.path)
     }
 }
 
 /// The MATLAB class of a `DType` as loadbj reads it (the gateway's `class_of`): half is
 /// a single (loadbj has no half class), bool a logical, char and byte uint8.
-fn class_of(t: DType) -> i32 {
+pub(crate) fn class_of(t: DType) -> i32 {
     match t {
         DType::Int8 => crate::node::JD_CL_INT8,
         DType::UInt8 => crate::node::JD_CL_UINT8,
@@ -96,7 +122,7 @@ pub fn convert(v: &Value, a: &mut Arena, ctx: &mut Ctx, pos: &mut Pos) -> i32 {
 }
 
 /// A number as the 1x1 scalar of its type (the gateway's `scalar_of`).
-fn number_node(n: &jdai::value::Number, a: &mut Arena) -> i32 {
+pub(crate) fn number_node(n: &jdai::value::Number, a: &mut Arena) -> i32 {
     let t = n.dtype();
     match t {
         DType::Double => a.scalar(JD_CL_DOUBLE, 0, n.as_f64()),
@@ -109,7 +135,7 @@ fn number_node(n: &jdai::value::Number, a: &mut Arena) -> i32 {
 /// An N-D array as a typed N-D node, its data column-major as MATLAB lays it out (the
 /// gateway's `array_of`): a char dtype a char array, a 1-D array a row, complex values
 /// split into real and imaginary planes.
-fn ndarray_node(nd: &NdArray, a: &mut Arena) -> i32 {
+pub(crate) fn ndarray_node(nd: &NdArray, a: &mut Arena) -> i32 {
     // MATLAB wants column-major; a row-major (or order-free) array is transposed
     let col = if nd.order == Order::ColMajor || nd.order_free() {
         Cow::Borrowed(nd)
@@ -180,7 +206,7 @@ fn ndarray_node(nd: &NdArray, a: &mut Arena) -> i32 {
 /// complex, complex128 (type 9) a double complex. Anything else the gateway refuses —
 /// it raises `jdai:unsupported`, and jsonlab's `.m` code takes the input over — so this
 /// panics with that message and the boundary turns it into the error.
-fn extension_node(e: &jdai::value::Extension, a: &mut Arena) -> i32 {
+pub(crate) fn extension_node(e: &jdai::value::Extension, a: &mut Arena) -> i32 {
     match e.type_id {
         8 if e.bytes.len() == 8 => {
             let re = f32::from_le_bytes(e.bytes[0..4].try_into().unwrap());
@@ -251,11 +277,12 @@ fn list_node(items: &[Value], a: &mut Arena, ctx: &mut Ctx, pos: &mut Pos) -> i3
 /// MATLAB's size of a node's array, without trailing singleton dims beyond 2 (the
 /// gateway's `size_of`). A [] is 0x0, so a list of nulls is never joined (its items'
 /// numel is 0, as the gateway's join refuses empty items).
-fn node_size(a: &Arena, nd: &Node) -> Vec<u32> {
+pub(crate) fn node_size(a: &Arena, nd: &Node) -> Vec<u32> {
     match nd.kind {
         JD_SCALAR => vec![1, 1],
         crate::node::JD_NULL => vec![0, 0],
-        JD_NDARRAY => {
+        crate::node::JD_CHARS | crate::node::JD_TEXT => vec![1, nd.len.max(0) as u32],
+        JD_NDARRAY | crate::node::JD_STRUCTARRAY => {
             let mut d: Vec<u32> = (0..nd.ndims)
                 .map(|k| {
                     let off = (nd.dims_off + 4 * k) as usize;
@@ -273,7 +300,7 @@ fn node_size(a: &Arena, nd: &Node) -> Vec<u32> {
 
 /// The bytes of one element of `cls`, as `to` (the join's class: mixed classes join as
 /// doubles, everything else keeps its own).
-fn scaled(src: &[u8], from: i32, to: i32, es: usize) -> Vec<u8> {
+pub(crate) fn scaled(src: &[u8], from: i32, to: i32, es: usize) -> Vec<u8> {
     if from == to {
         return src.to_vec();
     }
@@ -307,7 +334,7 @@ fn scaled(src: &[u8], from: i32, to: i32, es: usize) -> Vec<u8> {
 
 /// A scalar node's value as `es` bytes of the joined class `to`: floats from `d`,
 /// integers and logicals from `i`.
-fn scalar_elem(nd: &Node, to: i32, es: usize) -> Vec<u8> {
+pub(crate) fn scalar_elem(nd: &Node, to: i32, es: usize) -> Vec<u8> {
     let float = nd.cls == JD_CL_SINGLE || nd.cls == JD_CL_DOUBLE;
     let d = if float { nd.d } else { nd.i as f64 };
 
@@ -321,7 +348,7 @@ fn scalar_elem(nd: &Node, to: i32, es: usize) -> Vec<u8> {
     }
 }
 
-fn class_elem_size(cls: i32) -> usize {
+pub(crate) fn class_elem_size(cls: i32) -> usize {
     match cls {
         JD_CL_SINGLE => 4,
         JD_CL_DOUBLE => 8,
@@ -779,17 +806,11 @@ fn cell_of(col: &Value, e: usize, count: usize, nrec: usize, a: &mut Arena, ctx:
         if let Value::Array(sub) = x {
             // a SoA column's values: the gateway's list classifies them by the value
             // the decode left (an annotation there is no longer an object)
-            let mut subpos = Pos {
-                path: Vec::new(),
-                decoded: &[],
-            };
+            let mut subpos = Pos::new(Vec::new(), &[]);
             return list_node(sub, a, ctx, &mut subpos);
         }
 
-        let mut subpos = Pos {
-            path: Vec::new(),
-            decoded: &[],
-        };
+        let mut subpos = Pos::new(Vec::new(), &[]);
         return convert(x, a, ctx, &mut subpos);
     }
 
@@ -924,7 +945,7 @@ fn soa_array(
 
 /// A decoded sparse array as a MATLAB sparse node (the gateway's `sparse`):
 /// compressed sparse columns, repeated (row, column) pairs adding up.
-fn sparse_node(s: &jdai::jdata::SparseView, a: &mut Arena) -> i32 {
+pub(crate) fn sparse_node(s: &jdai::jdata::SparseView, a: &mut Arena) -> i32 {
     let nnz = s.i.len();
     let mut order: Vec<usize> = (0..nnz).collect();
     order.sort_by(|&x, &y| (s.j[x], s.i[x]).cmp(&(s.j[y], s.i[y])));
@@ -1013,10 +1034,7 @@ mod tests {
         let (v, mut needdecode, decoded) = decode_tree(&v, true).expect("the annotations decode");
         let mut ctx = Ctx::new(true);
         let mut arena = Arena::new();
-        let mut pos = Pos {
-            path: Vec::new(),
-            decoded: &decoded,
-        };
+        let mut pos = Pos::new(Vec::new(), &decoded);
         let root = convert(&v, &mut arena, &mut ctx, &mut pos);
         needdecode |= ctx.needdecode;
         (arena, root, needdecode)

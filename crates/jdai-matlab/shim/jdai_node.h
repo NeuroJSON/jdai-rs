@@ -33,7 +33,9 @@ enum {
                      * [data_off, data_off + data_len) column-major; for a complex array
                      * the imaginary plane is [imag_off, imag_off + data_len) */
     JD_CELL,        /* a cell array: `count` children, their node indices a
-                     * little-endian i32 list in the byte arena at `first` */
+                     * little-endian i32 list in the byte arena at `first`. An empty
+                     * cell is 0x1 (loadbj's []); `ndims` 1 makes it 0x0 (loadjson's
+                     * eval'd empty list, cell2mat's empty) */
     JD_STRUCT,      /* a struct (array): `nfields` field names at `fields_off` in the byte
                      * arena (length-prefixed, in order), and `count` field values, their
                      * node indices the i32 list at `first` */
@@ -44,12 +46,21 @@ enum {
     JD_SOA_CELL,    /* one record's field value of a structure-of-arrays record: `first`
                      * the value node, `count` the record it belongs to, `nfields` the
                      * length of its field path (1 for a top-level field) */
-    JD_SOA          /* a structure-of-arrays record: `count` JD_SOA_CELL nodes, their
+    JD_SOA,         /* a structure-of-arrays record: `count` JD_SOA_CELL nodes, their
                      * indices the i32 list at `first`, `fields_off`/`nfields` the
                      * template's names, `imag_off` the record count, `dims_off`/`ndims`
                      * the record dims (uint64 each); `complex` non-zero when an N-D
                      * permutation follows at `off`/`len` (uint64 column-major positions,
                      * one per record) */
+    JD_TEXT,        /* a char array whose codes are the u32 at `off + 4*k` (loadjson's
+                     * eval'd text: code points above a byte); `len` is the number of
+                     * codes. `count` 1 with no codes is a 0x0 char array (the '' the
+                     * eval'd literal gives) */
+    JD_STRUCTARRAY  /* an N-D struct array (loadjson's struct join): `fields_off`/
+                     * `nfields` the names, `dims_off`/`ndims` the dimensions (uint32
+                     * each), `first`/`count` a byte-arena range of the elements'
+                     * field-value node indices (i32 each, `nfields` per element, in
+                     * column-major element order) */
 };
 
 /* The MATLAB class a JD_SCALAR / JD_NDARRAY node holds — the mx*_CLASS values, which
@@ -109,6 +120,8 @@ typedef struct jd_result {
     const uint8_t *bytes;
     int64_t n_bytes;
     int needdecode; /* non-zero when JData annotations remain for jsonlab's jdatadecode */
+    int64_t mmap;    /* the index of the JSON-Mmap table's root node, or -1 when no
+                      * table was asked for (MmapOnly or a third output) */
 } jd_result;
 
 /* The C ABI the shim calls (defined in the Rust crate's src/ffi.rs). Each returns 0 on
@@ -119,10 +132,13 @@ typedef struct jd_result {
 
 /* loadbj / loadubjson: `input` is the file's or the data's bytes, `ubjson` picks the
  * format (loadubjson), `jdata_decode` decodes the annotated arrays natively (the
- * gateway's JDataDecode option) and `simplify` is SimplifyCell. The decoded tree comes
- * back in `res`; `res->needdecode` says whether annotations remain. */
+ * gateway's JDataDecode option), `simplify` is SimplifyCell, `wantmap` scans the
+ * JSON-Mmap table (a third output), `mmaponly` returns the table alone, and `octave`
+ * picks the text encoding of the table's paths. The decoded tree comes back in
+ * `res`; `res->needdecode` says whether annotations remain. */
 int jdai_mex_load(const uint8_t *input, int64_t input_len, int ubjson,
                   int jdata_decode, int simplify,
+                  int wantmap, int mmaponly, int octave,
                   jd_result *res,
                   char *err_id, int err_idlen, char *err_msg, int err_msglen);
 

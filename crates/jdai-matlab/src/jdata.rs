@@ -14,6 +14,18 @@
 use jdai::value::Value;
 use std::collections::HashMap;
 
+/// The values the JData decoder left, by the path of the annotation node they
+/// decoded (the gateway's `decoded` map).
+pub type DecodedMap = HashMap<Vec<u32>, Value>;
+
+/// What [`decode_tree_keep`] decoded: whether an annotation the decoder refuses
+/// remains (`needdecode`), the paths of the decoded nodes, and their values.
+pub struct Decoded {
+    pub needdecode: bool,
+    pub paths: Vec<Vec<u32>>,
+    pub map: DecodedMap,
+}
+
 /// The keys `plain_annotation` accepts (the gateway's `plain_annotation`).
 const ANNOTATION_KEYS: [&str; 15] = [
     "_ArrayType_",
@@ -96,6 +108,21 @@ pub fn collect_annotated<'a>(
 /// When the native decoder refuses an annotation outright — the gateway raises
 /// `jdai:unsupported` there, and jsonlab's `.m` code takes the input over.
 pub fn decode_tree(v: &Value, jdata_decode: bool) -> Result<(Value, bool, Vec<Vec<u32>>), String> {
+    let (v, d) = decode_tree_keep(v, jdata_decode)?;
+    Ok((rewrite(&v, &mut Vec::new(), &d.map), d.needdecode, d.paths))
+}
+
+/// The tree with its annotated arrays decoded, the tree itself **kept as it was**:
+/// the gateway decodes into a side map and `object` checks it while converting, so
+/// the fast paths (loadjson's list scan) still see the annotation objects. Returns
+/// the tree, whether any annotation the decoder refuses remains (`needdecode`), the
+/// paths of the decoded nodes, and the decoded values by path.
+///
+/// # Errors
+///
+/// When the native decoder refuses an annotation outright — the gateway raises
+/// `jdai:unsupported` there, and jsonlab's `.m` code takes the input over.
+pub fn decode_tree_keep(v: &Value, jdata_decode: bool) -> Result<(Value, Decoded), String> {
     let mut collected: Vec<(Vec<u32>, &Value)> = Vec::new();
 
     if jdata_decode {
@@ -103,7 +130,14 @@ pub fn decode_tree(v: &Value, jdata_decode: bool) -> Result<(Value, bool, Vec<Ve
     }
 
     if collected.is_empty() {
-        return Ok((v.clone(), false, Vec::new()));
+        return Ok((
+            v.clone(),
+            Decoded {
+                needdecode: false,
+                paths: Vec::new(),
+                map: HashMap::new(),
+            },
+        ));
     }
 
     let nodes: Vec<&Value> = collected.iter().map(|(_, n)| *n).collect();
@@ -116,7 +150,7 @@ pub fn decode_tree(v: &Value, jdata_decode: bool) -> Result<(Value, bool, Vec<Ve
     )
     .map_err(|e| format!("an annotation the native decoder refuses: {e}"))?;
 
-    let mut repl: HashMap<Vec<u32>, Value> = HashMap::new();
+    let mut repl: DecodedMap = HashMap::new();
     let mut decoded: Vec<Vec<u32>> = Vec::new();
     let mut needdecode = false;
 
@@ -129,7 +163,14 @@ pub fn decode_tree(v: &Value, jdata_decode: bool) -> Result<(Value, bool, Vec<Ve
         }
     }
 
-    Ok((rewrite(v, &mut Vec::new(), &repl), needdecode, decoded))
+    Ok((
+        v.clone(),
+        Decoded {
+            needdecode,
+            paths: decoded,
+            map: repl,
+        },
+    ))
 }
 
 /// The tree with the nodes at the paths in `repl` replaced by their decoded values;
@@ -172,4 +213,25 @@ fn rewrite(v: &Value, path: &mut Vec<u32>, repl: &HashMap<Vec<u32>, Value>) -> V
 /// sets `needdecode` when an object carries one that is not a decoded annotation.
 pub fn jdata_keyword(k: &[u8]) -> bool {
     (k.len() > 2 && k[0] == b'_' && k[k.len() - 1] == b'_') || k.starts_with(b"x0x5F_")
+}
+
+#[cfg(test)]
+mod dbg_sparse {
+    use jdai::value::Value;
+
+    #[test]
+    fn dbg_sparsecol() {
+        let s = r#"{"_ArrayType_":"double","_ArraySize_":[4,1],"_ArrayIsSparse_":true,"_ArrayData_":[[2,4],[2,3]]}"#;
+        let v: Value = jdai::json::parse_bytes(s.as_bytes(), &Default::default()).unwrap();
+        let (out, ok) = jdai::jdata::decode_many(
+            &[&v],
+            &jdai::jdata::DecodeOptions {
+                order: jdai::jdata::OrderMode::ColMajor,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        println!("ok={:?} out={:?}", ok, out);
+        println!("sparse_view={:?}", jdai::jdata::sparse_view(&v));
+    }
 }

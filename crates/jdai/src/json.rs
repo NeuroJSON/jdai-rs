@@ -814,7 +814,10 @@ pub fn parse_bytes_scanned(s: &[u8], o: &JsonReadOptions, table: &mut MmapTable)
     at = r.skip(at);
 
     let mut docs: Vec<Value> = Vec::new();
-    let mut docstart = at;
+    // the first root's `before` counts from the start of the bytes (the white
+    // space and mark before it are insignificant), as the C++ scan and jsonlab's
+    // loadjson.m tables do
+    let mut docstart = 0;
 
     while at < s.len() {
         // the roots are `$`, `$1`, ...; `before` is the white space between the
