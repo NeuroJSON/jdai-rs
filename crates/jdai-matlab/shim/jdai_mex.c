@@ -52,6 +52,10 @@ extern int jdai_mex_load_json(const uint8_t *input, int64_t input_len,
                               int wantmap, int mmaponly,
                               jd_result *res,
                               char *err_id, int err_idlen, char *err_msg, int err_msglen);
+extern int jdai_mex_save(const jd_sval *obj, const char *root, const jd_sopt *opt,
+                         int forceroot, int octave,
+                         uint8_t **out, int64_t *out_len,
+                         char *err_id, int err_idlen, char *err_msg, int err_msglen);
 
 #define JDAI_ERR_ID_LEN 64
 #define JDAI_ERR_MSG_LEN 1024
@@ -114,6 +118,39 @@ typedef struct {
 } mat;
 
 static mxArray *mat_node(const mat *c, int idx);
+
+/* the JD_CL_* value of an mxArray's class (the node tree's numbering, so the
+ * Rust side does not depend on the host's mxClassID order — Octave's enum runs
+ * cell/struct/logical/char first, MATLAB's double first) */
+static int jd_class_of(const mxArray *v)
+{
+    switch (mxGetClassID(v)) {
+        case mxDOUBLE_CLASS:
+            return JD_CL_DOUBLE;
+        case mxSINGLE_CLASS:
+            return JD_CL_SINGLE;
+        case mxINT8_CLASS:
+            return JD_CL_INT8;
+        case mxUINT8_CLASS:
+            return JD_CL_UINT8;
+        case mxINT16_CLASS:
+            return JD_CL_INT16;
+        case mxUINT16_CLASS:
+            return JD_CL_UINT16;
+        case mxINT32_CLASS:
+            return JD_CL_INT32;
+        case mxUINT32_CLASS:
+            return JD_CL_UINT32;
+        case mxINT64_CLASS:
+            return JD_CL_INT64;
+        case mxUINT64_CLASS:
+            return JD_CL_UINT64;
+        case mxLOGICAL_CLASS:
+            return JD_CL_LOGICAL;
+        default:
+            return JD_CL_CHAR;
+    }
+}
 
 /* the mxClassID of a JD_CL_* value */
 static mxClassID class_id(int jdcls)
@@ -1117,6 +1154,498 @@ static void do_load_json(int nlhs, mxArray *plhs[], const mxArray *input, const 
     }
 }
 
+/* ----------------------------------------------------------------------
+ * savebj: the mxArray tree described for the Rust library (jd_sval), and
+ * do_save — the gateway's save_binary minus the file writing the shim does
+ * ---------------------------------------------------------------------- */
+
+/* Encode n chars starting at c[base], every step-th one, as UTF-8 (the gateway's
+ * utf8_of): Octave keeps the low byte of each code unit, MATLAB encodes code
+ * points (joining surrogate pairs). Returns the byte count; *out is malloc'd. */
+static int64_t utf8_of_chars(const mxChar *c, int64_t base, int64_t n, int64_t step,
+                             uint8_t **out)
+{
+    uint8_t *buf = (uint8_t *)malloc((size_t)n * 4 + 1);
+    int64_t o = 0, k;
+    static const uint8_t lead[4] = {0x00, 0xC0, 0xE0, 0xF0};
+
+    for (k = 0; k < n; ++k) {
+        uint32_t cp = (uint32_t)c[base + k * step];
+        int extra;
+
+        if (is_octave()) {
+            buf[o++] = (uint8_t)(cp & 0xFF);
+            continue;
+        }
+
+        if (cp >= 0xD800 && cp < 0xDC00 && k + 1 < n &&
+                (uint32_t)c[base + (k + 1) * step] >= 0xDC00 &&
+                (uint32_t)c[base + (k + 1) * step] < 0xE000) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + ((uint32_t)c[base + (k + 1) * step] - 0xDC00);
+            ++k;
+        }
+
+        extra = cp < 0x80 ? 0 : cp < 0x800 ? 1 : cp < 0x10000 ? 2 : 3;
+        buf[o++] = (uint8_t)(lead[extra] | (cp >> (6 * extra)));
+        {
+            int b;
+            for (b = extra - 1; b >= 0; --b) {
+                buf[o++] = (uint8_t)(0x80 | ((cp >> (6 * b)) & 0x3F));
+            }
+        }
+    }
+
+    *out = buf;
+    return o;
+}
+
+/* a malloc'd copy of a C string (the jd_sval tree is malloc'd throughout, so
+ * its strings are too — not mxStringToMalloc, whose mxMalloc memory the tree's
+ * free() would corrupt) */
+static char *dup_cstr(const char *s)
+{
+    char *r = (char *)malloc(strlen(s) + 1);
+
+    if (r) {
+        strcpy(r, s);
+    }
+    return r;
+}
+
+/* decodevarname of a field name holding "0x" (the gateway's key): NULL when the
+ * name does not hold it or there is nothing to decode. The caller frees. */
+static char *decode_var_name(const char *name)
+{
+    mxArray *in, *out = NULL;
+    char *r = NULL;
+
+    if (strstr(name, "0x") == NULL) {
+        return NULL;
+    }
+
+    in = mxCreateString(name);
+    if (!in) {
+        return NULL;
+    }
+    mexCallMATLAB(1, &out, 1, &in, "decodevarname");
+    mxDestroyArray(in);
+
+    if (out && mxIsChar(out) && mxGetNumberOfElements(out) > 0) {
+        char *s = mxArrayToString(out); /* mxFree memory */
+        r = dup_cstr(s);
+        mxFree(s);
+    }
+    if (out) {
+        mxDestroyArray(out);
+    }
+    return r;
+}
+
+/* One field of a struct, decoded for the tree (the gateway's key): the name as
+ * MATLAB holds it, and decodevarname of it when it holds "0x". */
+static void fill_sfield(jd_sfield *f, const mxArray *v, int fn)
+{
+    const char *name = mxGetFieldNameByNumber(v, fn);
+
+    f->name = dup_cstr(name ? name : "");
+    f->dname = decode_var_name(f->name);
+}
+
+/* The mxArray's dimensions, malloc'd (the gateway's dims_of). */
+static int64_t *mx_dims(const mxArray *v, int64_t *nd)
+{
+    const mwSize md = mxGetNumberOfDimensions(v);
+    const mwSize *d = mxGetDimensions(v);
+    int64_t *r;
+    mwSize k;
+
+    *nd = (int64_t)md;
+    r = (int64_t *)malloc(sizeof(int64_t) * (size_t)(md > 0 ? md : 1));
+    for (k = 0; k < md; ++k) {
+        r[k] = (int64_t)d[k];
+    }
+    return r;
+}
+
+/* The mxArray described as a jd_sval (the tree the Rust Saver reads). A value of
+ * a class savebj refuses raises jdai:unsupported, as the gateway's any() does.
+ * The caller frees the tree with save_sval_free. */
+static jd_sval *save_sval(const mxArray *v, int unpackhex)
+{
+    jd_sval *s = (jd_sval *)calloc(1, sizeof(jd_sval));
+    mwSize n;
+
+    if (!s) {
+        mexErrMsgIdAndTxt("jdai:error", "jdai_mex('savebj'): out of memory");
+    }
+
+    if (mxIsChar(v)) {
+        const mwSize rows = mxGetM(v);
+        const mwSize md = mxGetNumberOfDimensions(v);
+        const mxChar *c = mxGetChars(v);
+        int64_t nn;
+
+        n = mxGetNumberOfElements(v);
+        s->kind = JDV_CHAR;
+        s->cls = JD_CL_CHAR;
+        s->ndims = (int64_t)md;
+        s->dims = mx_dims(v, &nn);
+        s->numel = (int64_t)n;
+
+        if (md >= 2 && rows > 1 && n > 0) {
+            /* a char matrix: one string per row (the gateway's text) */
+            const int64_t cols = (int64_t)n / (int64_t)rows;
+            jd_sval **items = (jd_sval **)calloc((size_t)rows, sizeof(jd_sval *));
+            int64_t r;
+
+            s->count = (int64_t)rows;
+            s->items = items;
+            for (r = 0; r < (int64_t)rows; ++r) {
+                jd_sval *row = (jd_sval *)calloc(1, sizeof(jd_sval));
+                uint8_t *b;
+                int64_t *rd, len;
+
+                row->kind = JDV_CHAR;
+                row->cls = JD_CL_CHAR;
+                row->ndims = 1;
+                rd = (int64_t *)malloc(sizeof(int64_t));
+                rd[0] = cols;
+                row->dims = rd;
+                row->numel = cols;
+                len = utf8_of_chars(c, r, cols, (int64_t)rows, &b);
+                row->data = b;
+                row->nbytes = len;
+                items[r] = row;
+            }
+        } else {
+            uint8_t *b;
+            int64_t len = utf8_of_chars(c, 0, (int64_t)n, 1, &b);
+            s->data = b;
+            s->nbytes = len;
+        }
+        return s;
+    }
+
+    if (mxIsCell(v)) {
+        jd_sval **items;
+        int64_t nd;
+        mwSize k;
+
+        n = mxGetNumberOfElements(v);
+        s->kind = JDV_CELL;
+        s->ndims = (int64_t)mxGetNumberOfDimensions(v);
+        s->dims = mx_dims(v, &nd);
+        s->numel = (int64_t)n;
+        s->count = (int64_t)n;
+        items = (jd_sval **)calloc((size_t)n, sizeof(jd_sval *));
+        s->items = items;
+        for (k = 0; k < n; ++k) {
+            items[k] = save_sval(mxGetCell(v, (mwIndex)k), unpackhex);
+        }
+        return s;
+    }
+
+    if (mxIsStruct(v)) {
+        const int nf = mxGetNumberOfFields(v);
+        jd_sval **elems;
+        int64_t nd;
+        int f, e;
+
+        n = mxGetNumberOfElements(v);
+        s->kind = JDV_STRUCT;
+        s->ndims = (int64_t)mxGetNumberOfDimensions(v);
+        s->dims = mx_dims(v, &nd);
+        s->numel = (int64_t)n;
+        s->count = (int64_t)n;
+        s->nfields = (int64_t)nf;
+        {
+            jd_sfield *fields = (jd_sfield *)calloc((size_t)(nf > 0 ? nf : 1), sizeof(jd_sfield));
+            for (f = 0; f < nf; ++f) {
+                fill_sfield(&fields[f], v, f);
+            }
+            s->fields = fields;
+        }
+        elems = (jd_sval **)calloc((size_t)((mwSize)nf * n + 1), sizeof(jd_sval *));
+        s->elems = elems;
+        for (f = 0; f < nf; ++f) {
+            for (e = 0; e < (int)n; ++e) {
+                const mxArray *x = mxGetFieldByNumber(v, (mwIndex)e, f);
+                /* element e (column-major) field f is elems[f * count + e] */
+                elems[(size_t)f * (size_t)n + (size_t)e] =
+                    x ? save_sval(x, unpackhex) : NULL;
+            }
+        }
+        return s;
+    }
+
+    if (mxIsSparse(v)) {
+        const mwSize m = mxGetM(v), nc = mxGetN(v);
+        const mwIndex *ir = mxGetIr(v);
+        const mwIndex *jc = mxGetJc(v);
+        const mwIndex nnz = nc > 0 ? jc[nc] : 0;
+        int64_t *ir64, *jc64;
+        mwSize k;
+
+        s->kind = JDV_SPARSE;
+        s->cls = jd_class_of(v);
+        s->complex = mxIsComplex(v) ? 1 : 0;
+        s->ndims = 2;
+        {
+            int64_t *sd = (int64_t *)malloc(2 * sizeof(int64_t));
+            sd[0] = (int64_t)m;
+            sd[1] = (int64_t)nc;
+            s->dims = sd;
+        }
+        s->numel = (int64_t)(m * nc);
+        ir64 = (int64_t *)malloc(sizeof(int64_t) * (size_t)(nnz + 1));
+        jc64 = (int64_t *)malloc(sizeof(int64_t) * (size_t)(nc + 1));
+        for (k = 0; k <= (mwSize)nnz; ++k) {
+            ir64[k] = (int64_t)ir[k];
+        }
+        for (k = 0; k <= nc; ++k) {
+            jc64[k] = (int64_t)jc[k];
+        }
+        s->ir = ir64;
+        s->jc = jc64;
+
+        if (mxIsLogical(v)) {
+            const mxLogical *l = mxGetLogicals(v);
+            uint8_t *b = (uint8_t *)malloc((size_t)nnz + 1);
+            for (k = 0; k < (mwSize)nnz; ++k) {
+                b[k] = l[k] ? 1 : 0;
+            }
+            s->data = b;
+            s->nbytes = (int64_t)nnz;
+        } else if (s->complex) {
+            /* Octave keeps a complex sparse array's data interleaved until
+             * mxGetPi is called; reading the imaginary plane first leaves
+             * mxGetPr pointing at the converted real plane (MATLAB has the
+             * separate planes either way, so the order is free there) */
+            const double *pi = mxGetPi(v);
+            double *b = (double *)malloc(sizeof(double) * ((size_t)nnz + 1));
+            for (k = 0; k < (mwSize)nnz; ++k) {
+                b[k] = pi ? pi[k] : 0.0;
+            }
+            s->imag = (const uint8_t *)b;
+
+            const double *pr = mxGetPr(v);
+            b = (double *)malloc(sizeof(double) * ((size_t)nnz + 1));
+            for (k = 0; k < (mwSize)nnz; ++k) {
+                b[k] = pr[k];
+            }
+            s->data = (const uint8_t *)b;
+            s->nbytes = (int64_t)nnz * (int64_t)sizeof(double);
+        } else {
+            const double *pr = mxGetPr(v);
+            double *b = (double *)malloc(sizeof(double) * ((size_t)nnz + 1));
+            for (k = 0; k < (mwSize)nnz; ++k) {
+                b[k] = pr[k];
+            }
+            s->data = (const uint8_t *)b;
+            s->nbytes = (int64_t)nnz * (int64_t)sizeof(double);
+        }
+        return s;
+    }
+
+    if (mxIsNumeric(v) || mxIsLogical(v)) {
+        const mwSize es = mxGetElementSize(v);
+
+        s->kind = JDV_NUMERIC;
+        s->cls = jd_class_of(v);
+        s->complex = mxIsComplex(v) ? 1 : 0;
+        s->ndims = (int64_t)mxGetNumberOfDimensions(v);
+        s->dims = mx_dims(v, &n);
+        s->numel = (int64_t)mxGetNumberOfElements(v);
+        s->data = (const uint8_t *)mxGetData(v);
+        s->nbytes = s->numel * (int64_t)es;
+        if (s->complex) {
+            s->imag = (const uint8_t *)mxGetImagData(v);
+        }
+        return s;
+    }
+
+    {
+        /* a class savebj refuses: the gateway's any() raises it */
+        char name[64];
+        snprintf(name, sizeof(name), "%s", mxGetClassName(v));
+        free((void *)s->dims);
+        free(s);
+        mexErrMsgIdAndTxt("jdai:unsupported", "values of class %s", name);
+    }
+
+    return s; /* not reached */
+}
+
+/* Free a jd_sval tree (and the buffers inside it). */
+static void save_sval_free(jd_sval *s)
+{
+    int64_t k;
+
+    if (!s) {
+        return;
+    }
+
+    if (s->kind == JDV_CELL) {
+        for (k = 0; k < s->count; ++k) {
+            save_sval_free((jd_sval *)s->items[k]);
+        }
+        free((void *)s->items);
+    } else if (s->kind == JDV_CHAR && s->count > 0) {
+        for (k = 0; k < s->count; ++k) {
+            save_sval_free((jd_sval *)s->items[k]);
+        }
+        free((void *)s->items);
+    } else if (s->kind == JDV_STRUCT) {
+        int64_t f;
+        for (f = 0; f < s->nfields; ++f) {
+            free((void *)s->fields[f].name);
+            free((void *)s->fields[f].dname);
+        }
+        free((void *)s->fields);
+        for (k = 0; k < s->count * s->nfields; ++k) {
+            save_sval_free((jd_sval *)s->elems[k]);
+        }
+        free((void *)s->elems);
+    }
+
+    free((void *)s->dims);
+    /* the data/imag/ir/jc buffers: the numeric ones point into the mxArray (not
+     * ours); the char, sparse and re-encoded ones were malloc'd */
+    if (s->kind == JDV_CHAR) {
+        free((void *)s->data);
+    } else if (s->kind == JDV_SPARSE) {
+        free((void *)s->ir);
+        free((void *)s->jc);
+        free((void *)s->data);
+        free((void *)s->imag);
+    }
+    free(s);
+}
+
+/* The opt struct's string for `name` when the option is present and char (an
+ * empty string is a value of its own — Compression '' means no compression),
+ * malloc'd with mxArrayToString; NULL when absent or not char. */
+static char *opt_str(const mxArray *opt, const char *name)
+{
+    const mxArray *v = opt_get(opt, name);
+
+    if (v && mxIsChar(v)) {
+        return mxArrayToString(v);
+    }
+    return NULL;
+}
+
+/* Fill the save options from the opt struct (the gateway's Saver constructor
+ * reads them; the refusals are raised by the Rust side). */
+static void fill_sopt(jd_sopt *o, const mxArray *opt)
+{
+    const mxArray *c;
+
+    memset(o, 0, sizeof(*o));
+    c = opt_get(opt, "Compression");
+    o->compression_list = (c && !mxIsChar(c)) ? 1 : 0;
+    o->compression = opt_str(opt, "Compression");
+    o->compress_array_size = opt_num(opt, "CompressArraySize", 300);
+    o->compress_string_size = opt_num(opt, "CompressStringSize", mxGetInf());
+    o->singlet_cell = (int)opt_num(opt, "SingletCell", 1) != 0;
+    o->singlet_array = (int)opt_num(opt, "SingletArray", 0) != 0;
+    o->array_to_struct = (int)opt_num(opt, "ArrayToStruct", 0) != 0;
+    o->keep_type = (int)opt_num(opt, "KeepType", 0) != 0;
+    o->unpack_hex = (int)opt_num(opt, "UnpackHex", 1) != 0;
+    o->format_version = opt_num(opt, "FormatVersion", 4);
+    o->soa_format = opt_str(opt, "SoAFormat");
+    o->soa_threshold = opt_num(opt, "SoAThreshold",
+                               opt_num(opt, "SoAStringThreshold", 0.5));
+    o->nest_array = (int)opt_num(opt, "NestArray", 0) != 0;
+    o->debug = (int)opt_num(opt, "Debug", 0) != 0;
+    o->message_pack = (int)opt_num(opt, "MessagePack", 0) != 0;
+    o->ubjson = (int)opt_num(opt, "UBJSON", 0) != 0;
+    o->jsonp = opt_str(opt, "JSONP");
+    o->append = (int)opt_num(opt, "Append", 0) != 0;
+    o->endian = opt_str(opt, "Endian");
+    o->has_file_endian = opt_get(opt, "FileEndian") ? 1 : 0;
+    o->has_encoding = opt_get(opt, "Encoding") ? 1 : 0;
+}
+
+/* jdai.savebj(rootname, obj, opt): the gateway's save_binary. The bytes come
+ * back as a char array of the BJData (byte_chars), or the file the FileName
+ * option names is written and the bytes are still returned when asked for. */
+static void do_save(int nlhs, mxArray *plhs[], const mxArray *rootin,
+                    const mxArray *obj, const mxArray *opt)
+{
+    char *rn = (mxIsChar(rootin) && rootin) ? mxArrayToString(rootin) : NULL;
+    jd_sopt sopt;
+    jd_sval *tree;
+    uint8_t *out = NULL;
+    int64_t out_len = 0;
+    char err_id[JDAI_ERR_ID_LEN], err_msg[JDAI_ERR_MSG_LEN];
+    int st;
+
+    err_id[0] = err_msg[0] = '\0';
+    fill_sopt(&sopt, opt);
+    tree = save_sval(obj, sopt.unpack_hex);
+
+    st = jdai_mex_save(tree, rn, &sopt,
+                       (int)opt_num(opt, "ForceRootName", 0) != 0, is_octave(),
+                       &out, &out_len,
+                       err_id, (int)sizeof(err_id), err_msg, (int)sizeof(err_msg));
+
+    save_sval_free(tree);
+    /* the option strings came from mxArrayToString (mxFree memory) */
+    if (sopt.compression) {
+        mxFree((void *)sopt.compression);
+    }
+    if (sopt.soa_format) {
+        mxFree((void *)sopt.soa_format);
+    }
+    if (sopt.jsonp) {
+        mxFree((void *)sopt.jsonp);
+    }
+    if (sopt.endian) {
+        mxFree((void *)sopt.endian);
+    }
+    if (rn) {
+        mxFree(rn);
+    }
+
+    if (st != 0) {
+        raise_error(err_id, err_msg);
+    }
+
+    {
+        const mxArray *fn = opt_get(opt, "FileName");
+        int wrote = 0;
+
+        if (fn && mxIsChar(fn) && mxGetNumberOfElements(fn) > 0) {
+            char *path = mxArrayToString(fn);
+            FILE *f = fopen(path, "wb");
+            if (f) {
+                if (out_len > 0) {
+                    fwrite(out, 1, (size_t)out_len, f);
+                }
+                fclose(f);
+                wrote = 1;
+            }
+            mxFree(path);
+        }
+
+        if (nlhs > 0 || !wrote) {
+            /* byte_chars: one byte per char element */
+            const mwSize dims[2] = {1, (mwSize)out_len};
+            mxArray *a = mxCreateCharArray(2, dims);
+            mxChar *c = mxGetChars(a);
+            int64_t k;
+
+            for (k = 0; k < out_len; ++k) {
+                c[k] = (mxChar)(unsigned char)out[k];
+            }
+            plhs[0] = a;
+        }
+    }
+
+    free(out);
+}
+
 /* ---------------------------------------------------------------------- */
 
 void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
@@ -1194,6 +1723,17 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
             mexErrMsgIdAndTxt("jdai:usage", "jdai.loadjson(input): no input");
         }
         do_load_json(nlhs, plhs, prhs[1], opt);
+        return;
+    }
+
+    if (strcmp(cmd, "savebj") == 0) {
+        /* jdai.savebj(rootname, obj, opt): the options are the fourth argument */
+        const mxArray *opt = nrhs > 3 ? prhs[3] : NULL;
+        mxFree(cmd);
+        if (nrhs < 3) {
+            mexErrMsgIdAndTxt("jdai:usage", "jdai.savebj(rootname, obj, opt)");
+        }
+        do_save(nlhs, plhs, prhs[1], prhs[2], opt);
         return;
     }
 

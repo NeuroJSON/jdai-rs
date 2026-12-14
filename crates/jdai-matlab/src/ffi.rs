@@ -529,6 +529,84 @@ pub unsafe extern "C" fn jdai_mex_load_json(
     )
 }
 
+/// savebj: the BJData bytes of the value `obj` (the tree the shim described)
+/// under the root `root` (null or empty for none), with the options `opt` and
+/// `forceroot` (ForceRootName). The bytes come back malloc'd in `*out` with
+/// their length in `*out_len` — the system allocator, as the staticlib uses it;
+/// the shim copies them into the mxArray and frees `*out` with free(). `0` on
+/// success; a refused option or value raises `jdai:unsupported`.
+///
+/// # Safety
+/// `obj`, `root` and `opt` are valid for the duration of the call (the shim
+/// keeps them alive); `out` and `out_len` are writable; `err_id` and `err_msg`
+/// are each either null or a writable buffer of `err_idlen` / `err_msglen`
+/// bytes.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_mex_save(
+    obj: *const crate::save::Sval,
+    root: *const c_char,
+    opt: *const crate::save::Sopt,
+    forceroot: c_int,
+    _octave: c_int,
+    out: *mut *mut u8,
+    out_len: *mut i64,
+    err_id: *mut c_char,
+    err_idlen: c_int,
+    err_msg: *mut c_char,
+    err_msglen: c_int,
+) -> c_int {
+    guarded(
+        || {
+            let bytes = (|| {
+                if obj.is_null() || opt.is_null() || out.is_null() || out_len.is_null() {
+                    return Err(crate::save::Unsupported("a missing save input".into()));
+                }
+                let obj = &*obj;
+                let opt = &*opt;
+                let root = if root.is_null() {
+                    None
+                } else {
+                    // SAFETY: `root` is a NUL-terminated C string per the contract
+                    Some(
+                        std::ffi::CStr::from_ptr(root)
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                };
+                crate::save::save(obj, root.as_deref(), forceroot != 0, opt)
+            })();
+
+            match bytes {
+                Ok(bytes) => {
+                    let n = bytes.len();
+                    let layout = match std::alloc::Layout::from_size_align(n.max(1), 1) {
+                        Ok(l) => l,
+                        Err(_) => panic!("jdai:error|a too large save"),
+                    };
+                    // SAFETY: the layout is non-zero sized and aligned; the
+                    // allocation is handed to the shim, which frees it with free()
+                    let p = std::alloc::alloc(layout);
+                    if p.is_null() {
+                        panic!("jdai:error|out of memory");
+                    }
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, n);
+                    // SAFETY: `out` and `out_len` are writable per the contract
+                    unsafe {
+                        *out = p;
+                        *out_len = n as i64;
+                    }
+                    Ok(0)
+                }
+                Err(crate::save::Unsupported(m)) => panic!("jdai:unsupported|{}", m),
+            }
+        },
+        err_id,
+        err_idlen,
+        err_msg,
+        err_msglen,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

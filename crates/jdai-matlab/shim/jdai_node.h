@@ -142,4 +142,97 @@ int jdai_mex_load(const uint8_t *input, int64_t input_len, int ubjson,
                   jd_result *res,
                   char *err_id, int err_idlen, char *err_msg, int err_msglen);
 
+/* ----------------------------------------------------------------------
+ * the save direction: the shim describes the mxArray to save; the library
+ * turns it into the BJData bytes. Every pointer below is read during the
+ * call only (the library copies what it keeps).
+ * ---------------------------------------------------------------------- */
+
+/* What a saved value is. */
+enum {
+    JDV_EMPTY = 0, /* [] — an empty value (savebj's Z) */
+    JDV_NUMERIC,   /* a numeric or logical array: `cls` the mx class, the elements
+                    * column-major at `data` (`nbytes` of them), the imaginary
+                    * plane at `imag` when `complex` */
+    JDV_CHAR,      /* a char array: its UTF-8 bytes at `data` (`nbytes`), `dims`
+                    * its shape */
+    JDV_CELL,      /* a cell: `count` children at `items` */
+    JDV_STRUCT,    /* a struct array: `nfields` names at `fields`, `count`
+                    * elements at `elems` — element e (column-major) field f is
+                    * elems[f * count + e] */
+    JDV_SPARSE     /* a sparse array: `cls`, `dims` [m n], the nonzeros in
+                    * compressed column form: `ir`/`jc` the indices (jc has
+                    * n + 1), `data` the values (reals), `imag` the imaginary
+                    * ones when `complex` */
+};
+
+/* One field name of a struct: the name as MATLAB holds it, and decodevarname of
+ * it when it holds "0x" (the gateway's key()), or null when it does not. */
+typedef struct jd_sfield {
+    const char *name;
+    const char *dname;
+} jd_sfield;
+
+/* One value of the tree the shim describes. */
+typedef struct jd_sval {
+    int kind; /* a JDV_* value */
+    int cls;  /* the mx class id (JDV_NUMERIC, JDV_CHAR, JDV_SPARSE) */
+    int complex;
+
+    int64_t ndims;
+    const int64_t *dims; /* ndims of them, the mxArray's own dimensions */
+    int64_t numel;
+
+    const void *data; /* the elements (JDV_NUMERIC), the UTF-8 bytes (JDV_CHAR),
+                       * the sparse values (JDV_SPARSE) */
+    int64_t nbytes;   /* the bytes at `data` */
+    const void *imag; /* the sparse imaginary plane (JDV_SPARSE) */
+
+    struct jd_sval *const *items; /* JDV_CELL: `count` children */
+    int64_t count;
+
+    const jd_sfield *fields; /* JDV_STRUCT: `nfields` names */
+    int64_t nfields;
+    struct jd_sval *const *elems; /* JDV_STRUCT: count * nfields field values */
+
+    const int64_t *ir;  /* JDV_SPARSE: the row indices */
+    const int64_t *jc;  /* JDV_SPARSE: the column pointers (ndims... n + 1) */
+} jd_sval;
+
+/* The options of a save (the gateway's Saver reads them off the opt struct). */
+typedef struct jd_sopt {
+    const char *compression;      /* Compression, null for the default "zlib" */
+    int compression_list;         /* Compression held several codecs */
+    double compress_array_size;   /* CompressArraySize */
+    double compress_string_size;  /* CompressStringSize */
+    int singlet_cell;             /* SingletCell */
+    int singlet_array;            /* SingletArray */
+    int array_to_struct;          /* ArrayToStruct */
+    int keep_type;                /* KeepType */
+    int unpack_hex;               /* UnpackHex */
+    double format_version;        /* FormatVersion */
+    const char *soa_format;       /* SoAFormat */
+    double soa_threshold;         /* SoAThreshold / SoAStringThreshold */
+    int nest_array;               /* NestArray */
+    int debug;                    /* Debug */
+    int message_pack;             /* MessagePack */
+    int ubjson;                   /* UBJSON */
+    const char *jsonp;            /* JSONP */
+    int append;                   /* Append */
+    const char *endian;           /* Endian */
+    int has_file_endian;          /* FileEndian set */
+    int has_encoding;             /* Encoding set */
+} jd_sopt;
+
+/* savebj: the value `obj` saved under the root `root` (null or empty for none),
+ * the options `opt`, `forceroot` (ForceRootName: an unnamed struct or cell is
+ * saved under "root"), and `octave` (the host). The BJData bytes come back
+ * malloc'd in `*out` with their length in `*out_len` — the system allocator,
+ * as the staticlib uses it; the shim copies them into the mxArray and frees
+ * `*out` with free(). `0` on success. */
+int jdai_mex_save(const jd_sval *obj, const char *root, const jd_sopt *opt,
+                  int forceroot, int octave,
+                  uint8_t **out, int64_t *out_len,
+                  char *err_id, int err_idlen, char *err_msg, int err_msglen);
+
 #endif /* JDAI_NODE_H */
