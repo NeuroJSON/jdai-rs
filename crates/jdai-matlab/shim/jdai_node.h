@@ -235,4 +235,50 @@ int jdai_mex_save(const jd_sval *obj, const char *root, const jd_sopt *opt,
                   uint8_t **out, int64_t *out_len,
                   char *err_id, int err_idlen, char *err_msg, int err_msglen);
 
+/* The options of a savejson (the gateway's JsonSaver reads them off the opt
+ * struct). The strings are null when the option is absent; the ints carry the
+ * option's value or its default, so the refusals can be raised. */
+typedef struct jd_jsopt {
+    const char *compression;         /* Compression, null for the default "zlib" */
+    int compression_list;            /* Compression held several codecs */
+    double compress_array_size;      /* CompressArraySize (default 300) */
+    double compress_string_size;     /* CompressStringSize (default inf) */
+    int compact;                     /* Compact == 1 */
+    int singlet_cell;                /* SingletCell (default 1) */
+    int singlet_array;               /* SingletArray == 1 */
+    double format_version;           /* FormatVersion (default 3) */
+    const char *int_format;          /* IntFormat (default "%.0f") */
+    const char *float_format;        /* FloatFormat (default "%.16g") */
+    int unpack_hex;                  /* UnpackHex (default 1) */
+    int array_to_struct;             /* ArrayToStruct */
+    int parselogical;                /* ParseLogical == 1 */
+    int arrayindent;                 /* ArrayIndent == 1 (default 1) */
+    int emptynull;                   /* EmptyArrayAsNull */
+    const char *inf;                 /* Inf (default "\"$1_Inf_\"") */
+    const char *nan;                 /* NaN (default "\"_NaN_\"") */
+    const char *jsonp;               /* JSONP */
+    int nest_array;                  /* NestArray (refused) */
+    int builtin_json;                /* BuiltinJSON (refused) */
+    int preencode;                   /* PreEncode (default 1; 0 refused) */
+    int usearrayshape;               /* UseArrayShape (refused) */
+    int annotatearray;               /* AnnotateArray (refused) */
+    int usearrayzipsize;             /* UseArrayZipSize (refused) */
+    int base64;                      /* Base64 (refused) */
+    int has_prefix;                  /* Prefix set (refused) */
+    int arraychunks;                 /* ArrayChunks set (refused) */
+    int has_whitespaces;             /* whitespaces_ set (refused) */
+    int utf8;                        /* UTF8 (default 1; 0 refused on MATLAB) */
+    int has_encoding;                /* Encoding set non-empty (refused) */
+} jd_jsopt;
+
+/* savejson: the value `obj` saved under the root `root` (null or empty for
+ * none) as JSON text, the options `opt`, `forceroot` (ForceRootName) and
+ * `octave` (the host). The UTF-8 text comes back malloc'd in `*out` with its
+ * length in `*out_len` (the system allocator, as the staticlib uses it); the
+ * shim copies it into the mxArray and frees `*out` with free(). `0` on success. */
+int jdai_mex_save_json(const jd_sval *obj, const char *root, const jd_jsopt *opt,
+                       int forceroot, int octave,
+                       uint8_t **out, int64_t *out_len,
+                       char *err_id, int err_idlen, char *err_msg, int err_msglen);
+
 #endif /* JDAI_NODE_H */

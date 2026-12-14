@@ -1230,9 +1230,10 @@ static char *decode_var_name(const char *name)
     mexCallMATLAB(1, &out, 1, &in, "decodevarname");
     mxDestroyArray(in);
 
-    if (out && mxIsChar(out) && mxGetNumberOfElements(out) > 0) {
+    if (out && mxIsChar(out)) {
+        /* the decoding, even when it is empty (x0x0_ decodes to "") */
         char *s = mxArrayToString(out); /* mxFree memory */
-        r = dup_cstr(s);
+        r = dup_cstr(s ? s : "");
         mxFree(s);
     }
     if (out) {
@@ -1646,6 +1647,131 @@ static void do_save(int nlhs, mxArray *plhs[], const mxArray *rootin,
     free(out);
 }
 
+/* Fill the savejson options from the opt struct (the gateway's JsonSaver
+ * constructor reads them; the refusals are raised by the Rust side). */
+static void fill_jsopt(jd_jsopt *o, const mxArray *opt)
+{
+    const mxArray *c = opt_get(opt, "Compression");
+    const mxArray *e = opt_get(opt, "Encoding");
+
+    memset(o, 0, sizeof(*o));
+    o->compression_list = (c && !mxIsChar(c)) ? 1 : 0;
+    o->compression = opt_str(opt, "Compression");
+    o->compress_array_size = opt_num(opt, "CompressArraySize", 300);
+    o->compress_string_size = opt_num(opt, "CompressStringSize", mxGetInf());
+    o->compact = (int)opt_num(opt, "Compact", 0) == 1;
+    o->singlet_cell = (int)opt_num(opt, "SingletCell", 1) != 0;
+    o->singlet_array = (int)opt_num(opt, "SingletArray", 0) == 1;
+    o->format_version = opt_num(opt, "FormatVersion", 3);
+    o->int_format = opt_str(opt, "IntFormat");
+    o->float_format = opt_str(opt, "FloatFormat");
+    o->unpack_hex = (int)opt_num(opt, "UnpackHex", 1) != 0;
+    o->array_to_struct = (int)opt_num(opt, "ArrayToStruct", 0) != 0;
+    o->parselogical = (int)opt_num(opt, "ParseLogical", 0) == 1;
+    o->arrayindent = (int)opt_num(opt, "ArrayIndent", 1) == 1;
+    o->emptynull = (int)opt_num(opt, "EmptyArrayAsNull", 0) != 0;
+    o->inf = opt_str(opt, "Inf");
+    o->nan = opt_str(opt, "NaN");
+    o->jsonp = opt_str(opt, "JSONP");
+    o->nest_array = (int)opt_num(opt, "NestArray", 0) != 0;
+    o->builtin_json = (int)opt_num(opt, "BuiltinJSON", 0) != 0;
+    o->preencode = (int)opt_num(opt, "PreEncode", 1) != 0;
+    o->usearrayshape = (int)opt_num(opt, "UseArrayShape", 0) != 0;
+    o->annotatearray = (int)opt_num(opt, "AnnotateArray", 0) != 0;
+    o->usearrayzipsize = (int)opt_num(opt, "UseArrayZipSize", 0) != 0;
+    o->base64 = opt_get(opt, "Base64") ? 1 : 0;
+    o->has_prefix = opt_get(opt, "Prefix") ? 1 : 0;
+    o->arraychunks = opt_get(opt, "ArrayChunks") ? 1 : 0;
+    o->has_whitespaces = opt_get(opt, "whitespaces_") ? 1 : 0;
+    o->utf8 = (int)opt_num(opt, "UTF8", 1) != 0;
+    o->has_encoding = (e && mxIsChar(e) && mxGetNumberOfElements(e) > 0) ? 1 : 0;
+}
+
+/* jdai.savejson(rootname, obj, opt): the gateway's save_json. The text comes
+ * back as a char array, or the file the FileName option names is written and the
+ * text is still returned when asked for. */
+static void do_save_json(int nlhs, mxArray *plhs[], const mxArray *rootin,
+                         const mxArray *obj, const mxArray *opt)
+{
+    char *rn = (mxIsChar(rootin) && rootin) ? mxArrayToString(rootin) : NULL;
+    jd_jsopt jsopt;
+    jd_sval *tree;
+    uint8_t *out = NULL;
+    int64_t out_len = 0;
+    char err_id[JDAI_ERR_ID_LEN], err_msg[JDAI_ERR_MSG_LEN];
+    int st;
+
+    err_id[0] = err_msg[0] = '\0';
+    fill_jsopt(&jsopt, opt);
+    tree = save_sval(obj, jsopt.unpack_hex);
+
+    st = jdai_mex_save_json(tree, rn, &jsopt,
+                            (int)opt_num(opt, "ForceRootName", 0) != 0, is_octave(),
+                            &out, &out_len,
+                            err_id, (int)sizeof(err_id), err_msg, (int)sizeof(err_msg));
+
+    save_sval_free(tree);
+
+    /* the option strings came from mxArrayToString (mxFree memory) */
+    if (jsopt.compression) {
+        mxFree((void *)jsopt.compression);
+    }
+    if (jsopt.int_format) {
+        mxFree((void *)jsopt.int_format);
+    }
+    if (jsopt.float_format) {
+        mxFree((void *)jsopt.float_format);
+    }
+    if (jsopt.inf) {
+        mxFree((void *)jsopt.inf);
+    }
+    if (jsopt.nan) {
+        mxFree((void *)jsopt.nan);
+    }
+    if (jsopt.jsonp) {
+        mxFree((void *)jsopt.jsonp);
+    }
+    if (rn) {
+        mxFree(rn);
+    }
+
+    if (st != 0) {
+        raise_error(err_id, err_msg);
+    }
+
+    {
+        const mxArray *fn = opt_get(opt, "FileName");
+        int wrote = 0;
+
+        if (fn && mxIsChar(fn) && mxGetNumberOfElements(fn) > 0) {
+            char *path = mxArrayToString(fn);
+            FILE *f = fopen(path, "wb");
+            if (f) {
+                if (out_len > 0) {
+                    fwrite(out, 1, (size_t)out_len, f);
+                }
+                fclose(f);
+                wrote = 1;
+            }
+            mxFree(path);
+        }
+
+        if (nlhs > 0 || !wrote) {
+            const mwSize dims[2] = {1, (mwSize)out_len};
+            mxArray *a = mxCreateCharArray(2, dims);
+            mxChar *c = mxGetChars(a);
+            int64_t k;
+
+            for (k = 0; k < out_len; ++k) {
+                c[k] = (mxChar)(unsigned char)out[k];
+            }
+            plhs[0] = a;
+        }
+    }
+
+    free(out);
+}
+
 /* ---------------------------------------------------------------------- */
 
 void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
@@ -1734,6 +1860,17 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
             mexErrMsgIdAndTxt("jdai:usage", "jdai.savebj(rootname, obj, opt)");
         }
         do_save(nlhs, plhs, prhs[1], prhs[2], opt);
+        return;
+    }
+
+    if (strcmp(cmd, "savejson") == 0) {
+        /* jdai.savejson(rootname, obj, opt): the options are the fourth argument */
+        const mxArray *opt = nrhs > 3 ? prhs[3] : NULL;
+        mxFree(cmd);
+        if (nrhs < 3) {
+            mexErrMsgIdAndTxt("jdai:usage", "jdai.savejson(rootname, obj, opt)");
+        }
+        do_save_json(nlhs, plhs, prhs[1], prhs[2], opt);
         return;
     }
 

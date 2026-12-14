@@ -112,7 +112,8 @@ pub struct Saver {
     keys: HashMap<String, String>,
 }
 
-fn cstr(p: *const i8) -> Option<String> {
+/// A C string as an owned String, or None for a null pointer.
+pub fn cstr(p: *const i8) -> Option<String> {
     if p.is_null() {
         None
     } else {

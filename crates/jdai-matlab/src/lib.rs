@@ -34,6 +34,7 @@ mod convert;
 pub mod ffi;
 mod jdata;
 mod jsonconv;
+mod jsonsave;
 mod mmap;
 mod node;
 mod save;
