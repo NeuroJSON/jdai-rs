@@ -89,7 +89,7 @@ fn dump(v: &Value, out: &mut String) {
         Value::Array(items) => {
             out.push_str("array\n");
 
-            for x in items.iter() {
+            for x in items.items.iter() {
                 dump(x, out);
             }
         }

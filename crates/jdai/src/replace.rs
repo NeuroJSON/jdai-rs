@@ -273,8 +273,8 @@ fn array_item(v: &mut Value, j: usize) -> &mut Value {
     let Value::Array(a) = v else {
         unreachable!("walked an array")
     };
-    let a: &mut Vec<Value> = std::sync::Arc::make_mut(a);
-    &mut a[j]
+    let a = std::sync::Arc::make_mut(a);
+    &mut a.items[j]
 }
 
 /// Calls `lookup(k, path, out)` for each stub inside `v` (whose path is `base`)

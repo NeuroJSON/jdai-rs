@@ -1656,10 +1656,11 @@ fn aligned_member(key: &[u8]) -> bool {
     !(key.len() >= 3 && key.starts_with(b"_") && key.ends_with(b"_") && key != b"_ArrayData_")
 }
 
-/// Whether the value tree carries the record mark (it does not yet, so this is
-/// always false; `soa_records_only` therefore only disables SoA).
-fn v_records(_v: &Value) -> bool {
-    false
+/// Whether the value carries the record mark (a struct array's items, C++
+/// jdai's `Value::records`): under `soa_records_only`, only marked lists are
+/// tried as structure-of-arrays.
+fn v_records(v: &Value) -> bool {
+    v.is_records()
 }
 
 /// The element type shared by all items when they are numbers of one type.
@@ -2562,6 +2563,47 @@ mod tests {
             Value::integer(2, DType::UInt8),
         ]);
         assert!(!soa_eligible(&nums, &WriteOptions::default()));
+    }
+
+    #[test]
+    fn only_marked_records_become_soa_under_records_only() {
+        // two objects of one key set: records by shape, as a struct array's are
+        let rec = |x: i64| Value::map(vec![("x", Value::integer(x, DType::UInt8))]);
+        let objs = vec![rec(1), rec(2), rec(3)];
+
+        // under soa_records_only the mark decides: a marked list is written as a
+        // structure-of-arrays (a column list opens with `{`), an unmarked one of
+        // the very same objects stays a plain list (`[`) — this is the difference
+        // between a struct array's records and a cell's list of objects
+        let o = WriteOptions {
+            soa_records_only: true,
+            ..Default::default()
+        };
+
+        let marked = Value::records(objs.clone());
+        assert!(marked.is_records());
+        assert_eq!(dopt(&marked, &o)[0], b'{', "a marked records list is SoA");
+
+        let plain = Value::list(objs);
+        assert!(!plain.is_records());
+        assert_eq!(dopt(&plain, &o)[0], b'[', "an unmarked list stays a list");
+
+        // without soa_records_only the shape decides: both become SoA
+        let any = WriteOptions::default();
+        assert_eq!(dopt(&Value::records(vec![rec(1), rec(2)]), &any)[0], b'{');
+        assert_eq!(dopt(&Value::list(vec![rec(1), rec(2)]), &any)[0], b'{');
+
+        // the mark survives a read-back round trip's value, and set_records toggles
+        let mut v = Value::list(vec![rec(1), rec(2)]);
+        assert!(!v.is_records());
+        v.set_records(true);
+        assert!(v.is_records());
+        v.set_records(false);
+        assert!(!v.is_records());
+        // a non-list is left alone by set_records
+        let mut n = Value::integer(7, DType::UInt8);
+        n.set_records(true);
+        assert!(!n.is_records());
     }
 
     // ---- UBJSON ----

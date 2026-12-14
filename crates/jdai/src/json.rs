@@ -1241,7 +1241,7 @@ impl<'a> Writer<'a> {
             Value::Array(items) => {
                 self.wc('[');
 
-                for (k, it) in items.iter().enumerate() {
+                for (k, it) in items.items.iter().enumerate() {
                     if k != 0 {
                         self.wc(',');
                     }
@@ -1265,7 +1265,7 @@ impl<'a> Writer<'a> {
                     }
                 }
 
-                if !items.is_empty() {
+                if !items.items.is_empty() {
                     self.newline(level);
                 }
 

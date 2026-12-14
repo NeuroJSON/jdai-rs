@@ -904,6 +904,41 @@ impl std::fmt::Display for Key {
     }
 }
 
+/// The payload of a [`Value::Array`]: the items, and whether the list is marked
+/// as **records** — a struct array's items, which writers may store as a
+/// structure-of-arrays even under [`WriteOptions::soa_records_only`](crate::bjwrite::WriteOptions)
+/// (C++ jdai's `Value::set_records`).
+#[derive(Clone, Default)]
+pub struct Recs {
+    /// The list's items.
+    pub items: Vec<Value>,
+    /// Whether the list is a struct array's records.
+    pub records: bool,
+}
+
+impl Recs {
+    /// A plain (unmarked) list of these items.
+    pub fn new(items: Vec<Value>) -> Recs {
+        Recs {
+            items,
+            records: false,
+        }
+    }
+
+    /// A list marked as records (a struct array's items).
+    pub fn records(items: Vec<Value>) -> Recs {
+        Recs {
+            items,
+            records: true,
+        }
+    }
+
+    /// The items as a slice.
+    pub fn as_slice(&self) -> &[Value] {
+        &self.items
+    }
+}
+
 /// A value of any of jdai's formats: null, boolean, number, string, list,
 /// object, N-D array, extension or big number.
 ///
@@ -923,8 +958,8 @@ pub enum Value {
     /// that are not UTF-8 keeps them (as C++'s `std::string` does), so a round
     /// trip is exact; [`Value::as_str`] reads it as text where it is UTF-8.
     String(Arc<[u8]>),
-    /// A list
-    Array(Arc<Vec<Value>>),
+    /// A list (its items, and whether it is a struct array's records)
+    Array(Arc<Recs>),
     /// An object: members in insertion order. A member's name is a [`Key`], the
     /// key's bytes as they are (a non-UTF-8 key round-trips, as C++'s keeps it).
     Object(Arc<Vec<(Key, Value)>>),
@@ -945,12 +980,19 @@ impl Value {
 
     /// An empty list.
     pub fn array() -> Value {
-        Value::Array(Arc::new(Vec::new()))
+        Value::Array(Arc::new(Recs::default()))
     }
 
     /// A list of these items.
     pub fn list(items: Vec<Value>) -> Value {
-        Value::Array(Arc::new(items))
+        Value::Array(Arc::new(Recs::new(items)))
+    }
+
+    /// A list marked as records — a struct array's items, which writers may
+    /// store as a structure-of-arrays even under `soa_records_only` (C++ jdai's
+    /// `Value::set_records`).
+    pub fn records(items: Vec<Value>) -> Value {
+        Value::Array(Arc::new(Recs::records(items)))
     }
 
     /// An empty object.
@@ -1095,6 +1137,23 @@ impl Value {
         matches!(self, Value::Array(_))
     }
 
+    /// Whether the value is a list marked as records (a struct array's items;
+    /// C++ jdai's `Value::records`).
+    pub fn is_records(&self) -> bool {
+        matches!(self, Value::Array(a) if a.records)
+    }
+
+    /// Marks a list as records (a struct array's items), so writers may store
+    /// it as a structure-of-arrays even under `soa_records_only` (C++ jdai's
+    /// `Value::set_records`). A value that is not a list is left alone.
+    pub fn set_records(&mut self, r: bool) {
+        if let Value::Array(a) = self {
+            // copy-on-write: only rebuild the payload when someone else holds it
+            let old = Arc::make_mut(a);
+            old.records = r;
+        }
+    }
+
     /// Whether the value is an object.
     pub fn is_object(&self) -> bool {
         matches!(self, Value::Object(_))
@@ -1147,7 +1206,7 @@ impl Value {
     pub fn size(&self) -> usize {
         match self {
             Value::Null => 0,
-            Value::Array(a) => a.len(),
+            Value::Array(a) => a.items.len(),
             Value::Object(o) => o.len(),
             Value::Nd(a) => a.numel(),
             _ => 1,
@@ -1252,7 +1311,7 @@ impl Value {
     /// [`Error::Type`] for any other kind.
     pub fn as_array(&self) -> Result<&[Value]> {
         match self {
-            Value::Array(a) => Ok(a),
+            Value::Array(a) => Ok(a.as_slice()),
             _ => Err(self.wrong("an array")),
         }
     }
@@ -1328,7 +1387,7 @@ impl Value {
     /// An item of a list.
     pub fn index(&self, i: usize) -> Option<&Value> {
         match self {
-            Value::Array(a) => a.get(i),
+            Value::Array(a) => a.items.get(i),
             _ => None,
         }
     }
@@ -1362,7 +1421,7 @@ impl Value {
         }
         if let Value::Array(a) = self {
             let a = Arc::make_mut(a);
-            a.push(v);
+            a.items.push(v);
         }
     }
 
@@ -1399,10 +1458,10 @@ impl Value {
         }
         if let Value::Array(a) = self {
             let a = Arc::make_mut(a);
-            if a.len() <= i {
-                a.resize(i + 1, Value::Null);
+            if a.items.len() <= i {
+                a.items.resize(i + 1, Value::Null);
             }
-            a[i] = v;
+            a.items[i] = v;
         }
     }
 
@@ -1410,8 +1469,8 @@ impl Value {
     pub fn remove_index(&mut self, i: usize) -> Option<Value> {
         if let Value::Array(a) = self {
             let a = Arc::make_mut(a);
-            if i < a.len() {
-                return Some(a.remove(i));
+            if i < a.items.len() {
+                return Some(a.items.remove(i));
             }
         }
         None
@@ -1436,7 +1495,7 @@ impl Value {
                         "\"{t}\" is not an index of the array at \"{pointer}\""
                     ))
                 })?;
-                a.get(i).ok_or_else(|| {
+                a.items.get(i).ok_or_else(|| {
                     Error::OutOfRange(format!(
                         "\"{t}\" is not an index of the array at \"{pointer}\""
                     ))
@@ -1476,7 +1535,7 @@ impl Value {
             Value::Number(n) => *n = Number::int(0, n.dtype()),
             Value::String(s) => *s = Arc::from(&b""[..]),
             Value::BigNum(s) => *s = Arc::from(&b""[..]),
-            Value::Array(a) => Arc::make_mut(a).clear(),
+            Value::Array(a) => Arc::make_mut(a).items.clear(),
             Value::Object(o) => Arc::make_mut(o).clear(),
             Value::Nd(a) => {
                 let a = Arc::make_mut(a);
@@ -1524,7 +1583,8 @@ impl PartialEq for Value {
             (Value::String(a), Value::String(b)) => a == b,
             (Value::BigNum(a), Value::BigNum(b)) => a == b,
             (Value::Array(a), Value::Array(b)) => {
-                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
+                a.items.len() == b.items.len()
+                    && a.items.iter().zip(b.items.iter()).all(|(x, y)| x == y)
             }
             (Value::Object(a), Value::Object(b)) => {
                 a.len() == b.len()
@@ -1547,7 +1607,7 @@ impl std::fmt::Debug for Value {
             Value::Number(n) => write!(f, "{n}"),
             Value::String(s) => write!(f, "{:?}", String::from_utf8_lossy(s)),
             Value::BigNum(s) => write!(f, "BigNum({:?})", String::from_utf8_lossy(s)),
-            Value::Array(a) => f.debug_list().entries(a.iter()).finish(),
+            Value::Array(a) => f.debug_list().entries(a.items.iter()).finish(),
             Value::Object(o) => {
                 let mut m = f.debug_map();
                 for (k, v) in o.iter() {

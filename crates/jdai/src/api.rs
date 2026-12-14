@@ -542,7 +542,7 @@ fn reads_as_default(r: &ReadOptions) -> bool {
 fn has_view(v: &Value) -> bool {
     match v {
         Value::Nd(a) => matches!(a.buf, Buffer::View { .. }),
-        Value::Array(items) => items.iter().any(has_view),
+        Value::Array(items) => items.items.iter().any(has_view),
         Value::Object(m) => m.iter().any(|(_, x)| has_view(x)),
         _ => false,
     }
@@ -561,9 +561,15 @@ fn owned(v: Value) -> Value {
             a.buf = Buffer::copy_of(&a.buf);
             Value::Nd(Arc::new(a))
         }
-        Value::Array(items) => Value::Array(Arc::new(
-            Arc::unwrap_or_clone(items).into_iter().map(owned).collect(),
-        )),
+        Value::Array(items) => {
+            // the record mark survives the copy (C++ jdata keeps it too)
+            let items = Arc::unwrap_or_clone(items);
+            let records = items.records;
+            Value::Array(Arc::new(crate::value::Recs {
+                items: items.items.into_iter().map(owned).collect(),
+                records,
+            }))
+        }
         Value::Object(m) => Value::Object(Arc::new(
             Arc::unwrap_or_clone(m)
                 .into_iter()
@@ -1460,7 +1466,7 @@ fn set_at(v: &mut Value, steps: &[crate::mmap::MmapStep], val: Value) -> Result<
             unreachable!("checked an array")
         };
         let a = std::sync::Arc::make_mut(a);
-        return set_at(&mut a[s.i as usize], &steps[1..], val);
+        return set_at(&mut a.items[s.i as usize], &steps[1..], val);
     }
 
     if !v.is_object() {

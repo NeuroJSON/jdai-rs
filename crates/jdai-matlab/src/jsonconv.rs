@@ -196,7 +196,7 @@ fn scan(v: &Value, s: &mut Scan, level: i32) {
     match v {
         Value::Array(items) => {
             s.depth = s.depth.max(level);
-            for x in items.iter() {
+            for x in items.items.iter() {
                 scan(x, s, level + 1);
             }
         }

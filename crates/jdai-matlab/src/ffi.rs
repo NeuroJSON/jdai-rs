@@ -391,7 +391,7 @@ pub unsafe extern "C" fn jdai_mex_load_json(
                 // several documents come back as one list; one document is itself
                 docs = if nroots > 1 {
                     match v {
-                        jdai::value::Value::Array(items) => (*items).clone(),
+                        jdai::value::Value::Array(items) => items.items.clone(),
                         other => vec![other],
                     }
                 } else {
@@ -425,7 +425,7 @@ pub unsafe extern "C" fn jdai_mex_load_json(
                 let mut rv = jdai::value::Value::list(docs.clone());
                 if jdai::replace::jdata_replace(&mut rv).unwrap_or(false) {
                     if let jdai::value::Value::Array(items) = rv {
-                        docs = (*items).clone();
+                        docs = items.items.clone();
                     }
                 }
             }

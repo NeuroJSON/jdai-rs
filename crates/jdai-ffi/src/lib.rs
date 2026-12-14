@@ -507,7 +507,7 @@ pub extern "C" fn jdai_kind_of(v: *const jdai_value) -> c_int {
 pub extern "C" fn jdai_size(v: *const jdai_value) -> usize {
     guard(0, || match borrow(v) {
         Some(v) => Ok(match v {
-            Value::Array(a) => a.len(),
+            Value::Array(a) => a.items.len(),
             Value::Object(o) => o.len(),
             Value::Nd(a) => a.numel(),
             Value::Null => 0,
@@ -626,7 +626,9 @@ pub unsafe extern "C" fn jdai_get_string(v: *const jdai_value, len: *mut usize) 
 pub extern "C" fn jdai_array_get(v: *const jdai_value, i: usize) -> *const jdai_value {
     guard(ptr::null(), || match borrow(v) {
         Some(v) => match v {
-            Value::Array(a) if i < a.len() => Ok(&a[i] as *const Value as *const jdai_value),
+            Value::Array(a) if i < a.items.len() => {
+                Ok(&a.items[i] as *const Value as *const jdai_value)
+            }
             Value::Array(_) => Err(Error::bad("array index out of range")),
             _ => Err(Error::bad("jdai_array_get: not an array")),
         },

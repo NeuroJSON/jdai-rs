@@ -115,7 +115,7 @@ pub fn convert(v: &Value, a: &mut Arena, ctx: &mut Ctx, pos: &mut Pos) -> i32 {
         // here; the _ByteStream_ field case is handled by the object conversion)
         Value::BigNum(bytes) => a.chars(bytes),
         Value::Nd(nd) => ndarray_node(nd, a),
-        Value::Array(items) => list_node(items, a, ctx, pos),
+        Value::Array(items) => list_node(items.as_slice(), a, ctx, pos),
         Value::Object(pairs) => object_node(pairs, a, ctx, pos),
         Value::Ext(e) => extension_node(e, a),
     }
@@ -807,7 +807,7 @@ fn cell_of(col: &Value, e: usize, count: usize, nrec: usize, a: &mut Arena, ctx:
             // a SoA column's values: the gateway's list classifies them by the value
             // the decode left (an annotation there is no longer an object)
             let mut subpos = Pos::new(Vec::new(), &[]);
-            return list_node(sub, a, ctx, &mut subpos);
+            return list_node(sub.as_slice(), a, ctx, &mut subpos);
         }
 
         let mut subpos = Pos::new(Vec::new(), &[]);

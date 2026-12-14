@@ -170,7 +170,7 @@ impl ValueBuilder {
 
         let n = hint.min(1 << 20);
         match &mut frame.v {
-            Value::Array(a) => Arc::make_mut(a).reserve(n),
+            Value::Array(a) => Arc::make_mut(a).items.reserve(n),
             Value::Object(m) => Arc::make_mut(m).reserve(n),
             _ => {}
         }
@@ -319,8 +319,8 @@ pub fn emit(v: &Value, b: &mut dyn Builder) -> Result<()> {
         Value::String(s) => b.string(s)?,
         Value::BigNum(s) => b.bignum(s)?,
         Value::Array(items) => {
-            b.begin_array(items.len())?;
-            for item in items.iter() {
+            b.begin_array(items.items.len())?;
+            for item in items.items.iter() {
                 emit(item, b)?;
             }
             b.end_array()?;

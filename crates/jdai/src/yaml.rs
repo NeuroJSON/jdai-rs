@@ -882,7 +882,7 @@ impl Parser<'_> {
         let mut merged: Vec<(Key, Value)> = Vec::new();
         for mg in &merges {
             let src: Vec<Value> = if let Value::Array(a) = mg {
-                a.to_vec()
+                a.items.clone()
             } else {
                 vec![mg.clone()]
             };
@@ -2057,11 +2057,11 @@ impl YamlWriter<'_> {
                 }
             }
             Value::Array(items) => {
-                if items.is_empty() {
+                if items.items.is_empty() {
                     return Ok("[]".into());
                 }
                 let mut r = String::from("[");
-                for (k, it) in items.iter().enumerate() {
+                for (k, it) in items.items.iter().enumerate() {
                     if k > 0 {
                         r.push_str(", ");
                     }

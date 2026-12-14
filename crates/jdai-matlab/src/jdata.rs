@@ -183,6 +183,7 @@ fn rewrite(v: &Value, path: &mut Vec<u32>, repl: &HashMap<Vec<u32>, Value>) -> V
     match v {
         Value::Array(items) => Value::list(
             items
+                .items
                 .iter()
                 .enumerate()
                 .map(|(i, x)| {
