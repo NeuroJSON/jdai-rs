@@ -87,6 +87,35 @@ jobs:
         env:
           JDI: ${{ github.workspace }}/jdi
 
+  matlab:
+    name: matlab (test_jdai.m's ten modes against jsonlab, in Octave)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # the C++ jdai repository, for test_jdai.m and its reference data (public)
+      - uses: actions/checkout@v4
+        with:
+          repository: NeuroJSON/jdai
+          path: jdi
+      # jsonlab, the .m reference the MEX is compared against (public; its
+      # readers and writers carry the Backend/jdai hooks — loadbj.m dispatches
+      # to jdai.loadbj when the MEX is on the path)
+      - uses: actions/checkout@v4
+        with:
+          repository: NeuroJSON/jsonlab
+          path: jsonlab
+      - uses: dtolnay/rust-toolchain@stable
+      # Octave and mkoctfile, plus the libraries the MEX links (liblzma)
+      - name: Octave
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq octave liboctave-dev liblzma-dev
+      - uses: Swatinem/rust-cache@v2
+      # make matlab builds the MEX with mkoctfile; make matlab-test runs
+      # test_jdai.m's ten modes and fails when any mode reports a difference
+      - name: make matlab-test
+        run: make matlab-test JSONLAB=${{ github.workspace }}/jsonlab JDAI_CPP=${{ github.workspace }}/jdi
+
   wasm:
     name: wasm32 build (jdai without xz)
     runs-on: ubuntu-24.04
