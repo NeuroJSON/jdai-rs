@@ -65,6 +65,9 @@ extern int jdai_mex_zip(const uint8_t *input, int64_t input_len, const char *met
                         int level, int unzip,
                         uint8_t **out, int64_t *out_len,
                         char *err_id, int err_idlen, char *err_msg, int err_msglen);
+/* Free a block one of the save/zip entry points allocated (Rust's allocator, not
+ * the C library's), so the shim never frees Rust memory with free(). */
+extern void jdai_mex_free(uint8_t *p, int64_t len);
 
 #define JDAI_ERR_ID_LEN 64
 #define JDAI_ERR_MSG_LEN 1024
@@ -1717,7 +1720,7 @@ static void do_save(int nlhs, mxArray *plhs[], const mxArray *rootin,
         }
     }
 
-    free(out);
+    jdai_mex_free(out, out_len);
 }
 
 /* Fill the savejson options from the opt struct (the gateway's JsonSaver
@@ -1842,7 +1845,7 @@ static void do_save_json(int nlhs, mxArray *plhs[], const mxArray *rootin,
         }
     }
 
-    free(out);
+    jdai_mex_free(out, out_len);
 }
 
 /* ----------------------------------------------------------------------
@@ -1898,7 +1901,7 @@ static void do_zip(int nlhs, mxArray *plhs[], const mxArray *in,
         plhs[0] = a;
     }
 
-    free(out);
+    jdai_mex_free(out, out_len);
 }
 
 /* ---------------------------------------------------------------------- */

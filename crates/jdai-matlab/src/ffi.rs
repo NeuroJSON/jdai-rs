@@ -105,6 +105,28 @@ where
     }
 }
 
+/// Free memory one of the save/zip entry points allocated and handed back through
+/// `out`. The shim calls this instead of `free()`, so the allocator that produced
+/// the block (Rust's global allocator, not necessarily the C library's) is the one
+/// that reclaims it. `len` is the length the entry point wrote to `out_len`; it
+/// rebuilds the allocation's layout (`len` bytes, align 1, and never zero-sized).
+///
+/// # Safety
+/// `p` is null, or a block exactly as [`jdai_mex_save`], [`jdai_mex_save_json`] or
+/// [`jdai_mex_zip`] allocated it with the matching `len`, freed at most once.
+#[no_mangle]
+pub unsafe extern "C" fn jdai_mex_free(p: *mut u8, len: i64) {
+    if p.is_null() {
+        return;
+    }
+    let layout = match std::alloc::Layout::from_size_align(len.max(1) as usize, 1) {
+        Ok(l) => l,
+        Err(_) => return,
+    };
+    // SAFETY: `p` is a block one of those entry points allocated with this layout.
+    unsafe { std::alloc::dealloc(p, layout) };
+}
+
 /// jdai's version string, into `out` (`outlen` bytes). `0` on success.
 ///
 /// # Safety
@@ -732,7 +754,7 @@ pub unsafe extern "C" fn jdai_mex_save(
                         Err(_) => return Err(JdError::error("a too large save")),
                     };
                     // SAFETY: the layout is non-zero sized and aligned; the
-                    // allocation is handed to the shim, which frees it with free()
+                    // allocation is handed to the shim, which frees it with jdai_mex_free()
                     let p = std::alloc::alloc(layout);
                     if p.is_null() {
                         return Err(JdError::error("out of memory"));
@@ -811,7 +833,7 @@ pub unsafe extern "C" fn jdai_mex_save_json(
                         Err(_) => return Err(JdError::error("a too large save")),
                     };
                     // SAFETY: the layout is non-zero sized and aligned; the
-                    // allocation is handed to the shim, which frees it with free()
+                    // allocation is handed to the shim, which frees it with jdai_mex_free()
                     let p = std::alloc::alloc(layout);
                     if p.is_null() {
                         return Err(JdError::error("out of memory"));
@@ -894,7 +916,7 @@ pub unsafe extern "C" fn jdai_mex_zip(
                 Err(_) => return Err(JdError::error("a too large zip")),
             };
             // SAFETY: the layout is non-zero sized; the allocation is handed to the
-            // shim, which frees it with free()
+            // shim, which frees it with jdai_mex_free()
             let p = std::alloc::alloc(layout);
             if p.is_null() {
                 return Err(JdError::error("out of memory"));
