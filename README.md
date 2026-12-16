@@ -25,6 +25,7 @@ the per-format breakdown.
 | `crates/jdai-ffi` | the C ABI (port of `include/jdai/jdai.h`), for C, Fortran and MATLAB callers |
 | `crates/jdai-python` | the PyO3 module (port of `bindings/python`), with numpy arrays for the N-D arrays |
 | `crates/jdai-wasm` | the wasm-bindgen module (port of `bindings/wasm`), for browsers and Node.js |
+| `crates/jdai-matlab` | the MATLAB/Octave MEX binding (port of `bindings/matlab`): jsonlab's compiled backend, built with `make matlab` |
 
 `jdai` is `#![forbid(unsafe_code)]`, and `jdai-codecs` writes no `unsafe` of its
 own. The codecs are pure Rust except `.xz`, whose LZMA2 and xz framing come from
@@ -42,7 +43,7 @@ cargo test --workspace
 
 ## Bindings
 
-The three bindings mirror `jdi`'s `bindings/` directory and carry the same
+The four bindings mirror `jdi`'s `bindings/` directory and carry the same
 option names and semantics, so a caller written against the C++ library meets
 the same API:
 
@@ -94,6 +95,17 @@ the same API:
   const f = await jd.open(file);          // a File, Blob, URL or reader
   const vol = await f.get('vol');         // only that member's bytes
   ```
+
+- **MATLAB / Octave** (`crates/jdai-matlab`) — the `jdai_mex` MEX behind
+  jsonlab's `loadbj` / `savebj` and the rest, built with `make matlab` (MATLAB's
+  `mex` when MATLAB is on the path, else Octave's `mkoctfile`) and tested with
+  `make matlab-test` against a jsonlab checkout: a Rust static library behind a
+  C shim compiled against the host's own `mex.h`, no MEX API in Rust. jsonlab's
+  `Backend` option dispatches to the MEX when it is on the path; what the
+  gateway leaves to jsonlab's `.m` code raises `jdai:unsupported` and the `.m`
+  code takes over, as with the C++ gateway. Verified under Octave; MATLAB
+  itself is not yet tested — see
+  [`crates/jdai-matlab/README.md`](crates/jdai-matlab/README.md).
 
 ## License
 
