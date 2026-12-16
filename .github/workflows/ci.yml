@@ -88,7 +88,7 @@ jobs:
           JDI: ${{ github.workspace }}/jdi
 
   matlab:
-    name: matlab (test_jdai.m's ten modes against jsonlab, in Octave)
+    name: matlab (test_jdai.m's nine modes and the UBJSON cross-check, in Octave)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -112,7 +112,10 @@ jobs:
           sudo apt-get install -y -qq octave liboctave-dev liblzma-dev
       - uses: Swatinem/rust-cache@v2
       # make matlab builds the MEX with mkoctfile; make matlab-test runs
-      # test_jdai.m's ten modes and fails when any mode reports a difference
+      # test_jdai.m's nine modes and the UBJSON cross-check (ubjson_check.sh:
+      # the reference JSON files as UBJSON, read back with jdai_mex and with
+      # jsonlab's loadubjson.m), failing when any reports a difference beyond
+      # the recorded known ones
       - name: make matlab-test
         run: make matlab-test JSONLAB=${{ github.workspace }}/jsonlab JDAI_CPP=${{ github.workspace }}/jdi
 

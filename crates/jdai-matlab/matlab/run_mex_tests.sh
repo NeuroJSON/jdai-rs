@@ -2,10 +2,16 @@
 # Copyright (c) 2026 Qianqian Fang. All rights reserved.
 # Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
 #
-# make matlab-test — run jdi's test_jdai.m in Octave for all ten modes against
-# a jsonlab checkout, and fail if any mode reports a difference.
+# make matlab-test — run jdi's test_jdai.m in Octave for all nine modes against
+# a jsonlab checkout, plus the UBJSON cross-check (test_jdai.m has no
+# loadubjson mode: an unknown mode falls through to its loadbj cases), and fail
+# if any mode reports a difference.
 #
 #   make matlab-test JSONLAB=/path/to/jsonlab JDAI_CPP=/path/to/jdi [OCTAVE=octave]
+#
+# With JDAI_CPP_MEX=/path/to/jdai_mex (the C++ gateway's MEX), the UBJSON
+# cross-check also runs the C++ MEX over the same files and requires it to
+# agree with the Rust MEX on every one.
 #
 # The MEX under test is the one `make matlab` built (this folder); the .m
 # reference is the JSONLAB checkout, and test_jdai.m and the reference data it
@@ -51,7 +57,7 @@ cp "$jdi_cpp/bindings/matlab/test_jdai.m" "$tmp/bindings/matlab/" || exit 1
 cp "$jdi_cpp/bindings/matlab/jdai.m" "$tmp/bindings/matlab/" || exit 1
 cp -r "$jdi_cpp/tests/reference" "$tmp/tests/reference" || exit 1
 
-modes="loadbj loadubjson loadjson mmap loadmsgpack loadyaml savebj savejson savemsgpack saveyaml"
+modes="loadbj loadjson mmap loadmsgpack loadyaml savebj savejson savemsgpack saveyaml"
 failed=""
 for mode in $modes; do
     echo "== matlab-test: $mode =="
@@ -80,4 +86,7 @@ if [ -n "$failed" ]; then
     echo "make matlab-test: modes with differences:$failed" >&2
     exit 1
 fi
-echo "make matlab-test: all ten modes report no difference"
+echo "make matlab-test: all nine modes report no difference"
+
+# the UBJSON cross-check, in its own script (one Octave process per MEX)
+JDAI_CPP_MEX=${JDAI_CPP_MEX:-} sh "$here/ubjson_check.sh" || exit 1

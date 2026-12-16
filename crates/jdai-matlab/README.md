@@ -42,13 +42,22 @@ toolchain root (a directory with `rustup/` and `cargo-home/`) when the cargo on
 make matlab-test JSONLAB=/path/to/jsonlab JDAI_CPP=/path/to/jdi
 ```
 
-runs jdi's `test_jdai.m` in Octave for all ten modes (`loadbj`, `loadubjson`,
-`loadjson`, `mmap`, `loadmsgpack`, `loadyaml`, `savebj`, `savejson`,
-`savemsgpack`, `saveyaml`), each in its own Octave process, and fails when any
-mode reports a difference. The MEX under test is the one `make matlab` built;
-the `.m` reference is the jsonlab checkout; `test_jdai.m` and the reference
-data come from the jdai checkout, whose folder layout is copied into a
-temporary directory (the checkouts stay read-only).
+runs jdi's `test_jdai.m` in Octave for all nine modes (`loadbj`, `loadjson`,
+`mmap`, `loadmsgpack`, `loadyaml`, `savebj`, `savejson`, `savemsgpack`,
+`saveyaml`), each in its own Octave process, and fails when any mode reports a
+difference. (`test_jdai.m` has no `loadubjson` mode — an unknown mode falls
+through to its `loadbj` cases.) UBJSON reading is checked instead by
+`ubjson_check.sh`, which it runs at the end: the reference JSON files are read
+with jsonlab's `.m` code, written as UBJSON (plain and zlib-compressed), and
+read back with `jdai_mex('loadubjson')` and with `loadubjson.m` — the two must
+agree, except for the known differences recorded in the script (jsonlab's own:
+for big-endian input its element-by-element parser returns flat typed arrays
+as columns where the writer stored rows). With `JDAI_CPP_MEX=/path/to/jdai_mex`
+(the C++ gateway's MEX), that check also runs the C++ MEX over the same files
+and requires it to agree with the Rust MEX. The MEX under test is the one
+`make matlab` built; the `.m` reference is the jsonlab checkout; `test_jdai.m`
+and the reference data come from the jdai checkout, whose folder layout is
+copied into a temporary directory (the checkouts stay read-only).
 
 ## How jsonlab picks it up
 
@@ -74,10 +83,13 @@ shares: jdi's `jdai.m` and `test_jdai.m` run against this MEX unchanged.
 
 ## Status
 
-Verified under GNU Octave: the ten `test_jdai.m` modes match the C++ gateway's
+Verified under GNU Octave: the nine `test_jdai.m` modes match the C++ gateway's
 results input by input (the documented "known differences" are jsonlab's own,
-shared with the C++ gateway). **MATLAB itself is not yet tested** — the build
-and `test_jdai.m` still need a run under a licensed MATLAB.
+shared with the C++ gateway), and the UBJSON cross-check has the Rust MEX
+agreeing with the C++ MEX on all 92 generated files (the 12 files where jsonlab's
+`.m` reader differs are recorded in `ubjson_check.sh`). **MATLAB itself is not
+yet tested** — the build and `test_jdai.m` still need a run under a licensed
+MATLAB.
 
 ## License
 

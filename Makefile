@@ -7,7 +7,8 @@
 #   make pretty    cargo fmt --all, in place — run it before every commit
 #   make check     the quality gate: fmt --check, clippy -D warnings, tests
 #   make matlab    build the jdai_mex MEX (crates/jdai-matlab)
-#   make matlab-test  test_jdai.m's ten modes against a jsonlab checkout
+#   make matlab-test  test_jdai.m's nine modes and the UBJSON cross-check
+#                     against a jsonlab checkout
 # The CI's format job runs `make pretty` and fails when it changes anything.
 #
 # The toolchain: cargo needs the rustfmt and clippy components. The system
@@ -68,11 +69,14 @@ check: fmt clippy test
 #   make matlab       build jdai_mex — with MATLAB's mex when MATLAB is found,
 #                     else with Octave's mkoctfile (MATLAB=/OCTAVE= to point
 #                     elsewhere; a MATLAB that cannot run falls back to Octave)
-#   make matlab-test  run jdi's test_jdai.m in Octave for all ten modes against
-#                     a jsonlab checkout, failing when any mode reports a
-#                     difference (JSONLAB=/JDAI_CPP= to point at the checkouts)
+#   make matlab-test  run jdi's test_jdai.m in Octave for all nine modes against
+#                     a jsonlab checkout, plus the UBJSON cross-check, failing
+#                     when any mode reports a difference (JSONLAB=/JDAI_CPP= to
+#                     point at the checkouts; JDAI_CPP_MEX= a C++ jdai_mex for
+#                     the cross-check to compare the Rust MEX against)
 JSONLAB ?= ../jsonlab
 JDAI_CPP ?= ../jdi
+JDAI_CPP_MEX ?=
 OCTAVE ?= octave
 MATLAB ?= matlab
 
@@ -80,5 +84,5 @@ matlab:
 	sh crates/jdai-matlab/matlab/build_mex.sh
 
 matlab-test: matlab
-	JSONLAB=$(JSONLAB) JDAI_CPP=$(JDAI_CPP) OCTAVE=$(OCTAVE) \
+	JSONLAB=$(JSONLAB) JDAI_CPP=$(JDAI_CPP) JDAI_CPP_MEX=$(JDAI_CPP_MEX) OCTAVE=$(OCTAVE) \
 		sh crates/jdai-matlab/matlab/run_mex_tests.sh
