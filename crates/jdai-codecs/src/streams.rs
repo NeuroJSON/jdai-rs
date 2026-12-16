@@ -359,7 +359,11 @@ pub fn inflate_pieces(p: &[u8], limit: usize, expected: usize) -> Result<Pieces>
         };
         let mut tail = f.out;
         tail.drain(..hlen);
-        let sum = adler32(&tail, 1);
+        // the checksum of a large serial span on threads: one stream's whole
+        // output can be tens of megabytes, and a one-thread sum of it is a
+        // noticeable part of the decode (the C++ sums its spans with one AVX2
+        // pass; pieces up to PARALLEL_PIECE stay serial)
+        let sum = adler32_parallel(&tail, 0);
         add(&mut r, tail, sum, limit)?;
         at = end;
         if final_ {
@@ -475,7 +479,11 @@ fn decode_segment(p: &[u8], starts: &[usize], j: usize, guess: usize, limit: usi
             } else {
                 f.stopped_at.unwrap()
             },
-            sum: adler32(&f.out, 1),
+            // the sum of a large segment on threads: with one proven start
+            // covering the stream, this is the whole output, and a one-thread
+            // sum of it is a noticeable part of the decode (pieces up to
+            // PARALLEL_PIECE stay serial, so a piecewise stream's segments do)
+            sum: adler32_parallel(&f.out, 0),
             out: std::mem::take(&mut f.out),
             ok: true,
         },
