@@ -161,29 +161,31 @@ pub(crate) fn number_node(n: &jdai::value::Number, a: &mut Arena) -> i32 {
 
 /// An N-D array as a typed N-D node, its data column-major as MATLAB lays it out (the
 /// gateway's `array_of`): a char dtype a char array, a 1-D array a row, complex values
-/// split into real and imaginary planes.
+/// split into real and imaginary planes. A row-major-stored array is transposed as it
+/// is written into the arena — one pass straight into the final buffer the shim copies
+/// from, with no intermediate array and no per-element accessor calls.
 pub(crate) fn ndarray_node(nd: &NdArray, a: &mut Arena) -> i32 {
-    // MATLAB wants column-major; a row-major (or order-free) array is transposed
-    let col = if nd.order == Order::ColMajor || nd.order_free() {
-        Cow::Borrowed(nd)
-    } else {
-        Cow::Owned(nd.to_order(Order::ColMajor))
-    };
-    let arr = col.as_ref();
-
     // a 1-D typed array reads as a row (loadbj's typecast)
-    let dims: Vec<u32> = if arr.dims.len() == 1 {
-        vec![1, arr.dims[0] as u32]
+    let dims: Vec<u32> = if nd.dims.len() == 1 {
+        vec![1, nd.dims[0] as u32]
     } else {
-        arr.dims.iter().map(|&d| d as u32).collect()
+        nd.dims.iter().map(|&d| d as u32).collect()
     };
 
-    let n: usize = arr.dims.iter().map(|&d| d as usize).product();
-    let es = arr.dtype.size();
+    let es = nd.dtype.size();
+    // MATLAB wants column-major; a row-major-stored (and not order-free) array
+    // is transposed into the arena as it is written
+    let reorder = nd.order == Order::RowMajor && !nd.order_free();
+    let src = nd.bytes();
 
     // a char dtype is a char array (a byte, B, is a uint8 as the spec has it)
-    if arr.dtype == DType::Char {
-        let (off, len) = a.add_bytes(arr.bytes());
+    if nd.dtype == DType::Char {
+        let (off, len, _) = if reorder {
+            reorder_into(a, src, &nd.dims, es, false)
+        } else {
+            let (o, l) = a.add_bytes(src);
+            (o, l, -1)
+        };
         let dims_off = a.add_u32s(&dims);
         return a.push(Node {
             kind: JD_NDARRAY,
@@ -198,35 +200,275 @@ pub(crate) fn ndarray_node(nd: &NdArray, a: &mut Arena) -> i32 {
 
     let dims_off = a.add_u32s(&dims);
 
-    // a complex array's two planes, split out of the interleaved pairs
-    // (nd::split_complex); the real plane is `off`/`len`, the imaginary one at
-    // `imag_off` with the same length
-    let (off, len, imag_off) = if arr.complex {
-        let mut re: Vec<u8> = Vec::with_capacity(n * es);
-        let mut im: Vec<u8> = Vec::with_capacity(n * es);
-        for k in 0..n {
-            re.extend_from_slice(&arr.bytes()[k * 2 * es..k * 2 * es + es]);
-            im.extend_from_slice(&arr.bytes()[k * 2 * es + es..k * 2 * es + 2 * es]);
+    // a complex array's two planes, split out of the interleaved pairs; the
+    // real plane is `off`/`len`, the imaginary one at `imag_off` with the same
+    // length. A row-major array splits and transposes in the same pass.
+    let (off, len, imag_off) = if nd.complex {
+        if reorder {
+            let (ro, rl, io) = reorder_into(a, src, &nd.dims, es, true);
+            (ro, rl, io)
+        } else {
+            // the interleaved pairs split into the two planes as they copy
+            let count: usize = nd.dims.iter().map(|&d| d as usize).product();
+            let (ro, rl) = a.reserve(count * es);
+            let (io, _) = a.reserve(count * es);
+            // the two planes, borrowed as one mutable split at the second's start
+            let (left, right) = a.bytes.split_at_mut(io as usize);
+            let re_p = &mut left[ro as usize..];
+            let im_p = &mut right[..rl as usize];
+            for k in 0..count {
+                let s = &src[k * 2 * es..k * 2 * es + 2 * es];
+                let (r, i) = s.split_at(es);
+                re_p[k * es..k * es + es].copy_from_slice(r);
+                im_p[k * es..k * es + es].copy_from_slice(i);
+            }
+            (ro, rl, io)
         }
-        let (ro, rl) = a.add_bytes(&re);
-        let (io, _) = a.add_bytes(&im);
-        (ro, rl, io)
+    } else if reorder {
+        let (ro, rl, _) = reorder_into(a, src, &nd.dims, es, false);
+        (ro, rl, -1)
     } else {
-        let (o, l) = a.add_bytes(arr.bytes());
+        let (o, l) = a.add_bytes(src);
         (o, l, -1)
     };
 
     a.push(Node {
         kind: JD_NDARRAY,
-        cls: class_of(arr.dtype),
+        cls: class_of(nd.dtype),
         off,
         len,
         dims_off,
         ndims: dims.len() as i32,
         imag_off,
-        complex: i32::from(arr.complex),
+        complex: i32::from(nd.complex),
         ..Default::default()
     })
+}
+
+/// Transpose `src` (n elements of `es` bytes, stored row-major) into a reserved
+/// arena range laid out column-major: the source is walked in its own memory
+/// order — the last axis fastest — and every element is written straight into
+/// its final position, so the reorder costs one pass and no intermediate
+/// buffer. With `split`, each source element is an interleaved real/imaginary
+/// pair of `es` bytes and the two planes are filled by the same walk (the real
+/// plane first, then the imaginary one).
+fn reorder_into(
+    a: &mut Arena,
+    src: &[u8],
+    dims: &[u64],
+    es: usize,
+    split: bool,
+) -> (i32, i32, i32) {
+    let n = dims.len();
+    let count: usize = dims.iter().map(|&d| d as usize).product();
+
+    // the destination strides, column-major
+    let mut dst = vec![0usize; n];
+    let mut acc = 1usize;
+    for k in 0..n {
+        dst[k] = acc;
+        acc *= dims[k] as usize;
+    }
+
+    let (off, len) = a.reserve(if split { 2 * count * es } else { count * es });
+    // borrow the reserved range as one mutable slice, split into the two planes
+    let (re_p, mut im_p) = {
+        let base = &mut a.bytes[off as usize..off as usize + len as usize];
+        if split {
+            let (r, i) = base.split_at_mut(count * es);
+            (r, Some(i))
+        } else {
+            (base, None)
+        }
+    };
+
+    let esrc = if split { 2 * es } else { es };
+
+    // the source strides, row-major: the position of the element at the
+    // coordinates the destination walk carries
+    let mut srcs = vec![0usize; n];
+    let mut acc = 1usize;
+    for k in (0..n).rev() {
+        srcs[k] = acc;
+        acc *= dims[k] as usize;
+    }
+
+    // One thread per megabyte of payload, up to the codec worker count: each
+    // owns a slab of the destination (its own slice, the writes disjoint),
+    // walks the slab in column-major order and reads the element it needs out
+    // of the source by its row-major position. A small array stays on one
+    // thread — starting them costs more than the copy.
+    let total = count * es * if split { 2 } else { 1 };
+    let nt = std::cmp::min(
+        jdai_codecs::parallel::threads(),
+        std::cmp::max(1, total >> 20),
+    );
+
+    if nt <= 1 || count == 0 {
+        reorder_walk(&mut [re_p], &mut im_p, src, dims, &dst, es, esrc, split);
+    } else {
+        // the slab boundaries in destination elements
+        let bounds: Vec<usize> = (0..=nt).map(|k| count * k / nt).collect();
+
+        std::thread::scope(|s| {
+            let mut hs = Vec::with_capacity(nt);
+            // cut the destination into one slab per thread, each its own slice
+            // (the writes are then disjoint without any unsafe): the real plane
+            // and, when split, the imaginary one, at the slab boundaries
+            let mut r_re = re_p;
+            let mut r_im = im_p;
+            for k in 0..nt {
+                let numel = bounds[k + 1] - bounds[k];
+                if numel == 0 {
+                    continue;
+                }
+                let (my_re, rest_re) = r_re.split_at_mut(numel * es);
+                r_re = rest_re;
+                // the imaginary plane, cut the same way (an owned Option in and
+                // out, so no borrow outlives the cut)
+                let (my_im, r_im2) = match r_im {
+                    Some(r) => {
+                        let (m, rest) = r.split_at_mut(numel * es);
+                        (Some(m), Some(rest))
+                    }
+                    None => (None, None),
+                };
+                r_im = r_im2;
+                let (d0, d1) = (bounds[k], bounds[k + 1]);
+                // the strides travel with the thread (they are small, and the
+                // closure cannot borrow them across the spawns)
+                let srcs_c = srcs.clone();
+                let dims_c = dims.to_vec();
+                hs.push(s.spawn(move || {
+                    reorder_slab(my_re, my_im, src, &dims_c, &srcs_c, d0, d1, es, esrc, split);
+                }));
+            }
+            for h in hs {
+                let _ = h.join();
+            }
+        });
+    }
+
+    // the node's length is one plane's; the imaginary plane starts where the
+    // real one ends
+    (
+        off,
+        if split { len / 2 } else { len },
+        if split { off + len / 2 } else { -1 },
+    )
+}
+
+/// Fill the destination from the source with one walk: the source in its own
+/// memory order (the last axis fastest), every element written straight into
+/// its column-major position. `re`/`im` are the destination's real plane and,
+/// for a complex array, its imaginary one.
+#[allow(clippy::too_many_arguments)]
+fn reorder_walk(
+    re: &mut [&mut [u8]],
+    im: &mut Option<&mut [u8]>,
+    src: &[u8],
+    dims: &[u64],
+    dst: &[usize],
+    es: usize,
+    esrc: usize,
+    split: bool,
+) {
+    let n = dims.len();
+    let count: usize = dims.iter().map(|&d| d as usize).product();
+    let mut idx = vec![0usize; n];
+
+    for p in 0..count {
+        let mut d = 0usize;
+        for k in 0..n {
+            d += idx[k] * dst[k];
+        }
+
+        let q = &src[p * esrc..p * esrc + esrc];
+        let o = d * es;
+        if split {
+            let (r, i) = q.split_at(es);
+            re[0][o..o + es].copy_from_slice(r);
+            if let Some(ip) = im.as_mut() {
+                ip[o..o + es].copy_from_slice(i);
+            }
+        } else {
+            re[0][o..o + es].copy_from_slice(q);
+        }
+
+        // carry into the next axis of the row-major memory order, starting
+        // from the fastest one, and stop once it wraps around past the slowest
+        let mut m = n - 1;
+        loop {
+            idx[m] += 1;
+            if idx[m] < dims[m] as usize {
+                break;
+            }
+            idx[m] = 0;
+            if m == 0 {
+                break;
+            }
+            m -= 1;
+        }
+    }
+}
+
+/// Fill one destination slab (elements `d0..d1`, column-major, the first axis
+/// fastest) from the source, reading each element by its row-major position.
+/// The slab is the thread's own slice, so the writes are disjoint.
+#[allow(clippy::too_many_arguments)]
+fn reorder_slab(
+    re: &mut [u8],
+    mut im: Option<&mut [u8]>,
+    src: &[u8],
+    dims: &[u64],
+    srcs: &[usize],
+    d0: usize,
+    d1: usize,
+    es: usize,
+    esrc: usize,
+    split: bool,
+) {
+    let n = dims.len();
+    let mut idx = vec![0usize; n];
+    // the slab's first element's coordinates: d0 is a column-major position,
+    // so the first axis runs fastest and each modulus is that axis's extent
+    let mut p = d0;
+    for j in 0..n {
+        idx[j] = p % dims[j] as usize;
+        p /= dims[j] as usize;
+    }
+
+    for d in d0..d1 {
+        let mut sp = 0usize;
+        for j in 0..n {
+            sp += idx[j] * srcs[j];
+        }
+        let q = &src[sp * esrc..sp * esrc + esrc];
+        let o = (d - d0) * es;
+        if split {
+            let (r, i) = q.split_at(es);
+            re[o..o + es].copy_from_slice(r);
+            if let Some(ip) = im.as_mut() {
+                ip[o..o + es].copy_from_slice(i);
+            }
+        } else {
+            re[o..o + es].copy_from_slice(q);
+        }
+
+        // carry into the next axis of the column-major order
+        let mut m = 0;
+        loop {
+            idx[m] += 1;
+            if idx[m] < dims[m] as usize {
+                break;
+            }
+            idx[m] = 0;
+            if m + 1 == n {
+                break;
+            }
+            m += 1;
+        }
+    }
 }
 
 /// A BJData extension value (the gateway's `extension`): complex64 (type 8) a single
@@ -1364,6 +1606,108 @@ mod tests {
             &a.bytes[nd.off as usize..nd.off as usize + nd.len as usize],
             &[1, 2, 3]
         );
+    }
+
+    /// The f64s of one plane of a complex node.
+    fn plane_f64s(a: &Arena, off: i32, len: i32) -> Vec<f64> {
+        a.bytes[off as usize..off as usize + len as usize]
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+
+    /// A row-major complex array is split and transposed into the arena in one
+    /// pass: the planes come out column-major.
+    #[test]
+    fn a_row_major_complex_array_transposes_and_splits() {
+        // a 2x3 complex f64 stored row-major: element (i, j) at i * 3 + j
+        let mut bytes = Vec::new();
+        for i in 0..2u64 {
+            for j in 0..3u64 {
+                let v = (i * 3 + j) as f64;
+                bytes.extend_from_slice(&(v + 1.0).to_le_bytes());
+                bytes.extend_from_slice(&(v + 100.0).to_le_bytes());
+            }
+        }
+        let nd =
+            NdArray::from_bytes(DType::Double, vec![2, 3], Order::RowMajor, true, bytes).unwrap();
+        let mut a = Arena::new();
+        ndarray_node(&nd, &mut a);
+        let node = &a.nodes[0];
+        assert_eq!(node.kind, JD_NDARRAY);
+        assert_eq!(node.complex, 1);
+        // column-major: (0,0) (1,0) (0,1) (1,1) (0,2) (1,2), values i*3+j+1
+        assert_eq!(
+            plane_f64s(&a, node.off, node.len),
+            vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]
+        );
+        assert_eq!(
+            plane_f64s(&a, node.imag_off, node.len),
+            vec![100.0, 103.0, 101.0, 104.0, 102.0, 105.0]
+        );
+    }
+
+    /// A column-major complex array splits without being transposed — the
+    /// reorder must not run on an array that is already in MATLAB's order.
+    #[test]
+    fn a_col_major_complex_array_splits_without_transposing() {
+        // the same values stored column-major: element (i, j) at i + j * 2
+        let mut bytes = Vec::new();
+        for j in 0..3u64 {
+            for i in 0..2u64 {
+                let v = (i * 3 + j) as f64;
+                bytes.extend_from_slice(&(v + 1.0).to_le_bytes());
+                bytes.extend_from_slice(&(v + 100.0).to_le_bytes());
+            }
+        }
+        let nd =
+            NdArray::from_bytes(DType::Double, vec![2, 3], Order::ColMajor, true, bytes).unwrap();
+        let mut a = Arena::new();
+        ndarray_node(&nd, &mut a);
+        let node = &a.nodes[0];
+        // the planes keep the source (column-major) order: (0,0) (1,0) (0,1) …
+        assert_eq!(
+            plane_f64s(&a, node.off, node.len),
+            vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]
+        );
+        assert_eq!(
+            plane_f64s(&a, node.imag_off, node.len),
+            vec![100.0, 103.0, 101.0, 104.0, 102.0, 105.0]
+        );
+    }
+
+    /// The parallel reorder (an array past the per-megabyte threshold, cut
+    /// into slabs) lays the elements out exactly as the single walk does.
+    #[test]
+    fn the_parallel_reorder_lays_the_slabs_out_right() {
+        jdai_codecs::parallel::set_threads(4);
+        // a 1024x1024 f64 array, 8 MiB: element (i, j) holds i * 1024 + j
+        let mut bytes = Vec::with_capacity(1024 * 1024 * 8);
+        for i in 0..1024u64 {
+            for j in 0..1024u64 {
+                bytes.extend_from_slice(&((i * 1024 + j) as f64).to_le_bytes());
+            }
+        }
+        let nd = NdArray::from_bytes(
+            DType::Double,
+            vec![1024, 1024],
+            Order::RowMajor,
+            false,
+            bytes,
+        )
+        .unwrap();
+        let mut a = Arena::new();
+        ndarray_node(&nd, &mut a);
+        let node = &a.nodes[0];
+        // column-major position d holds the element at (d % 1024, d / 1024)
+        for &d in &[
+            0usize, 1, 1023, 1024, 1025, 262_143, 262_144, 524_287, 524_288, 1_048_575,
+        ] {
+            let o = (node.off + 8 * d as i32) as usize;
+            let v = f64::from_le_bytes(a.bytes[o..o + 8].try_into().unwrap());
+            assert_eq!(v, (d % 1024 * 1024 + d / 1024) as f64, "at d = {d}");
+        }
+        jdai_codecs::parallel::set_threads(0);
     }
 
     /// A char among the numbers keeps the cell.

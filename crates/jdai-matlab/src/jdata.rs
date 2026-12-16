@@ -141,10 +141,15 @@ pub fn decode_tree_keep(v: &Value, jdata_decode: bool) -> Result<(Value, Decoded
     }
 
     let nodes: Vec<&Value> = collected.iter().map(|(_, n)| *n).collect();
+    // The decoder leaves the arrays in their stored order: a compressed array
+    // then inflates straight into its result (the decoder's `direct` path, no
+    // intermediate buffer), and the conversion transposes each array into the
+    // arena once, as it writes it — where a ColMajor request here would have
+    // the decoder transpose every array into a buffer of its own first.
     let (outs, oks) = jdai::jdata::decode_many(
         &nodes,
         &jdai::jdata::DecodeOptions {
-            order: jdai::jdata::OrderMode::ColMajor,
+            order: jdai::jdata::OrderMode::Keep,
             ..Default::default()
         },
     )

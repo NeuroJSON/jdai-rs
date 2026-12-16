@@ -116,6 +116,15 @@ impl Arena {
         (off, b.len() as i32)
     }
 
+    /// Reserve `n` bytes in the byte arena and return their `[off, len)` range,
+    /// for a caller that fills them in place (an array's reorder writes straight
+    /// into the arena, with no intermediate buffer and no second copy).
+    pub fn reserve(&mut self, n: usize) -> (i32, i32) {
+        let off = self.bytes.len() as i32;
+        self.bytes.resize(off as usize + n, 0);
+        (off, n as i32)
+    }
+
     /// Append little-endian uint32s and return their byte-arena offset (the shim reads
     /// them back as `uint32` — an N-D array's dimensions).
     pub fn add_u32s(&mut self, v: &[u32]) -> i32 {
