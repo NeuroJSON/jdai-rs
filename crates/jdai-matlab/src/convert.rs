@@ -33,6 +33,9 @@ pub struct Ctx {
     /// loadmsgpack's rules: an extension a `struct('type', int8, 'data', uint8 row)`,
     /// an empty object `struct()` (the gateway's `msgpack_`).
     pub msgpack: bool,
+    /// loadyaml's rules: a list a cell simplified as yaml_simplify_cell does, an empty
+    /// object `struct()`, a binary `_ByteStream_` read as text (the gateway's `yaml_`).
+    pub yaml: bool,
     /// Set when a value has no mxArray form and the gateway would raise
     /// `jdai:unsupported` (an extension that is not a complex number, a
     /// column-major SoA count). The conversion fills it in and carries on; the
@@ -47,6 +50,7 @@ impl Ctx {
             needdecode: false,
             simplify,
             msgpack: false,
+            yaml: false,
             unsupported: None,
         }
     }
@@ -126,7 +130,13 @@ pub fn convert(v: &Value, a: &mut Arena, ctx: &mut Ctx, pos: &mut Pos) -> i32 {
         // here; the _ByteStream_ field case is handled by the object conversion)
         Value::BigNum(bytes) => a.chars(bytes),
         Value::Nd(nd) => ndarray_node(nd, a),
-        Value::Array(items) => list_node(items.as_slice(), a, ctx, pos),
+        Value::Array(items) => {
+            if ctx.yaml {
+                yaml_list(items.as_slice(), a, ctx, pos)
+            } else {
+                list_node(items.as_slice(), a, ctx, pos)
+            }
+        }
         Value::Object(pairs) => object_node(pairs, a, ctx, pos),
         Value::Ext(e) => {
             if ctx.msgpack {
@@ -337,6 +347,218 @@ fn list_node(items: &[Value], a: &mut Arena, ctx: &mut Ctx, pos: &mut Pos) -> i3
     a.cell(first, count)
 }
 
+/// A list as loadyaml.m builds it (the gateway's `yaml_list`): the items converted,
+/// then simplified as yaml_simplify_cell does — all numeric scalars a row (real
+/// doubles built directly, other classes MATLAB's horzcat), numeric vectors of one
+/// length the rows of a matrix, structs with the same fields a struct array (horzcat);
+/// anything else a 1xN cell. An empty list is a 0x0 cell.
+fn yaml_list(items: &[Value], a: &mut Arena, ctx: &mut Ctx, pos: &mut Pos) -> i32 {
+    if items.is_empty() {
+        // loadyaml's empty list is a 0x0 cell (loadbj's is 0x1): the gateway's
+        // mxCreateCellMatrix(0, 0). An empty cell with ndims 1 is the 0x0 one (mat_cell).
+        let first = a.nodes.len() as i32;
+        return a.push(Node {
+            kind: crate::node::JD_CELL,
+            first,
+            count: 0,
+            ndims: 1,
+            ..Default::default()
+        });
+    }
+
+    // each item converted, with the same position bookkeeping list_node uses
+    let mut roots: Vec<i32> = Vec::with_capacity(items.len());
+    for (i, it) in items.iter().enumerate() {
+        pos.path.push(i as u32);
+        let idx = convert(it, a, ctx, pos);
+        pos.path.pop();
+        roots.push(idx);
+    }
+
+    if !ctx.simplify {
+        let first = a.add_i32s(&roots);
+        return a.cell(first, roots.len() as i32);
+    }
+
+    let n = roots.len();
+
+    // the classification yaml_simplify_cell does: scalars (numeric, one element),
+    // vectors (numeric, 1xd or dx1, all of one length), structs (any struct)
+    let mut scalars = true;
+    let mut vectors = true;
+    let mut structs = true;
+    let mut len: i64 = 0;
+    for (k, &r) in roots.iter().enumerate() {
+        let nd = &a.nodes[r as usize];
+        let ne = yaml_numel(a, nd);
+        scalars &= yaml_isnum(nd) && ne == 1;
+        vectors &= yaml_isnum(nd) && yaml_isvec(a, nd) && (k == 0 || ne == len);
+        structs &= nd.kind == JD_STRUCT || nd.kind == crate::node::JD_STRUCTARRAY;
+        if k == 0 {
+            len = ne;
+        }
+    }
+
+    // the vector branch needs every item a real double (the gateway's check)
+    if vectors && !scalars {
+        vectors = roots
+            .iter()
+            .all(|&r| yaml_real_double(&a.nodes[r as usize]));
+    }
+
+    if scalars {
+        if roots
+            .iter()
+            .all(|&r| yaml_real_double(&a.nodes[r as usize]))
+        {
+            // a 1xn row of the scalars, built directly (horzcat of them); an item is
+            // its first element's value, whether a scalar node or a 1x1 array (the
+            // gateway reads mxGetPr(mx[k])[0] of each)
+            let mut data: Vec<u8> = Vec::with_capacity(n * 8);
+            for &r in &roots {
+                let v = yaml_f64s(&a.nodes[r as usize], a);
+                data.extend_from_slice(&v[0].to_le_bytes());
+            }
+            let (off, dl) = a.add_bytes(&data);
+            let dims_off = a.add_u32s(&[1, n as u32]);
+            return a.push(Node {
+                kind: JD_NDARRAY,
+                cls: JD_CL_DOUBLE,
+                off,
+                len: dl,
+                dims_off,
+                ndims: 2,
+                ..Default::default()
+            });
+        }
+        // scalars of other classes: MATLAB's horzcat ([c{:}])
+        return horzcat_node(a, &roots);
+    }
+
+    if vectors {
+        // an n x len matrix, item k its row k (all real doubles, one length)
+        let mut data: Vec<u8> = vec![0u8; n * len as usize * 8];
+        for (k, &r) in roots.iter().enumerate() {
+            // the classification gives every item exactly `len` values
+            let src = yaml_f64s(&a.nodes[r as usize], a);
+            for (j, &x) in src.iter().enumerate() {
+                let at = (j * n + k) * 8;
+                data[at..at + 8].copy_from_slice(&x.to_le_bytes());
+            }
+        }
+        let (off, dl) = a.add_bytes(&data);
+        let dims_off = a.add_u32s(&[n as u32, len as u32]);
+        return a.push(Node {
+            kind: JD_NDARRAY,
+            cls: JD_CL_DOUBLE,
+            off,
+            len: dl,
+            dims_off,
+            ndims: 2,
+            ..Default::default()
+        });
+    }
+
+    if structs {
+        // structs with the same fields (in any order): a struct array ([c{:}])
+        let mut same = true;
+        let f0: Vec<&[u8]> = yaml_fields(&a.nodes[roots[0] as usize], a);
+        for &r in &roots[1..] {
+            if yaml_fields(&a.nodes[r as usize], a) != f0 {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return horzcat_node(a, &roots);
+        }
+    }
+
+    // anything else: a 1xN cell
+    let first = a.add_i32s(&roots);
+    a.cell(first, n as i32)
+}
+
+/// MATLAB's horzcat of the nodes `roots` as one node (the gateway's `horzcat`, which
+/// calls the MATLAB function): the shim materialises the children and horzcat's them;
+/// a refusal there is `jdai:unsupported`, as the gateway's is.
+fn horzcat_node(a: &mut Arena, roots: &[i32]) -> i32 {
+    let first = a.add_i32s(roots);
+    a.push(Node {
+        kind: crate::node::JD_HORZCAT,
+        first,
+        count: roots.len() as i32,
+        ..Default::default()
+    })
+}
+
+/// The field names of a struct node, in the gateway's `sorted_fields` order (mxGetFieldNameByNumber's,
+/// sorted — the struct's fields are already in first-seen order, so this is a sort of them).
+fn yaml_fields<'a>(nd: &'a Node, a: &'a Arena) -> Vec<&'a [u8]> {
+    let mut names: Vec<&[u8]> = Vec::with_capacity(nd.nfields.max(0) as usize);
+    let mut at = nd.fields_off as usize;
+    for _ in 0..nd.nfields.max(0) {
+        let ln = u32::from_le_bytes(a.bytes[at..at + 4].try_into().unwrap()) as usize;
+        at += 4;
+        names.push(&a.bytes[at..at + ln]);
+        at += ln;
+    }
+    names.sort();
+    names
+}
+
+/// Whether a node is a MATLAB numeric (mxIsNumeric: not a char, a logical, a struct, a
+/// cell or a string; a sparse numeric is numeric, a sparse logical is not).
+fn yaml_isnum(nd: &Node) -> bool {
+    match nd.kind {
+        JD_SCALAR | JD_NDARRAY | JD_SPARS => nd.cls != JD_CL_CHAR && nd.cls != JD_CL_LOGICAL,
+        _ => false,
+    }
+}
+
+/// Whether a node is a MATLAB vector (mxIsVector: 1xN or Nx1, at least one element).
+fn yaml_isvec(a: &Arena, nd: &Node) -> bool {
+    if nd.kind == JD_SPARS {
+        // a sparse: rows `i`, cols `nfields` (the shim's mat_sparse)
+        let (r, c) = (nd.i.max(0) as u64, nd.nfields.max(0) as u64);
+        return (r == 1 || c == 1) && r * c > 0;
+    }
+    let d = node_size(a, nd);
+    d.len() == 2 && (d[0] == 1 || d[1] == 1) && (d[0] as i64 * d[1] as i64) > 0
+}
+
+/// The number of elements of a node (mxGetNumberOfElements).
+fn yaml_numel(a: &Arena, nd: &Node) -> i64 {
+    match nd.kind {
+        JD_SCALAR => 1,
+        JD_NULL => 0,
+        crate::node::JD_CHARS | crate::node::JD_TEXT => nd.len.max(0) as i64,
+        JD_NDARRAY | crate::node::JD_STRUCTARRAY => {
+            node_size(a, nd).iter().map(|&d| d as i64).product()
+        }
+        JD_SPARS => nd.i.max(0) * nd.nfields.max(0) as i64,
+        _ => 0,
+    }
+}
+
+/// Whether a node is a real double (the gateway's `real_double`: mxIsDouble, not
+/// complex, not sparse). A 1x1 scalar node is a double too (its class is the node's).
+fn yaml_real_double(nd: &Node) -> bool {
+    (nd.kind == JD_NDARRAY || nd.kind == JD_SCALAR) && nd.cls == JD_CL_DOUBLE && nd.complex == 0
+}
+
+/// A real-double node's values as f64s (its bytes; a scalar node carries its value in
+/// `d`). The vector branch only calls this on nodes `yaml_real_double` accepted.
+fn yaml_f64s(nd: &Node, a: &Arena) -> Vec<f64> {
+    if nd.kind == JD_SCALAR {
+        return vec![nd.d];
+    }
+    let src = &a.bytes[nd.off as usize..nd.off as usize + nd.len as usize];
+    src.chunks_exact(8)
+        .map(|w| f64::from_le_bytes(w.try_into().unwrap()))
+        .collect()
+}
+
 /// MATLAB's size of a node's array, without trailing singleton dims beyond 2 (the
 /// gateway's `size_of`). A [] is 0x0, so a list of nulls is never joined (its items'
 /// numel is 0, as the gateway's join refuses empty items).
@@ -540,8 +762,8 @@ fn object_node(pairs: &[(Key, Value)], a: &mut Arena, ctx: &mut Ctx, pos: &mut P
     }
 
     if pairs.is_empty() {
-        if ctx.msgpack {
-            // loadmsgpack: an empty object is struct() (loadbj's is [])
+        if ctx.msgpack || ctx.yaml {
+            // loadmsgpack, loadyaml: an empty object is struct() (loadbj's is [])
             return a.push(Node {
                 kind: JD_STRUCT,
                 first: 0,
@@ -594,8 +816,10 @@ fn object_node(pairs: &[(Key, Value)], a: &mut Arena, ctx: &mut Ctx, pos: &mut P
     let mut roots: Vec<i32> = Vec::with_capacity(vals.len());
     for (k, v) in vals.iter().enumerate() {
         // a binary _ByteStream_ field is an H value of raw bytes (a uint8 row, as
-        // loadbj.m); the name comparison is the gateway's field_name("_ByteStream_")
-        if names[k] == bytestream {
+        // loadbj.m); the name comparison is the gateway's field_name("_ByteStream_").
+        // loadyaml reads it as text (the gateway's `!yaml_` guard), as loadmsgpack's
+        // parser never yields one.
+        if names[k] == bytestream && !ctx.yaml {
             if let Value::BigNum(b) = v {
                 let (off, len) = a.add_bytes(b);
                 let dims_off = a.add_u32s(&[1, b.len() as u32]);
@@ -1254,5 +1478,83 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!((re, im), (1.0, 2.0));
+    }
+
+    /// Parse `text` as YAML and convert it under loadyaml's rules; returns the arena
+    /// and the root node index.
+    fn conv_yaml(text: &str) -> (Arena, i32) {
+        let jo = jdai::json::JsonReadOptions {
+            big_integers: false,
+            ..Default::default()
+        };
+        let docs = jdai::yaml::parse_documents(text.as_bytes(), &jo).expect("the text parses");
+        assert_eq!(docs.len(), 1, "one document");
+        let (v, _, decoded) = decode_tree(&docs[0], true).expect("the annotations decode");
+        let mut ctx = Ctx::new(true);
+        ctx.yaml = true;
+        let mut arena = Arena::new();
+        let mut pos = Pos::new(Vec::new(), &decoded);
+        let root = convert(&v, &mut arena, &mut ctx, &mut pos);
+        (arena, root)
+    }
+
+    /// A list of numbers is a 1xn row under loadyaml's rules, as under loadbj's.
+    #[test]
+    fn yaml_scalar_list_is_a_row() {
+        let (a, root) = conv_yaml("- 1\n- 2\n- 3");
+        let nd = &a.nodes[root as usize];
+        assert_eq!(nd.kind, JD_NDARRAY);
+        assert_eq!(nd.cls, JD_CL_DOUBLE);
+        assert_eq!(dims(&a, nd), vec![1, 3]);
+        let v: Vec<f64> = a.bytes[nd.off as usize..nd.off as usize + nd.len as usize]
+            .chunks_exact(8)
+            .map(|w| f64::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        assert_eq!(v, vec![1.0, 2.0, 3.0]);
+    }
+
+    /// A list of vectors of one length is the rows of a matrix (item k its row k).
+    #[test]
+    fn yaml_vector_list_is_a_matrix() {
+        let (a, root) = conv_yaml("- [1, 2]\n- [3, 4]");
+        let nd = &a.nodes[root as usize];
+        assert_eq!(nd.kind, JD_NDARRAY);
+        assert_eq!(dims(&a, nd), vec![2, 2]);
+        let v: Vec<f64> = a.bytes[nd.off as usize..nd.off as usize + nd.len as usize]
+            .chunks_exact(8)
+            .map(|w| f64::from_le_bytes(w.try_into().unwrap()))
+            .collect();
+        // column-major: 1 3 / 2 4
+        assert_eq!(v, vec![1.0, 3.0, 2.0, 4.0]);
+    }
+
+    /// A list of logicals stays a cell: mxIsNumeric(logical) is false, so neither the
+    /// scalar nor the vector branch takes them (loadbj would join them into a row).
+    #[test]
+    fn yaml_logical_list_stays_a_cell() {
+        let (a, root) = conv_yaml("- true\n- false");
+        let nd = &a.nodes[root as usize];
+        assert_eq!(nd.kind, JD_CELL);
+        assert_eq!(nd.count, 2);
+    }
+
+    /// An empty list is a 0x0 cell under loadyaml (loadbj's is 0x1): the node the
+    /// shim materialises as mxCreateCellMatrix(0, 0).
+    #[test]
+    fn yaml_empty_list_is_a_0x0_cell() {
+        let (a, root) = conv_yaml("e: []");
+        // the root is the struct; its only field value (the i32 list at `first`) is
+        // the empty list
+        let st = &a.nodes[root as usize];
+        assert_eq!(st.kind, JD_STRUCT);
+        let kid = i32::from_le_bytes(
+            a.bytes[st.first as usize..st.first as usize + 4]
+                .try_into()
+                .unwrap(),
+        );
+        let nd = &a.nodes[kid as usize];
+        assert_eq!(nd.kind, JD_CELL);
+        assert_eq!(nd.count, 0);
+        assert_eq!(nd.ndims, 1, "the 0x0 marker mat_cell reads");
     }
 }

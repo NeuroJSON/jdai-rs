@@ -38,6 +38,10 @@ pub const JD_TEXT: i32 = 9;
 /// of the elements' field-value node indices (i32 each, `nfields` per element, in
 /// column-major element order).
 pub const JD_STRUCTARRAY: i32 = 10;
+/// MATLAB's horzcat of the children `[first, first + count)` (loadyaml's
+/// yaml_simplify_cell joins): the shim materialises them and calls horzcat, as the
+/// gateway does; a refusal there is `jdai:unsupported`.
+pub const JD_HORZCAT: i32 = 11;
 
 /// The MATLAB class a scalar / N-D array node holds (mirrors `jd_node.h`).
 pub const JD_CL_DOUBLE: i32 = 0;

@@ -57,6 +57,10 @@ extern int jdai_mex_load_msgpack(const uint8_t *input, int64_t input_len,
                                  int jdata_decode, int simplify,
                                  jd_result *res,
                                  char *err_id, int err_idlen, char *err_msg, int err_msglen);
+extern int jdai_mex_load_yaml(const uint8_t *input, int64_t input_len,
+                              int jdata_decode, int simplify,
+                              jd_result *res,
+                              char *err_id, int err_idlen, char *err_msg, int err_msglen);
 extern int jdai_mex_save(const jd_sval *obj, const char *root, const jd_sopt *opt,
                          int forceroot, int octave,
                          uint8_t **out, int64_t *out_len,
@@ -775,6 +779,31 @@ static mxArray *mat_structarray(const mat *c, const jd_node *nd)
     return r;
 }
 
+/* MATLAB's horzcat of the children (loadyaml's yaml_simplify_cell joins): the gateway
+ * calls the MATLAB function and lets its rules do the work; a refusal is the gateway's
+ * unsupported("a list horzcat refuses"). */
+static mxArray *mat_horzcat(const mat *c, const jd_node *nd)
+{
+    mxArray *r = NULL;
+    mxArray **in;
+    int64_t k;
+    int n = (int)nd->count;
+
+    if (n <= 0) {
+        return mxCreateDoubleMatrix(0, 0, mxREAL);
+    }
+
+    in = (mxArray **)mxMalloc((size_t)n * sizeof(mxArray *));
+    for (k = 0; k < n; ++k) {
+        in[k] = mat_node(c, mat_child(c, nd, (int)k));
+    }
+    if (mexCallMATLAB(1, &r, n, in, "horzcat") != 0) {
+        raise_unsupported("a list horzcat refuses");
+    }
+    mxFree(in);
+    return r;
+}
+
 static mxArray *mat_node(const mat *c, int idx)
 {
     const jd_node *nd = &c->nodes[idx];
@@ -796,6 +825,8 @@ static mxArray *mat_node(const mat *c, int idx)
             return mat_struct(c, nd);
         case JD_STRUCTARRAY:
             return mat_structarray(c, nd);
+        case JD_HORZCAT:
+            return mat_horzcat(c, nd);
         case JD_SPARS:
             return mat_sparse(nd, c->bytes);
         case JD_SOA:
@@ -1129,6 +1160,57 @@ static void do_load_msgpack(int nlhs, mxArray *plhs[], const mxArray *input, con
     bytes = input_bytes(input, &len, &owned);
     st = jdai_mex_load_msgpack(bytes, len, jdata_decode, simplify, &res,
                                err_id, (int)sizeof(err_id), err_msg, (int)sizeof(err_msg));
+    if (owned) {
+        mxFree((void *)bytes);
+    }
+    if (st != 0) {
+        raise_error(err_id, err_msg);
+    }
+
+    c.nodes = res.nodes;
+    c.n_nodes = res.n_nodes;
+    c.bytes = res.bytes;
+
+    if (nlhs > 0) {
+        plhs[0] = res.n_nodes > 0 ? mat_node(&c, (int)res.root) : mxCreateDoubleMatrix(0, 0, mxREAL);
+    }
+    if (nlhs > 1) {
+        plhs[1] = mxCreateLogicalScalar(res.needdecode != 0);
+    }
+}
+
+/* ----------------------------------------------------------------------
+ * loadyaml
+ * ---------------------------------------------------------------------- */
+
+static void do_load_yaml(int nlhs, mxArray *plhs[], const mxArray *input, const mxArray *opt)
+{
+    char err_id[JDAI_ERR_ID_LEN], err_msg[JDAI_ERR_MSG_LEN];
+    jd_result res;
+    mat c;
+    int64_t len = 0;
+    int owned;
+    const uint8_t *bytes;
+    int st;
+    int jdata_decode, simplify;
+
+    err_id[0] = err_msg[0] = '\0';
+    memset(&res, 0, sizeof(res));
+
+    /* the gateway's load_yaml: the options it refuses leave it to loadyaml.m */
+    if (opt_num(opt, "UseMap", 0) != 0 || opt_get(opt, "ObjectID") ||
+            opt_num(opt, "Raw", 0) != 0 || opt_get(opt, "Encoding") ||
+            opt_get(opt, "WebOptions") || opt_num(opt, "FastArrayParser", 1) == 0 ||
+            nlhs > 2) {
+        raise_unsupported("these options");
+    }
+
+    jdata_decode = (int)opt_num(opt, "JDataDecode", 1);
+    simplify = (int)opt_num(opt, "SimplifyCell", 1);
+
+    bytes = input_bytes(input, &len, &owned);
+    st = jdai_mex_load_yaml(bytes, len, jdata_decode, simplify, &res,
+                            err_id, (int)sizeof(err_id), err_msg, (int)sizeof(err_msg));
     if (owned) {
         mxFree((void *)bytes);
     }
@@ -1991,6 +2073,16 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
             mexErrMsgIdAndTxt("jdai:usage", "jdai.loadmsgpack(input): no input");
         }
         do_load_msgpack(nlhs, plhs, prhs[1], opt);
+        return;
+    }
+
+    if (strcmp(cmd, "loadyaml") == 0) {
+        const mxArray *opt = nrhs > 2 ? prhs[2] : NULL;
+        mxFree(cmd);
+        if (nrhs < 2) {
+            mexErrMsgIdAndTxt("jdai:usage", "jdai.loadyaml(input): no input");
+        }
+        do_load_yaml(nlhs, plhs, prhs[1], opt);
         return;
     }
 

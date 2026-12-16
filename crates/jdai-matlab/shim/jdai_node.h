@@ -56,11 +56,14 @@ enum {
                      * eval'd text: code points above a byte); `len` is the number of
                      * codes. `count` 1 with no codes is a 0x0 char array (the '' the
                      * eval'd literal gives) */
-    JD_STRUCTARRAY  /* an N-D struct array (loadjson's struct join): `fields_off`/
+    JD_STRUCTARRAY, /* an N-D struct array (loadjson's struct join): `fields_off`/
                      * `nfields` the names, `dims_off`/`ndims` the dimensions (uint32
                      * each), `first`/`count` a byte-arena range of the elements'
                      * field-value node indices (i32 each, `nfields` per element, in
                      * column-major element order) */
+    JD_HORZCAT      /* MATLAB's horzcat of the children [first, first + count): the
+                     * shim materialises them and calls horzcat (loadyaml's
+                     * yaml_simplify_cell joins); a refusal is jdai:unsupported */
 };
 
 /* The MATLAB class a JD_SCALAR / JD_NDARRAY node holds — the mx*_CLASS values, which
