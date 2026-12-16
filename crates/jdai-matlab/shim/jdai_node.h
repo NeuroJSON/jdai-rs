@@ -284,4 +284,26 @@ int jdai_mex_save_json(const jd_sval *obj, const char *root, const jd_jsopt *opt
                        uint8_t **out, int64_t *out_len,
                        char *err_id, int err_idlen, char *err_msg, int err_msglen);
 
+/* The options of a saveyaml (the gateway's YamlSaver reads them off the opt
+ * struct). The strings are null when the option is absent; the ints carry the
+ * option's value or its default, so the refusals can be raised. */
+typedef struct jd_ysopt {
+    int indent;                    /* Indent (default 2) */
+    const char *float_format;      /* FloatFormat (default "%.10g") */
+    const char *int_format;        /* IntFormat (default "%.0f") */
+    int parselogical;              /* ParseLogical (default 1) */
+    int unpackhex;                 /* UnpackHex (default 1) */
+    int emptyasnull;               /* EmptyArrayAsNull (default 0) */
+    int multidocument;             /* MultiDocument (default 0) */
+} jd_ysopt;
+
+/* saveyaml: the value `obj` saved under the root `root` (null or empty for
+ * none) as YAML text, the options `opt`. The UTF-8 text comes back malloc'd in
+ * `*out` with its length in `*out_len` (the system allocator, as the staticlib
+ * uses it); the shim copies it into the mxArray and frees `*out` with
+ * jdai_mex_free(). `0` on success. */
+int jdai_mex_save_yaml(const jd_sval *obj, const char *root, const jd_ysopt *opt,
+                       uint8_t **out, int64_t *out_len,
+                       char *err_id, int err_idlen, char *err_msg, int err_msglen);
+
 #endif /* JDAI_NODE_H */

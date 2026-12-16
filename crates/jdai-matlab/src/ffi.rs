@@ -976,6 +976,85 @@ pub unsafe extern "C" fn jdai_mex_save_json(
     )
 }
 
+/// saveyaml: the YAML text of the value `obj` (the tree the shim described)
+/// under the root `root` (null or empty for none), with the options `opt`. The
+/// UTF-8 text comes back malloc'd in `*out` with its length in `*out_len` (the
+/// system allocator, as the staticlib uses it); the shim copies it into the
+/// mxArray and frees `*out` with jdai_mex_free(). `0` on success; a refused
+/// option or value raises `jdai:unsupported`.
+///
+/// # Safety
+/// `obj`, `root` and `opt` are valid for the duration of the call (the shim
+/// keeps them alive); `out` and `out_len` are writable; `err_id` and `err_msg`
+/// are each either null or a writable buffer of `err_idlen` / `err_msglen`
+/// bytes.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn jdai_mex_save_yaml(
+    obj: *const crate::save::Sval,
+    root: *const c_char,
+    opt: *const crate::yamlsave::YSo,
+    out: *mut *mut u8,
+    out_len: *mut i64,
+    err_id: *mut c_char,
+    err_idlen: c_int,
+    err_msg: *mut c_char,
+    err_msglen: c_int,
+) -> c_int {
+    guarded(
+        || {
+            let text = (|| {
+                if obj.is_null() || opt.is_null() || out.is_null() || out_len.is_null() {
+                    return Err(crate::save::Unsupported("a missing save input".into()));
+                }
+                // SAFETY: `obj`, `opt` and `root` are valid per the contract
+                let obj = unsafe { &*obj };
+                let opt = unsafe { &*opt };
+                let root = if root.is_null() {
+                    None
+                } else {
+                    // SAFETY: `root` is a NUL-terminated C string per the contract
+                    Some(
+                        std::ffi::CStr::from_ptr(root)
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                };
+                crate::yamlsave::save_yaml(obj, root.as_deref(), opt)
+            })();
+
+            match text {
+                Ok(text) => {
+                    let bytes = text.as_bytes();
+                    let n = bytes.len();
+                    let layout = match std::alloc::Layout::from_size_align(n.max(1), 1) {
+                        Ok(l) => l,
+                        Err(_) => return Err(JdError::error("a too large save")),
+                    };
+                    // SAFETY: the layout is non-zero sized and aligned; the
+                    // allocation is handed to the shim, which frees it with jdai_mex_free()
+                    let p = std::alloc::alloc(layout);
+                    if p.is_null() {
+                        return Err(JdError::error("out of memory"));
+                    }
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, n);
+                    // SAFETY: `out` and `out_len` are writable per the contract
+                    unsafe {
+                        *out = p;
+                        *out_len = n as i64;
+                    }
+                    Ok(0)
+                }
+                Err(crate::save::Unsupported(m)) => Err(JdError::unsupported(m)),
+            }
+        },
+        err_id,
+        err_idlen,
+        err_msg,
+        err_msglen,
+    )
+}
+
 /// zip / unzip: the bytes of `input` compressed or decompressed with the zmat
 /// `method` ('zlib', 'gzip', 'zstd', ...), as the gateway's zip/unzip do --
 /// jsonlab's zlibencode/zlibdecode and gzipencode/gzipdecode reach them before

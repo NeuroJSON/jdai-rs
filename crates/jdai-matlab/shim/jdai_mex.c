@@ -65,6 +65,9 @@ extern int jdai_mex_save(const jd_sval *obj, const char *root, const jd_sopt *op
                          int forceroot, int octave,
                          uint8_t **out, int64_t *out_len,
                          char *err_id, int err_idlen, char *err_msg, int err_msglen);
+extern int jdai_mex_save_yaml(const jd_sval *obj, const char *root, const jd_ysopt *opt,
+                              uint8_t **out, int64_t *out_len,
+                              char *err_id, int err_idlen, char *err_msg, int err_msglen);
 extern int jdai_mex_zip(const uint8_t *input, int64_t input_len, const char *method,
                         int level, int unzip,
                         uint8_t **out, int64_t *out_len,
@@ -1931,6 +1934,215 @@ static void do_save_json(int nlhs, mxArray *plhs[], const mxArray *rootin,
 }
 
 /* ----------------------------------------------------------------------
+ * saveyaml
+ * ---------------------------------------------------------------------- */
+
+/* Fill the saveyaml options from the opt struct (the gateway's YamlSaver
+ * constructor reads them; the refusals are raised by the Rust side). */
+static void fill_ysopt(jd_ysopt *o, const mxArray *opt)
+{
+    memset(o, 0, sizeof(*o));
+    o->indent = (int)opt_num(opt, "Indent", 2);
+    o->float_format = opt_str(opt, "FloatFormat");
+    o->int_format = opt_str(opt, "IntFormat");
+    o->parselogical = (int)opt_num(opt, "ParseLogical", 1) != 0;
+    o->unpackhex = (int)opt_num(opt, "UnpackHex", 1) != 0;
+    o->emptyasnull = (int)opt_num(opt, "EmptyArrayAsNull", 0) != 0;
+    o->multidocument = (int)opt_num(opt, "MultiDocument", 0) != 0;
+}
+
+/* Whether jdataencode would change v (the gateway's needs_encode): a cell or a
+ * struct when any of its values would; a char never; a number or a logical when
+ * complex, sparse or N-D; anything else (objects, maps, handles) always. */
+static int needs_encode_mx(const mxArray *v)
+{
+    int k;
+
+    if (mxIsCell(v)) {
+        for (k = 0; k < (int)mxGetNumberOfElements(v); ++k) {
+            const mxArray *e = mxGetCell(v, (mwIndex)k);
+            if (e && needs_encode_mx(e)) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if (mxIsStruct(v)) {
+        const int nf = mxGetNumberOfFields(v);
+        for (k = 0; k < (int)mxGetNumberOfElements(v); ++k) {
+            int f;
+            for (f = 0; f < nf; ++f) {
+                const mxArray *e = mxGetFieldByNumber(v, (mwIndex)k, f);
+                if (e && needs_encode_mx(e)) {
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+
+    if (mxIsChar(v)) {
+        return 0;
+    }
+
+    if (mxIsNumeric(v) || mxIsLogical(v)) {
+        return mxIsComplex(v) || mxIsSparse(v) ||
+               (mxGetNumberOfDimensions(v) > 2 && !mxIsEmpty(v));
+    }
+
+    return 1;
+}
+
+/* jdai.saveyaml(rootname, obj, opt): the gateway's save_yaml — jdataencode when
+ * the options ask for encoding or a value needs it, then saveyaml.m's writer. */
+static void do_save_yaml(int nlhs, mxArray *plhs[], const mxArray *rootin,
+                         const mxArray *obj, const mxArray *opt)
+{
+    char *rn = (mxIsChar(rootin) && rootin) ? mxArrayToString(rootin) : NULL;
+    jd_ysopt ysopt;
+    jd_sval *tree;
+    uint8_t *out = NULL;
+    int64_t out_len = 0;
+    char err_id[JDAI_ERR_ID_LEN], err_msg[JDAI_ERR_MSG_LEN];
+    mxArray *enc = NULL;
+    int st;
+    int optenc;
+    char *cs;
+
+    err_id[0] = err_msg[0] = '\0';
+
+    /* the gateway's save_yaml: the options it refuses leave it to saveyaml.m */
+    if (opt_get(opt, "Encoding")) {
+        raise_unsupported("these options");
+    }
+
+    if ((!rn || rn[0] == '\0') && opt_num(opt, "ForceRootName", 0) != 0) {
+        raise_unsupported("ForceRootName without a root name");
+    }
+
+    /* jdataencode returns the value as it is unless options ask for encoding or
+     * a value needs it (the gateway's optenc) */
+    cs = opt_str(opt, "Compression");
+    optenc = (cs && cs[0] != '\0') || opt_num(opt, "NestArray", 0) != 0 ||
+             opt_num(opt, "AnnotateArray", 0) != 0 || opt_num(opt, "UseArrayShape", 0) != 0 ||
+             opt_num(opt, "FormatVersion", 2) >= 4 || opt_get(opt, "ArrayChunks") != NULL;
+    if (cs) {
+        mxFree(cs);
+    }
+
+    if (opt_num(opt, "PreEncode", 1) != 0 && (optenc || needs_encode_mx(obj))) {
+        mxArray *args[6];
+        int nargs = 0;
+        int err;
+
+        args[nargs++] = (mxArray *)obj;
+        args[nargs++] = mxCreateString("Base64");
+        args[nargs++] = mxCreateDoubleScalar(1);
+        args[nargs++] = mxCreateString("UseArrayZipSize");
+        args[nargs++] = mxCreateDoubleScalar(0);
+        if (opt) {
+            args[nargs++] = (mxArray *)opt;
+        }
+
+        err = mexCallMATLAB(1, &enc, nargs, args, "jdataencode");
+        mxDestroyArray(args[1]);
+        mxDestroyArray(args[2]);
+        mxDestroyArray(args[3]);
+        mxDestroyArray(args[4]);
+
+        if (err != 0 || !enc) {
+            raise_unsupported("values jdataencode refuses");
+        }
+    }
+
+    fill_ysopt(&ysopt, opt);
+    tree = save_sval(enc ? enc : obj, ysopt.unpackhex);
+
+    st = jdai_mex_save_yaml(tree, rn, &ysopt, &out, &out_len,
+                            err_id, (int)sizeof(err_id), err_msg, (int)sizeof(err_msg));
+
+    save_sval_free(tree);
+    if (enc) {
+        mxDestroyArray(enc);
+    }
+    /* the option strings came from mxArrayToString (mxFree memory) */
+    if (ysopt.float_format) {
+        mxFree((void *)ysopt.float_format);
+    }
+    if (ysopt.int_format) {
+        mxFree((void *)ysopt.int_format);
+    }
+    if (rn) {
+        mxFree(rn);
+    }
+
+    if (st != 0) {
+        raise_error(err_id, err_msg);
+    }
+
+    {
+        const mxArray *fn = opt_get(opt, "FileName");
+        int wrote = 0;
+
+        if (fn && mxIsChar(fn) && mxGetNumberOfElements(fn) > 0) {
+            char *path = mxArrayToString(fn);
+            FILE *f;
+            int64_t k;
+
+#ifdef _WIN32
+            /* fopen(..., 'wt'): text mode, CR LF line ends (the gateway's) */
+            uint8_t *t = (uint8_t *)mxMalloc((size_t)(out_len + out_len / 16 + 1));
+            int64_t m = 0;
+            for (k = 0; k < out_len; ++k) {
+                if (out[k] == '\n') {
+                    t[m++] = '\r';
+                }
+                t[m++] = out[k];
+            }
+            f = fopen(path, "wb");
+            if (f) {
+                fwrite(t, 1, (size_t)m, f);
+                fclose(f);
+                wrote = 1;
+            }
+            mxFree(t);
+#else
+            f = fopen(path, "wb");
+            if (f) {
+                if (out_len > 0) {
+                    fwrite(out, 1, (size_t)out_len, f);
+                }
+                fclose(f);
+                wrote = 1;
+            }
+#endif
+            mxFree(path);
+        }
+
+        if (nlhs > 0 || !wrote) {
+            if (out_len == 0) {
+                /* no text: 0 x 0, as saveyaml.m's strjoin of no lines gives it */
+                const mwSize dims[2] = {0, 0};
+                plhs[0] = mxCreateCharArray(2, dims);
+            } else {
+                const mwSize dims[2] = {1, (mwSize)out_len};
+                mxArray *a = mxCreateCharArray(2, dims);
+                mxChar *c = mxGetChars(a);
+                int64_t k;
+
+                for (k = 0; k < out_len; ++k) {
+                    c[k] = (mxChar)(unsigned char)out[k];
+                }
+                plhs[0] = a;
+            }
+        }
+    }
+
+    jdai_mex_free(out, out_len);
+}
+
+/* ----------------------------------------------------------------------
  * zip / unzip
  * ---------------------------------------------------------------------- */
 
@@ -2105,6 +2317,17 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
             mexErrMsgIdAndTxt("jdai:usage", "jdai.savejson(rootname, obj, opt)");
         }
         do_save_json(nlhs, plhs, prhs[1], prhs[2], opt);
+        return;
+    }
+
+    if (strcmp(cmd, "saveyaml") == 0) {
+        /* jdai.saveyaml(rootname, obj, opt): the options are the fourth argument */
+        const mxArray *opt = nrhs > 3 ? prhs[3] : NULL;
+        mxFree(cmd);
+        if (nrhs < 3) {
+            mexErrMsgIdAndTxt("jdai:usage", "jdai.saveyaml(rootname, obj, opt)");
+        }
+        do_save_yaml(nlhs, plhs, prhs[1], prhs[2], opt);
         return;
     }
 
