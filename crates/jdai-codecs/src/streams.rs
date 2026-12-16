@@ -278,7 +278,7 @@ pub fn inflate_pieces(p: &[u8], limit: usize, expected: usize) -> Result<Pieces>
         }
     }
 
-    let segs = run_segments(p, &starts, limit, expected);
+    let mut segs = run_segments(p, &starts, limit, expected);
 
     // chain the proven segments in order; where the chain breaks (a chance
     // mark, a segment that failed), inflate serially from there, with history,
@@ -289,10 +289,12 @@ pub fn inflate_pieces(p: &[u8], limit: usize, expected: usize) -> Result<Pieces>
         // a proven segment that starts where the output so far ends
         let j = starts.partition_point(|&s| s < at);
         if j < starts.len() && starts[j] == at && segs[j].ok {
-            let (end, out, sum, final_) = {
-                let g = &segs[j];
-                (g.end, g.out.clone(), g.sum, g.final_)
-            };
+            // the segment's buffer moves into the result (C++ moves g.out):
+            // cloning it here cost one extra full copy of the output, a whole
+            // output's worth of memmove over a large stream
+            let g = &mut segs[j];
+            let out = std::mem::take(&mut g.out);
+            let (end, sum, final_) = (g.end, g.sum, g.final_);
             at = end;
             add(&mut r, out, sum, limit)?;
             if final_ {
