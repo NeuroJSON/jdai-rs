@@ -10,5 +10,9 @@ repository.workspace = true
 [dependencies]
 memmap2 = "0.9"
 
+# sysconf, for physical_memory (memmap2 already pulls libc in on Unix)
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

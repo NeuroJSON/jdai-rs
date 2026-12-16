@@ -112,6 +112,13 @@ pub fn try_zeroed_vec(n: usize) -> Result<Vec<u8>> {
     // zeroed memory, which on Linux is lazily zeroed pages -- no pass of writes
     // over the whole buffer up front, so a buffer a decode is about to fill
     // costs one pass over it, not two (the reservation reuses the same block).
+    // A size beyond physical memory is refused before any allocation: macOS
+    // grants it (unreserved), then kills the process as its pages fill.
+    jdai_mmap::check_fits_memory(n).map_err(|e| {
+        Error::OutOfRange(format!(
+            "an allocation of {n} bytes is beyond what this process can get ({e})"
+        ))
+    })?;
     {
         let mut v: Vec<u8> = Vec::new();
         v.try_reserve(n).map_err(|_| {
@@ -1882,6 +1889,20 @@ impl FromValue for NdArray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_size_beyond_physical_memory_is_an_error_on_every_path() {
+        // the large (mapped) path and the Vec path both refuse it up front
+        let Some(m) = jdai_mmap::physical_memory() else {
+            return; // a platform that cannot tell: nothing to check
+        };
+        let n = usize::try_from(m)
+            .unwrap_or(usize::MAX / 2)
+            .saturating_add(1);
+        let e = try_zeroed_vec(n).expect_err("beyond memory");
+        assert!(e.to_string().contains("beyond"), "{e}");
+        assert!(Buffer::try_zeroed(n).is_err());
+    }
 
     #[test]
     fn a_large_zeroed_buffer_is_zeros_even_after_a_dirty_one_was_dropped() {

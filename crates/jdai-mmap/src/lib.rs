@@ -283,6 +283,49 @@ const SPARE_MAX: usize = 128 << 20;
 /// or one load after another, then reuses memory that is already faulted in
 /// instead of faulting a fresh mapping page by page. At most one mapping of
 /// at most [`SPARE_MAX`] bytes is held.
+/// The machine's physical memory in bytes, or `None` where it cannot be told
+/// (Windows, WebAssembly).
+///
+/// An allocation larger than this can never be used: a decode that faults its
+/// pages in would thrash, and macOS (which maps any size without reserving
+/// it) kills the process once the pages are touched. Linux refuses such a
+/// mapping itself, and Windows refuses a commit beyond its limit.
+pub fn physical_memory() -> Option<u64> {
+    static MEM: OnceLock<Option<u64>> = OnceLock::new();
+    *MEM.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            // SAFETY: sysconf only reads system configuration values.
+            let (pages, size) = unsafe {
+                (
+                    libc::sysconf(libc::_SC_PHYS_PAGES),
+                    libc::sysconf(libc::_SC_PAGESIZE),
+                )
+            };
+            if pages > 0 && size > 0 {
+                return (pages as u64).checked_mul(size as u64);
+            }
+        }
+        None
+    })
+}
+
+/// An error when `len` bytes exceed the machine's physical memory (see
+/// [`physical_memory`]); `Ok` when they fit or the size cannot be told.
+///
+/// # Errors
+///
+/// `ErrorKind::OutOfMemory` for a size beyond physical memory.
+pub fn check_fits_memory(len: usize) -> io::Result<()> {
+    match physical_memory() {
+        Some(m) if len as u64 > m => Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!("{len} bytes are beyond this machine's {m} bytes of memory"),
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn spare() -> &'static Mutex<Option<memmap2::MmapMut>> {
     static SPARE: OnceLock<Mutex<Option<memmap2::MmapMut>>> = OnceLock::new();
     SPARE.get_or_init(|| Mutex::new(None))
@@ -297,6 +340,7 @@ impl AnonBuf {
     /// The mapping's error: out of address space or memory, or a platform
     /// without anonymous mappings (WebAssembly).
     pub fn zeroed(len: usize) -> io::Result<AnonBuf> {
+        check_fits_memory(len)?;
         let span = len
             .checked_add(HUGE)
             .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "size overflows"))?;
@@ -329,6 +373,7 @@ impl AnonBuf {
     ///
     /// As [`AnonBuf::zeroed`].
     pub fn reuse_or_zeroed(len: usize) -> io::Result<(AnonBuf, bool)> {
+        check_fits_memory(len)?;
         let span = len
             .checked_add(HUGE)
             .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "size overflows"))?;
@@ -543,6 +588,21 @@ mod tests {
 
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_size_beyond_physical_memory_is_refused_before_mapping() {
+        let m = physical_memory().expect("sysconf tells the memory on Unix");
+        assert!(m >= 64 << 20, "{m} bytes of memory");
+        assert!(check_fits_memory(1 << 20).is_ok());
+        // macOS would map this much and then kill the process filling it
+        let len = usize::try_from(m)
+            .unwrap_or(usize::MAX / 2)
+            .saturating_add(1);
+        assert!(check_fits_memory(len).is_err());
+        assert!(AnonBuf::zeroed(len).is_err());
+        assert!(AnonBuf::reuse_or_zeroed(len).is_err());
     }
 
     #[test]
