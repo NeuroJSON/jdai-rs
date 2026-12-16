@@ -389,19 +389,19 @@ pub unsafe extern "C" fn jdai_mex_load_json(
             let mmaponly = mmaponly != 0;
             let mut table = jdai::mmap::MmapTable::default();
 
-            // the documents: the outer level must be an object or an array, as the
-            // gateway requires (a scalar root is refused). With a table wanted the
-            // scan records the locators as it parses
+            // the documents: RFC 8259 lets any JSON value stand at the root, and
+            // loadjson.m reads a scalar root as the value it is, so a number, string,
+            // true/false or null root is read as it is (the gateway refused these;
+            // loadjson.m does not). With a table wanted the scan records the locators
+            // as it parses
             let mut docs: Vec<jdai::value::Value> = Vec::new();
 
             if wantmap {
                 let v = jdai::json::parse_bytes_scanned(bytes, &jo, &mut table)
                     .map_err(|e| JdError::error(e.to_string()))?;
 
-                // the gateway checks every root's first byte; the scan takes a scalar
-                // root in its stride, so the roots it recorded are checked here, and
-                // counted to tell one document from several. A root: a path with no
-                // member/item step (the gateway's find_first_of)
+                // the roots the scan recorded, counted to tell one document from several.
+                // A root: a path with no member/item step (the gateway's find_first_of)
                 let mut nroots = 0usize;
 
                 for e in &table.entries {
@@ -409,13 +409,6 @@ pub unsafe extern "C" fn jdai_mex_load_json(
                         continue;
                     }
                     nroots += 1;
-                    let c = bytes.get((e.start - 1) as usize).copied().unwrap_or(b'{');
-                    if c != b'{' && c != b'[' {
-                        return Err(JdError::error(format!(
-                            "json: the outer level must be an object or an array at byte {}",
-                            e.start
-                        )));
-                    }
                 }
 
                 // several documents come back as one list; one document is itself
@@ -433,12 +426,6 @@ pub unsafe extern "C" fn jdai_mex_load_json(
                     at += 1;
                 }
                 while at < bytes.len() {
-                    if bytes[at] != b'{' && bytes[at] != b'[' {
-                        return Err(JdError::error(format!(
-                            "json: the outer level must be an object or an array at byte {}",
-                            at + 1
-                        )));
-                    }
                     let (v, next) = jdai::json::parse_one_at(bytes, bytes.len(), at, &jo)
                         .map_err(|e| JdError::error(e.to_string()))?;
                     docs.push(v);
