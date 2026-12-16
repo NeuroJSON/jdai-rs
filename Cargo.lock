@@ -131,6 +131,7 @@ name = "jdai-codecs"
 version = "0.1.0"
 dependencies = [
  "lzma-sdk-rs",
+ "memchr",
  "xz2",
 ]
 

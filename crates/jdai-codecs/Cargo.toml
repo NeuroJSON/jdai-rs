@@ -17,6 +17,9 @@ lzma-sdk-rs = { version = "0.2301.1", features = ["decode"] }
 # feature so a target that cannot build the C (WebAssembly) leaves it out, as
 # the C++ build's JDAI_NO_LZMA / CODECS=min do; .lzma stays (pure Rust).
 xz2 = { version = "0.1", optional = true }
+# the byte search of the inflate piece scan (jdai scans with memchr): memchr's
+# API is safe Rust; its unsafe SIMD search lives in memchr, not here
+memchr = "2"
 
 [features]
 default = ["xz"]
