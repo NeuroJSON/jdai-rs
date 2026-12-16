@@ -1,0 +1,3 @@
+# Reference outputs are compared byte for byte: never convert their line
+# endings (a Windows checkout with core.autocrlf would turn \n into \r\n).
+**/tests/reference/** -text
