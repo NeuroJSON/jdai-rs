@@ -112,17 +112,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       # Octave and mkoctfile, plus the libraries the MEX links (liblzma)
       - name: Octave
+        # (mkoctfile is in octave-dev on Ubuntu 24.04; liboctave-dev is gone)
         run: |
-          # fresh runners can have unattended-upgrades holding the dpkg lock,
-          # and a mirror can blip: wait the lock out and retry, then check the
-          # result (a failed install exits 100 and takes the job with it)
-          for i in 1 2 3; do
-            sudo apt-get update -qq &&
-              sudo apt-get install -y -qq octave liboctave-dev liblzma-dev && break
-            echo "apt failed (try $i), retrying in 30s"
-            sleep 30
-          done
-          command -v octave >/dev/null || { echo "octave is not installed"; exit 1; }
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq octave octave-dev liblzma-dev
       - uses: Swatinem/rust-cache@v2
       # make matlab builds the MEX with mkoctfile; make matlab-test runs
       # test_jdai.m's nine modes and the UBJSON cross-check (ubjson_check.sh:
