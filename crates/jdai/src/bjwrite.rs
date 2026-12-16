@@ -1043,12 +1043,12 @@ impl<'a, 'v> BjWriter<'a, 'v> {
                                 field_bytes(fd),
                             ));
                         } else if fd.bools {
-                            let ab = x.as_ndarray().map(|a| a.bytes()).unwrap_or(&[]);
+                            let ab = nd_bytes(x);
                             for &byte in &ab[..fd.arrsize as usize] {
                                 b.push(if byte != 0 { b'T' } else { b'F' });
                             }
                         } else {
-                            let ab = x.as_ndarray().map(|a| a.bytes()).unwrap_or(&[]);
+                            let ab = nd_bytes(x);
                             b.extend_from_slice(&ab[..field_bytes(fd)]);
                         }
                     }
@@ -1076,7 +1076,7 @@ impl<'a, 'v> BjWriter<'a, 'v> {
                         let mut t = if x.is_null() {
                             Vec::new()
                         } else {
-                            x.as_bytes().unwrap_or(&[]).to_vec()
+                            str_bytes(x).to_vec()
                         };
                         t.resize(fd.fixedlen as usize, 0);
                         b.extend_from_slice(&t);
@@ -1084,11 +1084,7 @@ impl<'a, 'v> BjWriter<'a, 'v> {
                 }
                 SoaKind::DictString => {
                     for x in col {
-                        let t: &[u8] = if x.is_null() {
-                            &[]
-                        } else {
-                            x.as_bytes().unwrap_or(&[])
-                        };
+                        let t: &[u8] = if x.is_null() { &[] } else { str_bytes(x) };
                         let idx = fd.dict.iter().position(|d| d.as_slice() == t).unwrap_or(0);
                         le(&mut b, idx as u64, marker_bytes(fd.idxtype));
                     }
@@ -1102,7 +1098,7 @@ impl<'a, 'v> BjWriter<'a, 'v> {
                     for (r, x) in col.iter().enumerate() {
                         le(&mut b, r as u64, w);
                         if !x.is_null() {
-                            buf.extend_from_slice(x.as_bytes().unwrap_or(&[]));
+                            buf.extend_from_slice(str_bytes(x));
                         }
                         le(&mut offsets, buf.len() as u64, w);
                     }
@@ -1186,7 +1182,7 @@ impl<'a, 'v> BjWriter<'a, 'v> {
                     let s: Vec<u8> = if x.is_null() {
                         Vec::new()
                     } else {
-                        x.as_bytes().unwrap_or(&[]).to_vec()
+                        str_bytes(x).to_vec()
                     };
                     maxlen = maxlen.max(s.len() as u64);
                     total += s.len() as u64;
@@ -1787,13 +1783,32 @@ fn le(b: &mut Vec<u8>, bits: u64, nb: usize) {
 }
 
 /// One number's bytes as element type `dt`, little-endian.
+/// The bytes of a value that is an N-D array, or empty when it is not: the
+/// writer checks the kind of every value of a column, and `as_ndarray` would
+/// build a typed error — a formatted message — for the ones that are not.
+fn nd_bytes(v: &Value) -> &[u8] {
+    match v {
+        Value::Nd(a) => a.bytes(),
+        _ => &[],
+    }
+}
+
+/// The bytes a string value holds, or empty when it is not a string: the same
+/// reason as [`nd_bytes`].
+fn str_bytes(v: &Value) -> &[u8] {
+    match v {
+        Value::String(s) | Value::BigNum(s) => s,
+        _ => &[],
+    }
+}
+
 fn num_bytes(b: &mut Vec<u8>, x: &Value, dt: DType) {
     if x.is_null() {
         b.extend(std::iter::repeat_n(0, dt.size()));
         return;
     }
 
-    if let Ok(a) = x.as_ndarray() {
+    if let Value::Nd(a) = x {
         b.extend_from_slice(&a.bytes()[..dt.size()]);
         return;
     }

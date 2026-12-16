@@ -8,7 +8,7 @@
 use jdai::bjwrite::{dump, soa_eligible, SoA, WriteOptions};
 use jdai::dtype::DType;
 use jdai::jdata::{encode, EncodeOptions};
-use jdai::value::{NdArray, Order, Value};
+use jdai::value::{Key, NdArray, Order, Value};
 use std::collections::HashMap;
 
 // The jd_sval kinds (shim/jdai_node.h).
@@ -609,27 +609,45 @@ impl Saver {
     }
 
     /// The gateway's `object`: one struct element's members.
-    fn object(&mut self, v: &Sval, e: usize, level: i32) -> Result<Value, Unsupported> {
+    /// A struct array's field names as the record keys, computed once: every
+    /// record of the array shares them, and building them per record is a String
+    /// (and an Arc) allocation per field per record — a 20,000-record array
+    /// spends most of its save in the allocator. A [`Key`] is an `Arc<[u8]>`, so
+    /// a record's key is a reference-count bump, not a copy of the name.
+    fn record_keys(&mut self, v: &Sval) -> Vec<Key> {
         let nf = v.nfields.max(0) as usize;
-        let ne = v.count.max(0) as usize;
-        let mut m = Vec::new();
-        let mut nosub = false;
+        let mut keys = Vec::with_capacity(nf);
 
         for f in 0..nf {
+            // SAFETY: the field pointers come from the tree the shim described
             let fs = unsafe { &*v.fields.add(f) };
             let k = self.key(
                 &cstr(fs.name).unwrap_or_default(),
                 cstr(fs.dname).as_deref(),
             );
-            nosub = nosub || k == "_ArrayType_";
+            keys.push(Key::from(k));
         }
 
-        for f in 0..nf {
-            let fs = unsafe { &*v.fields.add(f) };
-            let k = self.key(
-                &cstr(fs.name).unwrap_or_default(),
-                cstr(fs.dname).as_deref(),
-            );
+        keys
+    }
+
+    fn object(
+        &mut self,
+        v: &Sval,
+        e: usize,
+        level: i32,
+        keys: &[Key],
+    ) -> Result<Value, Unsupported> {
+        let nf = v.nfields.max(0) as usize;
+        let ne = v.count.max(0) as usize;
+        let mut m = Vec::with_capacity(nf);
+        let mut nosub = false;
+
+        for k in keys.iter() {
+            nosub = nosub || k.as_bytes() == b"_ArrayType_";
+        }
+
+        for (f, k) in keys.iter().enumerate() {
             let x = unsafe { *v.elems.add(f * ne + e) };
             // a member: mat2ubjson writes its empty value as Z
             let val = if x.is_null() {
@@ -639,7 +657,7 @@ impl Saver {
                 let x = unsafe { &*x };
                 self.any(x, level + 1, nosub, true)?
             };
-            m.push((k, val));
+            m.push((k.clone(), val));
         }
 
         Ok(Value::map(m))
@@ -688,13 +706,14 @@ impl Saver {
         let cols = len / rows.max(1);
         let forcearray = len > 1 || (self.singlet_array && level > 0);
         let mut out = Vec::new();
+        let keys = self.record_keys(v);
 
         for j in 0..cols {
             let mut col = Vec::new();
 
             for i in 0..rows {
                 let lvl = level + if rows > 1 { 1 } else { 0 } + 1 + if forcearray { 1 } else { 0 };
-                col.push(self.object(v, i + j * rows, lvl)?);
+                col.push(self.object(v, i + j * rows, lvl, &keys)?);
             }
 
             if rows > 1 {
@@ -721,11 +740,13 @@ impl Saver {
     ) -> Result<Value, Unsupported> {
         let len = v.numel.max(0) as usize;
 
+        let keys = self.record_keys(v);
+
         if !isnd {
-            let mut recs = Vec::new();
+            let mut recs = Vec::with_capacity(len);
 
             for e in 0..len {
-                recs.push(self.object(v, e, level + 1)?);
+                recs.push(self.object(v, e, level + 1, &keys)?);
             }
 
             // the records mark: only a struct array's records list becomes SoA
@@ -736,12 +757,13 @@ impl Saver {
         let idx: Vec<u64> = (0..len as u64).collect();
         let perm = colmajor_to_rowmajor_u64(&idx, d);
         let mut at = 0usize;
-        let mut r = self.nest(v, d, 0, &perm, &mut at, level)?;
+        let mut r = self.nest(v, d, 0, &perm, &mut at, level, &keys)?;
         r.set_records(true);
         Ok(r)
     }
 
     /// The gateway's `nest`: nested row-major lists of the records.
+    #[allow(clippy::too_many_arguments)]
     fn nest(
         &mut self,
         v: &Sval,
@@ -750,6 +772,7 @@ impl Saver {
         perm: &[u64],
         at: &mut usize,
         level: i32,
+        keys: &[Key],
     ) -> Result<Value, Unsupported> {
         let mut items = Vec::new();
 
@@ -757,9 +780,9 @@ impl Saver {
             if k + 1 == d.len() {
                 let e = perm[*at] as usize;
                 *at += 1;
-                items.push(self.object(v, e, level + 1)?);
+                items.push(self.object(v, e, level + 1, keys)?);
             } else {
-                items.push(self.nest(v, d, k + 1, perm, at, level + 1)?);
+                items.push(self.nest(v, d, k + 1, perm, at, level + 1, keys)?);
             }
         }
 
@@ -824,14 +847,18 @@ impl Saver {
 
 /// The gateway's `annotated_fields`: whether some record holds an annotation
 /// (an object with _ArrayType_ or _ArrayIsSparse_).
+/// Whether any record member carries an array annotation. The kinds are matched
+/// directly: the `as_*` accessors build a typed error — a formatted message —
+/// for the values that are not of the kind, and this runs over every member of
+/// every record.
 fn annotated_fields(v: &Value) -> bool {
-    if let Ok(items) = v.as_array() {
-        return items.iter().any(annotated_fields);
+    if let Value::Array(items) = v {
+        return items.as_slice().iter().any(annotated_fields);
     }
 
-    if let Ok(members) = v.as_object() {
-        for (_, x) in members {
-            if let Ok(ms) = x.as_object() {
+    if let Value::Object(members) = v {
+        for (_, x) in members.as_slice() {
+            if let Value::Object(ms) = x {
                 if ms.iter().any(|(k, _)| {
                     let b = k.as_bytes();
                     b == b"_ArrayType_" || b == b"_ArrayIsSparse_"
