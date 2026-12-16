@@ -66,7 +66,7 @@ function make_jdai()
         args = {'--mex', '-O2', '-o', 'jdai_mex.mex', src, lib, syslibs{:}};
         mkoctfile(args{:});
     else
-        args = {'-O', ['-output' filesep 'jdai_mex'], src, lib, syslibs{:}};
+        args = {'-O', '-output', 'jdai_mex', src, lib, syslibs{:}};
         mex(args{:});
     end
 
