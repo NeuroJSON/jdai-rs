@@ -41,6 +41,7 @@ mod jdata;
 mod jsonconv;
 mod jsonsave;
 mod mmap;
+mod msgpacksave;
 mod node;
 mod save;
 mod yamlsave;

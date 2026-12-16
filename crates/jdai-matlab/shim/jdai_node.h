@@ -306,4 +306,38 @@ int jdai_mex_save_yaml(const jd_sval *obj, const char *root, const jd_ysopt *opt
                        uint8_t **out, int64_t *out_len,
                        char *err_id, int err_idlen, char *err_msg, int err_msglen);
 
+/* The options of a savemsgpack (the gateway's MsgpackSaver reads them off the
+ * opt struct). The string is null when the option is absent. */
+typedef struct jd_msopt {
+    int packed;                   /* PackedArray == 1 */
+    int keeptype;                 /* KeepType == 1 */
+    int unpackhex;                /* UnpackHex (default 1) */
+    int preencode;                /* PreEncode (default 1; the gateway reads == 1 */
+    const char *compression;      /* Compression (default "zlib") */
+    int compression_list;         /* Compression held several codecs */
+    double compress_array_size;   /* CompressArraySize (default 300) */
+} jd_msopt;
+
+/* The shim's callbacks a savemsgpack reaches through: jdataencode of a value
+ * MessagePack has no form for (it writes the encoded tree's pointer into `*out`;
+ * the shim owns it and frees it after the call), and the compressor of an array's
+ * raw row-major bytes (it writes the compressed bytes into `*out` with their
+ * length in `*out_len`; the shim owns them and frees them after the call). A
+ * non-zero return is the gateway's refusal of the value. */
+typedef int (*jd_ms_encode)(void *ctx, const jd_sval *v, jd_sval **out);
+typedef int (*jd_ms_compress)(void *ctx, const char *method, const jd_sval *v,
+                              const uint8_t *raw, int es, const int64_t *dims,
+                              int ndims, uint8_t **out, int *out_len);
+
+/* savemsgpack: the value `obj` saved under the root `root` (null or empty for
+ * none) as MessagePack bytes, the options `opt`, and the two callbacks. The bytes
+ * come back malloc'd in `*out` with their length in `*out_len` (the system
+ * allocator, as the staticlib uses it); the shim copies them into the mxArray and
+ * frees `*out` with jdai_mex_free(). `0` on success. */
+int jdai_mex_save_msgpack(const jd_sval *obj, const char *root, const jd_msopt *opt,
+                          jd_ms_encode encode, void *encode_ctx,
+                          jd_ms_compress compress, void *compress_ctx,
+                          uint8_t **out, int64_t *out_len,
+                          char *err_id, int err_idlen, char *err_msg, int err_msglen);
+
 #endif /* JDAI_NODE_H */

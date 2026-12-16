@@ -15,7 +15,7 @@
 //! comes back through its own out parameter; the error buffers are only written on
 //! failure.
 
-use std::ffi::{c_char, c_int};
+use std::ffi::{c_char, c_int, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// Write `s` into a caller buffer as a NUL-terminated C string, truncated to
@@ -1026,6 +1026,98 @@ pub unsafe extern "C" fn jdai_mex_save_yaml(
             match text {
                 Ok(text) => {
                     let bytes = text.as_bytes();
+                    let n = bytes.len();
+                    let layout = match std::alloc::Layout::from_size_align(n.max(1), 1) {
+                        Ok(l) => l,
+                        Err(_) => return Err(JdError::error("a too large save")),
+                    };
+                    // SAFETY: the layout is non-zero sized and aligned; the
+                    // allocation is handed to the shim, which frees it with jdai_mex_free()
+                    let p = std::alloc::alloc(layout);
+                    if p.is_null() {
+                        return Err(JdError::error("out of memory"));
+                    }
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, n);
+                    // SAFETY: `out` and `out_len` are writable per the contract
+                    unsafe {
+                        *out = p;
+                        *out_len = n as i64;
+                    }
+                    Ok(0)
+                }
+                Err(crate::save::Unsupported(m)) => Err(JdError::unsupported(m)),
+            }
+        },
+        err_id,
+        err_idlen,
+        err_msg,
+        err_msglen,
+    )
+}
+
+/// savemsgpack: the MessagePack bytes of the value `obj` (the tree the shim
+/// described) under the root `root` (null or empty for none), with the options
+/// `opt`. `encode`/`encode_ctx` and `compress`/`compress_ctx` are the shim's
+/// callbacks: jdataencode of a value MessagePack has no form for (it writes the
+/// encoded tree's pointer, which the shim owns and frees), and the compressor of
+/// an array's raw row-major bytes (jsonlab's encoder, or jdai's codecs). The bytes
+/// come back malloc'd in `*out` with their length in `*out_len` (the system
+/// allocator, as the staticlib uses it); the shim copies them into the mxArray and
+/// frees `*out` with jdai_mex_free(). `0` on success; a refused option or value
+/// raises `jdai:unsupported`.
+///
+/// # Safety
+/// `obj`, `root` and `opt` are valid for the duration of the call (the shim keeps
+/// them alive); the callbacks are the shim's functions per the contract in
+/// `msgpacksave`; `out` and `out_len` are writable; `err_id` and `err_msg` are
+/// each either null or a writable buffer of `err_idlen` / `err_msglen` bytes.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn jdai_mex_save_msgpack(
+    obj: *const crate::save::Sval,
+    root: *const c_char,
+    opt: *const crate::msgpacksave::MSo,
+    encode: crate::msgpacksave::MsEncode,
+    encode_ctx: *mut c_void,
+    compress: crate::msgpacksave::MsCompress,
+    compress_ctx: *mut c_void,
+    out: *mut *mut u8,
+    out_len: *mut i64,
+    err_id: *mut c_char,
+    err_idlen: c_int,
+    err_msg: *mut c_char,
+    err_msglen: c_int,
+) -> c_int {
+    guarded(
+        || {
+            let bytes = (|| {
+                if obj.is_null() || opt.is_null() || out.is_null() || out_len.is_null() {
+                    return Err(crate::save::Unsupported("a missing save input".into()));
+                }
+                // SAFETY: `obj`, `opt` and `root` are valid per the contract
+                let obj = unsafe { &*obj };
+                let opt = unsafe { &*opt };
+                let root = if root.is_null() {
+                    None
+                } else {
+                    // SAFETY: `root` is a NUL-terminated C string per the contract
+                    Some(
+                        std::ffi::CStr::from_ptr(root)
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                };
+                let host = crate::msgpacksave::Host {
+                    encode_fn: encode,
+                    encode_ctx,
+                    compress_fn: compress,
+                    compress_ctx,
+                };
+                crate::msgpacksave::save_msgpack(obj, root.as_deref(), opt, &host)
+            })();
+
+            match bytes {
+                Ok(bytes) => {
                     let n = bytes.len();
                     let layout = match std::alloc::Layout::from_size_align(n.max(1), 1) {
                         Ok(l) => l,

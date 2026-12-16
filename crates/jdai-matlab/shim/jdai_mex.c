@@ -26,6 +26,7 @@
  */
 
 #include <mex.h>
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2143,6 +2144,377 @@ static void do_save_yaml(int nlhs, mxArray *plhs[], const mxArray *rootin,
 }
 
 /* ----------------------------------------------------------------------
+ * savemsgpack
+ * ---------------------------------------------------------------------- */
+
+/* Fill the savemsgpack options from the opt struct (the gateway's MsgpackSaver
+ * constructor reads them; the refusals are raised by the Rust side). */
+static void fill_msopt(jd_msopt *o, const mxArray *opt)
+{
+    const mxArray *c;
+
+    memset(o, 0, sizeof(*o));
+    o->packed = (int)opt_num(opt, "PackedArray", 0) == 1;
+    o->keeptype = (int)opt_num(opt, "KeepType", 0) == 1;
+    o->unpackhex = (int)opt_num(opt, "UnpackHex", 1) != 0;
+    o->preencode = (int)opt_num(opt, "PreEncode", 1) == 1;
+    c = opt_get(opt, "Compression");
+    o->compression_list = (c && !mxIsChar(c)) ? 1 : 0;
+    o->compression = opt_str(opt, "Compression");
+    o->compress_array_size = opt_num(opt, "CompressArraySize", 300);
+}
+
+/* The gateway's save_msgpack refusals off the whole option struct (UseArrayShape
+ * and friends leave it to the .m code). */
+static int ms_refused_opts(const mxArray *opt, const char *zip)
+{
+    return opt_num(opt, "UseArrayShape", 0) != 0 || opt_num(opt, "ArrayToStruct", 0) != 0 ||
+           opt_num(opt, "AnnotateArray", 0) != 0 || opt_num(opt, "NestArray", 0) != 0 ||
+           opt_get(opt, "ArrayChunks") != NULL || opt_num(opt, "FormatVersion", 4) < 4 ||
+           (zip && strncmp(zip, "blosc2", 6) == 0);
+}
+
+static double f64_at_sval(const uint8_t *p, int64_t at);
+
+/* The tree a jd_sval holds back as an mxArray (the savemsgpack callbacks give the
+ * value to jdataencode and the encoder as MATLAB values, as the gateway passes
+ * them). Only the numeric, logical and sparse forms the writer reaches out for
+ * come through; the char, cell and struct forms are written in Rust. */
+static mxArray *mxarray_of_sval(const jd_sval *s)
+{
+    mxArray *r = NULL;
+    int64_t k, n;
+    int64_t dims[64];
+    int md, i;
+
+    if (!s) {
+        return NULL;
+    }
+
+    n = s->numel;
+    md = (int)s->ndims;
+    if (md > 64) {
+        md = 64;
+    }
+    for (i = 0; i < md; ++i) {
+        dims[i] = s->dims[i];
+    }
+
+    if (s->kind == JDV_SPARSE) {
+        int64_t rows = s->dims ? s->dims[0] : 0;
+        int64_t cols = s->dims && s->ndims > 1 ? s->dims[1] : 0;
+        int64_t nnz = (s->jc && cols >= 0) ? s->jc[cols] : 0;
+
+        r = s->cls == JD_CL_LOGICAL
+                ? mxCreateSparseLogicalMatrix((mwSize)rows, (mwSize)cols, (mwSize)(nnz > 0 ? nnz : 1))
+                : mxCreateSparse((mwSize)rows, (mwSize)cols, (mwSize)(nnz > 0 ? nnz : 1),
+                                 s->complex ? mxCOMPLEX : mxREAL);
+        if (r) {
+            mwIndex *oir = mxGetIr(r);
+            mwIndex *ojc = mxGetJc(r);
+
+            for (k = 0; k < nnz; ++k) {
+                oir[k] = (mwIndex)s->ir[k];
+            }
+            for (k = 0; k <= cols; ++k) {
+                ojc[k] = (mwIndex)s->jc[k];
+            }
+            if (s->cls == JD_CL_LOGICAL) {
+                mxLogical *l = mxGetLogicals(r);
+                for (k = 0; k < nnz; ++k) {
+                    l[k] = ((const uint8_t *)s->data)[k] ? 1 : 0;
+                }
+            } else {
+                double *pr = mxGetPr(r);
+                for (k = 0; k < nnz; ++k) {
+                    pr[k] = f64_at_sval(s->data, k * 8);
+                }
+                if (s->complex) {
+                    double *pi = mxGetPi(r);
+                    for (k = 0; k < nnz; ++k) {
+                        pi[k] = f64_at_sval(s->imag, k * 8);
+                    }
+                }
+            }
+        }
+        return r;
+    }
+
+    /* JDV_NUMERIC: real, complex or logical */
+    if (s->cls == JD_CL_LOGICAL) {
+        r = mxCreateLogicalArray(md, (mwSize *)dims);
+        if (r) {
+            mxLogical *l = mxGetLogicals(r);
+            for (k = 0; k < n; ++k) {
+                l[k] = ((const uint8_t *)s->data)[k] ? 1 : 0;
+            }
+        }
+        return r;
+    }
+
+    r = mxCreateNumericArray(md, (mwSize *)dims, class_id(s->cls),
+                             s->complex ? mxCOMPLEX : mxREAL);
+    if (r) {
+        const int64_t es = s->nbytes / (n > 0 ? n : 1);
+        int64_t want = n * es;
+
+        if (s->complex) {
+            /* the two planes, as mat_ndarray fills them */
+            if (want > 0) {
+                memcpy(mxGetData(r), s->data, (size_t)want);
+                memcpy(mxGetImagData(r), s->imag, (size_t)want);
+            }
+        } else if (want > 0) {
+            memcpy(mxGetData(r), s->data, (size_t)want);
+        }
+    }
+    return r;
+}
+
+static double f64_at_sval(const uint8_t *p, int64_t at)
+{
+    double d;
+    memcpy(&d, p + at, sizeof(d));
+    return d;
+}
+
+/* What the savemsgpack callbacks reach: the option struct (for jdataencode's), the
+ * compression in effect, and the option struct with the compression in it (built
+ * on the first encoded value, as the gateway's jdopt_ is). */
+struct ms_ctx {
+    const mxArray *opt;
+    const char *zip;
+    double zipsize;
+    mxArray *jdopt;
+    mxArray **kept; /* the encoded values: their trees point at their data, so
+                     * they stay alive until the Rust call is done with them */
+    int nkept;
+    int kept_cap;
+};
+
+/* jdataencode of a value MessagePack has no form for (the gateway's encoded): the
+ * options with the compression in effect, Base64 0 and UseArrayZipSize 0. */
+static int do_jdataencode_cb(void *ctx, const jd_sval *v, jd_sval **out)
+{
+    struct ms_ctx *mc = (struct ms_ctx *)ctx;
+    mxArray *args[6];
+    int nargs = 0;
+    mxArray *y = NULL;
+    int err;
+    jd_sval *tree;
+
+    if (!mc->jdopt) {
+        mxArray *o = mc->opt ? mxDuplicateArray(mc->opt) : mxCreateStructMatrix(1, 1, 0, NULL);
+        int f = mxGetNumberOfFields(o);
+
+        while (--f >= 0) {
+            const char *fn = mxGetFieldNameByNumber(o, f);
+            char *low = dup_cstr(fn ? fn : "");
+            for (char *q = low; *q; ++q) {
+                *q = (char)tolower((unsigned char)*q);
+            }
+            if (strcmp(low, "compression") == 0 || strcmp(low, "compressarraysize") == 0) {
+                mxRemoveField(o, f);
+            }
+            mxFree(low);
+        }
+
+        mxSetFieldByNumber(o, 0, mxAddField(o, "Compression"), mxCreateString(mc->zip));
+        mxSetFieldByNumber(o, 0, mxAddField(o, "CompressArraySize"),
+                           mxCreateDoubleScalar(mc->zipsize));
+        mc->jdopt = o;
+    }
+
+    args[nargs++] = mxarray_of_sval(v);
+    args[nargs++] = mxCreateString("Base64");
+    args[nargs++] = mxCreateDoubleScalar(0);
+    args[nargs++] = mxCreateString("UseArrayZipSize");
+    args[nargs++] = mxCreateDoubleScalar(0);
+    args[nargs++] = mc->jdopt;
+
+    err = mexCallMATLAB(1, &y, nargs, args, "jdataencode");
+    mxDestroyArray(args[0]);
+    mxDestroyArray(args[1]);
+    mxDestroyArray(args[2]);
+    mxDestroyArray(args[3]);
+    mxDestroyArray(args[4]);
+
+    if (err != 0 || !y) {
+        return 1; /* the gateway's unsupported("values jdataencode refuses") */
+    }
+
+    tree = save_sval(y, 1);
+    /* the tree's numeric data points at the mxArray's: keep the mxArray alive
+     * until the Rust call is done with the tree (do_save_msgpack frees them) */
+    if (mc->nkept == mc->kept_cap) {
+        mc->kept_cap = mc->kept_cap ? mc->kept_cap * 2 : 8;
+        mc->kept = (mxArray **)mxRealloc(mc->kept, (size_t)mc->kept_cap * sizeof(mxArray *));
+    }
+    mc->kept[mc->nkept++] = y;
+    *out = tree;
+    return 0;
+}
+
+/* The compressor: the array's raw row-major bytes through jsonlab's encoder (the
+ * method names it, 'zlib' for zlibencode); labelac and slabelac are compressed by
+ * jdai's codecs on the Rust side and never come here. The bytes' length is the
+ * value's numel times the element size. */
+static int do_compress_cb(void *ctx, const char *method, const jd_sval *v,
+                          const uint8_t *raw, int es, const int64_t *dims, int ndims,
+                          uint8_t **out, int *out_len)
+{
+    mxArray *z = NULL;
+    mxArray *raw_mx;
+    char *fname;
+    int64_t len, zn, k;
+    int err;
+
+    (void)ctx;
+    (void)dims;
+    (void)ndims;
+
+    len = (v ? v->numel : 0) * (int64_t)es;
+
+    /* the raw bytes as a uint8 row, as the gateway's zipped() builds it */
+    raw_mx = mxCreateNumericMatrix(1, (mwSize)len, mxUINT8_CLASS, mxREAL);
+    if (!raw_mx) {
+        return 1;
+    }
+    if (len > 0) {
+        memcpy(mxGetData(raw_mx), raw, (size_t)len);
+    }
+
+    fname = (char *)mxCalloc((size_t)strlen(method) + 8, 1);
+    sprintf(fname, "%sencode", method);
+
+    err = mexCallMATLAB(1, &z, 1, &raw_mx, fname);
+    mxFree(fname);
+    mxDestroyArray(raw_mx);
+
+    if (err != 0 || !z) {
+        return 1;
+    }
+
+    zn = (int64_t)mxGetNumberOfElements(z);
+    *out_len = (int)zn;
+    *out = (uint8_t *)mxMalloc((size_t)(zn > 0 ? zn : 1));
+
+    if (mxIsUint8(z) || mxIsInt8(z)) {
+        memcpy(*out, mxGetData(z), (size_t)zn);
+    } else {
+        const double *pr = mxGetPr(z);
+        for (k = 0; k < zn; ++k) {
+            (*out)[k] = (uint8_t)(int64_t)pr[k];
+        }
+    }
+
+    mxDestroyArray(z);
+    return 0;
+}
+
+/* jdai.savemsgpack(rootname, obj, opt): the gateway's
+ * save_msgpack — the MsgpackSaver over the tree, jdataencode and the compressor
+ * through the callbacks above. */
+static void do_save_msgpack(int nlhs, mxArray *plhs[], const mxArray *rootin,
+                            const mxArray *obj, const mxArray *opt)
+{
+    char *rn = (mxIsChar(rootin) && rootin) ? mxArrayToString(rootin) : NULL;
+    jd_msopt msopt;
+    jd_sval *tree;
+    uint8_t *out = NULL;
+    int64_t out_len = 0;
+    char err_id[JDAI_ERR_ID_LEN], err_msg[JDAI_ERR_MSG_LEN];
+    struct ms_ctx mc;
+    const char *rootp = rn;
+    int st;
+
+    err_id[0] = err_msg[0] = '\0';
+    fill_msopt(&msopt, opt);
+
+    if (msopt.compression_list) {
+        raise_unsupported("several codecs (a Compression list)");
+    }
+
+    if (ms_refused_opts(opt, msopt.compression)) {
+        raise_unsupported("these options");
+    }
+
+    /* the gateway's save_msgpack: ForceRootName names a struct or cell "root" */
+    if ((!rn || rn[0] == '\0') && opt_num(opt, "ForceRootName", 0) != 0 &&
+            (mxIsStruct(obj) || mxIsCell(obj))) {
+        rootp = "root";
+    }
+
+    mc.opt = opt;
+    mc.zip = msopt.compression ? msopt.compression : "zlib";
+    mc.zipsize = msopt.compress_array_size;
+    mc.jdopt = NULL;
+    mc.kept = NULL;
+    mc.nkept = 0;
+    mc.kept_cap = 0;
+
+    tree = save_sval(obj, msopt.unpackhex);
+
+    st = jdai_mex_save_msgpack(tree, rootp, &msopt,
+                               do_jdataencode_cb, &mc,
+                               do_compress_cb, NULL,
+                               &out, &out_len,
+                               err_id, (int)sizeof(err_id), err_msg, (int)sizeof(err_msg));
+
+    save_sval_free(tree);
+    for (int k = 0; k < mc.nkept; ++k) {
+        mxDestroyArray(mc.kept[k]);
+    }
+    mxFree(mc.kept);
+    if (mc.jdopt) {
+        mxDestroyArray(mc.jdopt);
+    }
+    if (msopt.compression) {
+        mxFree((void *)msopt.compression);
+    }
+    if (rn) {
+        mxFree(rn);
+    }
+
+    if (st != 0) {
+        raise_error(err_id, err_msg);
+    }
+
+    {
+        const mxArray *fn = opt_get(opt, "FileName");
+        int wrote = 0;
+
+        if (fn && mxIsChar(fn) && mxGetNumberOfElements(fn) > 0) {
+            char *path = mxArrayToString(fn);
+            FILE *f = fopen(path, "wb");
+            if (f) {
+                if (out_len > 0) {
+                    fwrite(out, 1, (size_t)out_len, f);
+                }
+                fclose(f);
+                wrote = 1;
+            }
+            mxFree(path);
+        }
+
+        if (nlhs > 0 || !wrote) {
+            /* byte_chars: one byte per char element */
+            const mwSize dims[2] = {1, (mwSize)out_len};
+            mxArray *a = mxCreateCharArray(2, dims);
+            mxChar *c = mxGetChars(a);
+            int64_t k;
+
+            for (k = 0; k < out_len; ++k) {
+                c[k] = (mxChar)(unsigned char)out[k];
+            }
+            plhs[0] = a;
+        }
+    }
+
+    jdai_mex_free(out, out_len);
+}
+
+/* ----------------------------------------------------------------------
  * zip / unzip
  * ---------------------------------------------------------------------- */
 
@@ -2328,6 +2700,17 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
             mexErrMsgIdAndTxt("jdai:usage", "jdai.saveyaml(rootname, obj, opt)");
         }
         do_save_yaml(nlhs, plhs, prhs[1], prhs[2], opt);
+        return;
+    }
+
+    if (strcmp(cmd, "savemsgpack") == 0) {
+        /* jdai.savemsgpack(rootname, obj, opt): the options are the fourth argument */
+        const mxArray *opt = nrhs > 3 ? prhs[3] : NULL;
+        mxFree(cmd);
+        if (nrhs < 3) {
+            mexErrMsgIdAndTxt("jdai:usage", "jdai.savemsgpack(rootname, obj, opt)");
+        }
+        do_save_msgpack(nlhs, plhs, prhs[1], prhs[2], opt);
         return;
     }
 
