@@ -1,10 +1,13 @@
 # Copyright (c) 2026 Qianqian Fang. All rights reserved.
 # Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
 
-# jdai-rs is built with Cargo (see README.md); this Makefile only formats and
-# checks the sources, as the jdi Makefile does for the C++ side:
+# jdai-rs is built with Cargo (see README.md); this Makefile formats and checks
+# the sources, as the jdi Makefile does for the C++ side, and builds and tests
+# the MATLAB/Octave binding:
 #   make pretty    cargo fmt --all, in place — run it before every commit
 #   make check     the quality gate: fmt --check, clippy -D warnings, tests
+#   make matlab    build the jdai_mex MEX (crates/jdai-matlab)
+#   make matlab-test  test_jdai.m's ten modes against a jsonlab checkout
 # The CI's format job runs `make pretty` and fails when it changes anything.
 #
 # The toolchain: cargo needs the rustfmt and clippy components. The system
@@ -28,7 +31,7 @@ ifneq ($(SYSTEM_HAS_FMT),yes)
   endif
 endif
 
-.PHONY: pretty check fmt clippy test wasm-test wasm-e2e
+.PHONY: pretty check fmt clippy test wasm-test wasm-e2e matlab matlab-test
 
 pretty:
 	cargo fmt --all
@@ -59,3 +62,23 @@ wasm-e2e:
 	sh crates/jdai-wasm/js/test/run_wasm_e2e.sh
 
 check: fmt clippy test
+
+# the MATLAB/Octave binding (crates/jdai-matlab): the MEX behind jsonlab's
+# loadbj/savebj and the rest, built from the Rust crate with the host's own mex.h
+#   make matlab       build jdai_mex — with MATLAB's mex when MATLAB is found,
+#                     else with Octave's mkoctfile (MATLAB=/OCTAVE= to point
+#                     elsewhere; a MATLAB that cannot run falls back to Octave)
+#   make matlab-test  run jdi's test_jdai.m in Octave for all ten modes against
+#                     a jsonlab checkout, failing when any mode reports a
+#                     difference (JSONLAB=/JDAI_CPP= to point at the checkouts)
+JSONLAB ?= ../jsonlab
+JDAI_CPP ?= ../jdi
+OCTAVE ?= octave
+MATLAB ?= matlab
+
+matlab:
+	sh crates/jdai-matlab/matlab/build_mex.sh
+
+matlab-test: matlab
+	JSONLAB=$(JSONLAB) JDAI_CPP=$(JDAI_CPP) OCTAVE=$(OCTAVE) \
+		sh crates/jdai-matlab/matlab/run_mex_tests.sh
