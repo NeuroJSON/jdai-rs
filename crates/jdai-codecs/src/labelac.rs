@@ -44,7 +44,7 @@ const LANE_BITS: u32 = 13; // labelac's encoder: a lane per 2^13 positions
 const SPARSE_LANE_BITS: u32 = 11; // slabelac's: a lane per 2^11
 const BLOCK_BITS: u32 = 2; // slabelac's blocks: 4 x 4 x 4
 const DENSE_SYMBOLS: u32 = 256; // larger alphabets keep a context's counts sparse
-/// slabelac's coarse pass codes K + 1 symbols (the labels and "mixed"), each
+/// slabelac's block pass codes K + 1 symbols (the labels and "mixed"), each
 /// with a frequency of at least 1 out of KM: K = 65536 does not fit, and the
 /// table the C++ makes from it (its unsigned arithmetic wrapping) decodes to
 /// zeros. So slabelac takes at most 65535 labels; labelac takes 65536.
@@ -137,7 +137,7 @@ impl Row {
 
     /// The table of k symbols for total tot; returns the symbol given the
     /// rounding rest. The arithmetic wraps and truncates as the C++'s
-    /// unsigned arithmetic does: slabelac's coarse pass of 65536 labels has
+    /// unsigned arithmetic does: slabelac's block pass of 65536 labels has
     /// k = 65537 > KM, so KM - k wraps there, and the stream is what the C++
     /// writes from it.
     fn table(&mut self, k: u32, tot: u64) -> u32 {
@@ -1032,7 +1032,7 @@ pub fn slabelac_compress(p: &[u8], es: usize, nx: u64, ny: u64) -> Result<Vec<u8
 
     if u64::from(k) > SPARSE_MAX_SYMBOLS {
         return Err(BadData(
-            "slabelac: 65536 distinct values do not fit its coarse pass (at most 65535; labelac takes 65536)".into(),
+            "slabelac: 65536 distinct values do not fit its block pass (at most 65535; labelac takes 65536)".into(),
         ));
     }
 
@@ -1107,8 +1107,7 @@ pub fn slabelac_decompress(p: &[u8], limit: usize) -> Result<Vec<u8>> {
         // what C++ jdai 0.2.1 writes for 65536 labels cannot be decoded: an
         // error, not an array of zeros
         return Err(BadData(
-            "slabelac: a stream of 65536 distinct values (its coarse pass cannot be decoded)"
-                .into(),
+            "slabelac: a stream of 65536 distinct values (its block pass cannot be decoded)".into(),
         ));
     }
 
@@ -1387,7 +1386,7 @@ mod tests {
 
         let c = labelac_compress(&p, 4, 512, 16).expect("it compresses");
         assert_eq!(labelac_decompress(&c, 0).expect("it decompresses"), p);
-        // slabelac's coarse pass would need 65537 symbols: refused, both ways
+        // slabelac's block pass would need 65537 symbols: refused, both ways
         assert!(slabelac_compress(&p, 4, 512, 16).is_err());
         let mut v2 = c.clone();
         v2[0] = 2;
