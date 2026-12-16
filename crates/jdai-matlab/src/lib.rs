@@ -20,10 +20,15 @@
 //!
 //! # Unsafe code
 //!
-//! This is the binding's FFI boundary, so [`ffi`] is the one place `unsafe` lives:
-//! the raw pointers crossing it are checked against the buffers the shim passes.
-//! The conversion and option logic in the other modules is safe, and the `jdai`
-//! library stays `#![forbid(unsafe_code)]`.
+//! [`ffi`] is the C ABI boundary: the raw pointers crossing it are checked against
+//! the buffers the shim passes. The save direction is the other place `unsafe`
+//! lives: the `save` and `jsonsave` modules read the `jd_sval` / `jd_jsopt` /
+//! `jd_sfield` trees the shim built for them — raw pointers into the shim's memory,
+//! valid for the duration of the call, which the shim keeps alive and frees after
+//! Rust returns. Those reads are confined to the accessors at the bottom of each of
+//! those two modules (`data`, `dims`, `child`, `field`, …); the decisions built on
+//! them are safe. Conversion, option parsing and the node arena are safe
+//! throughout, and the `jdai` library stays `#![forbid(unsafe_code)]`.
 
 // The C ABI boundary takes raw pointers and writes through them; the safety
 // contracts are documented on each entry point in `ffi`.

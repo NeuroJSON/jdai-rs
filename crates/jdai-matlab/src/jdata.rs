@@ -148,7 +148,7 @@ pub fn decode_tree_keep(v: &Value, jdata_decode: bool) -> Result<(Value, Decoded
             ..Default::default()
         },
     )
-    .map_err(|e| format!("an annotation the native decoder refuses: {e}"))?;
+    .map_err(|_| "an annotation the native decoder refuses".to_string())?;
 
     let mut repl: DecodedMap = HashMap::new();
     let mut decoded: Vec<Vec<u32>> = Vec::new();

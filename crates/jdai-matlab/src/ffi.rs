@@ -49,19 +49,21 @@ pub(crate) struct JdError {
 }
 
 impl JdError {
-    /// A value or option the gateway leaves to jsonlab's `.m` code.
+    /// A value or option the gateway leaves to jsonlab's `.m` code, with the
+    /// gateway's message: "jdai: {what} are handled by the .m implementation".
     pub fn unsupported(msg: impl Into<String>) -> JdError {
         JdError {
             id: "jdai:unsupported",
-            msg: msg.into(),
+            msg: format!("jdai: {} are handled by the .m implementation", msg.into()),
         }
     }
 
-    /// A failure with no `.m` fallback (malformed input, a bad allocation).
+    /// A failure with no `.m` fallback (malformed input, a bad allocation), with
+    /// the gateway's message: "jdai: {what}".
     pub fn error(msg: impl Into<String>) -> JdError {
         JdError {
             id: "jdai:error",
-            msg: msg.into(),
+            msg: format!("jdai: {}", msg.into()),
         }
     }
 }

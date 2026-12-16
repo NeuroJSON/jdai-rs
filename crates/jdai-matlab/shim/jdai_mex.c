@@ -26,6 +26,7 @@
  */
 
 #include <mex.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,6 +75,22 @@ static void raise_error(const char *id, const char *msg)
 {
     mexErrMsgIdAndTxt((id && id[0]) ? id : "jdai:error", "%s",
                       (msg && msg[0]) ? msg : "jdai failed");
+}
+
+/* A value or option the gateway leaves to jsonlab's .m code, raised the way the
+ * gateway raises its Unsupported: the message "jdai: {what} are handled by the .m
+ * implementation". mexErrMsgIdAndTxt does not return. */
+static void raise_unsupported(const char *fmt, ...)
+{
+    char what[JDAI_ERR_MSG_LEN];
+    char msg[JDAI_ERR_MSG_LEN + 64];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(what, sizeof(what), fmt, ap);
+    va_end(ap);
+    snprintf(msg, sizeof(msg), "jdai: %s are handled by the .m implementation", what);
+    mexErrMsgIdAndTxt("jdai:unsupported", "%s", msg);
 }
 
 /* Whether this runs in GNU Octave (whose chars are bytes and whose cell2mat keeps empty
@@ -421,7 +438,7 @@ static char *mat_field_name(const uint8_t *bytes, int32_t off, int32_t *len)
     memcpy(&n, bytes + off, sizeof(n));
 
     if (n > 63) {
-        mexErrMsgIdAndTxt("jdai:unsupported",
+        raise_unsupported(
                           "member names longer than 63 characters");
     }
 
@@ -453,7 +470,7 @@ static char *mat_field_name(const uint8_t *bytes, int32_t off, int32_t *len)
         s = mxStringToMalloc(enc);
         mxFree(enc);
         if (strlen(s) > 63) {
-            mexErrMsgIdAndTxt("jdai:unsupported",
+            raise_unsupported(
                               "member names longer than 63 characters");
         }
         return s;
@@ -518,7 +535,7 @@ static mxArray *mat_sparse(const jd_node *nd, const uint8_t *bytes)
     mwSize c, k;
 
     if (nd->cls == JD_CL_LOGICAL && nd->complex) {
-        mexErrMsgIdAndTxt("jdai:unsupported", "complex logical sparse arrays");
+        raise_unsupported( "complex logical sparse arrays");
     }
 
     r = nd->cls == JD_CL_LOGICAL
@@ -982,7 +999,7 @@ static mxArray *filter_json_mmap(mxArray *c, const mxArray *opt)
             out = NULL;
 
             if (!has) {
-                mexErrMsgIdAndTxt("jdai:unsupported",
+                raise_unsupported(
                                   "MMapInclude/MMapExclude without jsonlab's filterjsonmmap");
             }
 
@@ -995,7 +1012,7 @@ static mxArray *filter_json_mmap(mxArray *c, const mxArray *opt)
             mxDestroyArray(c);
 
             if (!out) {
-                mexErrMsgIdAndTxt("jdai:unsupported",
+                raise_unsupported(
                                   "MMapInclude/MMapExclude without jsonlab's filterjsonmmap");
             }
             c = out;
@@ -1028,7 +1045,7 @@ static void do_load(int nlhs, mxArray *plhs[], const mxArray *input, const mxArr
             opt_get(opt, "ObjectID") || opt_get(opt, "MaxBuffer") ||
             opt_num(opt, "SimplifyCellArray", 0) != 0 || opt_num(opt, "FormatVersion", 2) < 2 ||
             nlhs > 3) {
-        mexErrMsgIdAndTxt("jdai:unsupported", "these options");
+        raise_unsupported( "these options");
     }
 
     jdata_decode = (int)opt_num(opt, "JDataDecode", 1);
@@ -1100,7 +1117,7 @@ static void do_load_msgpack(int nlhs, mxArray *plhs[], const mxArray *input, con
 
     /* the gateway's load_msgpack: the options it refuses leave it to loadmsgpack.m */
     if (opt_num(opt, "UseMap", 0) != 0 || nlhs > 2) {
-        mexErrMsgIdAndTxt("jdai:unsupported", "these options");
+        raise_unsupported( "these options");
     }
 
     jdata_decode = (int)opt_num(opt, "JDataDecode", 1);
@@ -1153,7 +1170,7 @@ static void do_load_json(int nlhs, mxArray *plhs[], const mxArray *input, const 
             opt_get(opt, "Encoding") || opt_get(opt, "WebOptions") ||
             opt_num(opt, "ShowProgress", 0) != 0 || opt_num(opt, "FormatVersion", 3) < 2 ||
             nlhs > 3) {
-        mexErrMsgIdAndTxt("jdai:unsupported", "these options");
+        raise_unsupported( "these options");
     }
 
     jdata_decode = (int)opt_num(opt, "JDataDecode", 1);
@@ -1333,7 +1350,7 @@ static jd_sval *save_sval(const mxArray *v, int unpackhex)
     mwSize n;
 
     if (!s) {
-        mexErrMsgIdAndTxt("jdai:error", "jdai_mex('savebj'): out of memory");
+        mexErrMsgIdAndTxt("jdai:error", "jdai: out of memory");
     }
 
     if (mxIsChar(v)) {
@@ -1527,7 +1544,7 @@ static jd_sval *save_sval(const mxArray *v, int unpackhex)
         snprintf(name, sizeof(name), "%s", mxGetClassName(v));
         free((void *)s->dims);
         free(s);
-        mexErrMsgIdAndTxt("jdai:unsupported", "values of class %s", name);
+        raise_unsupported( "values of class %s", name);
     }
 
     return s; /* not reached */
