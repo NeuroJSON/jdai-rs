@@ -87,7 +87,7 @@ pub fn convert_json(
             }
             object_json(pairs, a, ctx, pos, m, depth)
         }
-        Value::Ext(e) => extension_node(e, a),
+        Value::Ext(e) => extension_node(e, a, ctx),
     }
 }
 

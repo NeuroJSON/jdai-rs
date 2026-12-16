@@ -33,6 +33,12 @@ pub struct Ctx {
     /// loadmsgpack's rules: an extension a `struct('type', int8, 'data', uint8 row)`,
     /// an empty object `struct()` (the gateway's `msgpack_`).
     pub msgpack: bool,
+    /// Set when a value has no mxArray form and the gateway would raise
+    /// `jdai:unsupported` (an extension that is not a complex number, a
+    /// column-major SoA count). The conversion fills it in and carries on; the
+    /// entry point checks it after converting and returns the error, so the
+    /// fallback never panics (and never prints to the console).
+    pub unsupported: Option<String>,
 }
 
 impl Ctx {
@@ -41,6 +47,7 @@ impl Ctx {
             needdecode: false,
             simplify,
             msgpack: false,
+            unsupported: None,
         }
     }
 }
@@ -125,7 +132,7 @@ pub fn convert(v: &Value, a: &mut Arena, ctx: &mut Ctx, pos: &mut Pos) -> i32 {
             if ctx.msgpack {
                 ext_msgpack_node(e, a)
             } else {
-                extension_node(e, a)
+                extension_node(e, a, ctx)
             }
         }
     }
@@ -214,9 +221,10 @@ pub(crate) fn ndarray_node(nd: &NdArray, a: &mut Arena) -> i32 {
 
 /// A BJData extension value (the gateway's `extension`): complex64 (type 8) a single
 /// complex, complex128 (type 9) a double complex. Anything else the gateway refuses —
-/// it raises `jdai:unsupported`, and jsonlab's `.m` code takes the input over — so this
-/// panics with that message and the boundary turns it into the error.
-pub(crate) fn extension_node(e: &jdai::value::Extension, a: &mut Arena) -> i32 {
+/// it raises `jdai:unsupported`, and jsonlab's `.m` code takes the input over — so
+/// this records that in `ctx` (the entry point returns the error) and leaves a null
+/// in its place; it does not panic.
+pub(crate) fn extension_node(e: &jdai::value::Extension, a: &mut Arena, ctx: &mut Ctx) -> i32 {
     match e.type_id {
         8 if e.bytes.len() == 8 => {
             let re = f32::from_le_bytes(e.bytes[0..4].try_into().unwrap());
@@ -228,7 +236,10 @@ pub(crate) fn extension_node(e: &jdai::value::Extension, a: &mut Arena) -> i32 {
             let im = f64::from_le_bytes(e.bytes[8..16].try_into().unwrap());
             a.complex_scalar(JD_CL_DOUBLE, re, im)
         }
-        _ => panic!("jdai:unsupported|extension values other than complex numbers"),
+        _ => {
+            ctx.unsupported = Some("extension values other than complex numbers".to_string());
+            a.null()
+        }
     }
 }
 
@@ -694,7 +705,10 @@ fn soa_node(pairs: &[(Key, Value)], a: &mut Arena, ctx: &mut Ctx, _pos: &mut Pos
             .and_then(|m| m.iter().find(|(k, _)| k.as_bytes() == b"order")),
         Some((_, Value::Bool(true)))
     ) {
-        panic!("jdai:unsupported|column-major structure-of-arrays counts");
+        // the gateway raises jdai:unsupported here (a column-major SoA count has no
+        // mxArray form); record it and the entry point returns the error
+        ctx.unsupported = Some("column-major structure-of-arrays counts".to_string());
+        return a.null();
     }
 
     let mut count: u64 = 1;

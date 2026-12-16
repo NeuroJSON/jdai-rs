@@ -38,9 +38,39 @@ fn write_cstr(s: &str, out: *mut c_char, len: c_int) -> usize {
     n
 }
 
-/// Run `f`, turning a panic into an error id and message in the caller's buffers.
-/// `f` returns `0` on success or a non-zero status; on a non-zero status or a panic
-/// the buffers hold what the shim raises.
+/// An error the Rust side returns to the shim instead of panicking: the id jsonlab's
+/// caller sees (`jdai:unsupported` so the `.m` code takes the input over, `jdai:error`
+/// for a genuine failure) and the message. The expected fallbacks are all of these --
+/// a panic is reserved for a real bug, which [`guarded`] still turns into `jdai:panic`
+/// rather than letting it unwind into C.
+pub(crate) struct JdError {
+    id: &'static str,
+    msg: String,
+}
+
+impl JdError {
+    /// A value or option the gateway leaves to jsonlab's `.m` code.
+    pub fn unsupported(msg: impl Into<String>) -> JdError {
+        JdError {
+            id: "jdai:unsupported",
+            msg: msg.into(),
+        }
+    }
+
+    /// A failure with no `.m` fallback (malformed input, a bad allocation).
+    pub fn error(msg: impl Into<String>) -> JdError {
+        JdError {
+            id: "jdai:error",
+            msg: msg.into(),
+        }
+    }
+}
+
+/// Run `f`, writing the error id and message it returns (`Err`) into the caller's
+/// buffers. `f` returns `0` on success; the buffers then hold what the shim raises.
+/// [`catch_unwind`] stays as the last resort so a panic never unwinds into C (which
+/// is undefined) -- it raises `jdai:panic`, and the default panic hook has already
+/// named the bug on the console, which is exactly what should happen for one.
 fn guarded<F>(
     f: F,
     err_id: *mut c_char,
@@ -49,13 +79,13 @@ fn guarded<F>(
     err_msglen: c_int,
 ) -> c_int
 where
-    F: FnOnce() -> std::result::Result<c_int, String>,
+    F: FnOnce() -> std::result::Result<c_int, JdError>,
 {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(status)) => status,
-        Ok(Err(msg)) => {
-            write_cstr("jdai:error", err_id, err_idlen);
-            write_cstr(&msg, err_msg, err_msglen);
+        Ok(Err(e)) => {
+            write_cstr(e.id, err_id, err_idlen);
+            write_cstr(&e.msg, err_msg, err_msglen);
             -1
         }
         Err(p) => {
@@ -66,14 +96,7 @@ where
             } else {
                 "a panic inside jdai".to_string()
             };
-            // a panic whose message is "id|msg" raises that id (the gateway's
-            // Unsupported: jsonlab's .m code takes the input over); any other panic
-            // raises jdai:panic
-            let (id, msg) = match msg.split_once('|') {
-                Some((id, msg)) if id.starts_with("jdai:") => (id.to_string(), msg.to_string()),
-                _ => ("jdai:panic".to_string(), msg),
-            };
-            write_cstr(&id, err_id, err_idlen);
+            write_cstr("jdai:panic", err_id, err_idlen);
             write_cstr(&msg, err_msg, err_msglen);
             -1
         }
@@ -243,9 +266,10 @@ pub unsafe extern "C" fn jdai_mex_load(
             let mmaponly = mmaponly != 0;
             let mut table = jdai::mmap::MmapTable::default();
             let v = if wantmap {
-                jdai::bjdata::parse_scanned(bytes, &ro, &mut table).map_err(|e| e.to_string())?
+                jdai::bjdata::parse_scanned(bytes, &ro, &mut table)
+                    .map_err(|e| JdError::error(e.to_string()))?
             } else {
-                jdai::bjdata::parse(bytes, &ro).map_err(|e| e.to_string())?
+                jdai::bjdata::parse(bytes, &ro).map_err(|e| JdError::error(e.to_string()))?
             };
 
             let mut arena = crate::node::Arena::new();
@@ -268,11 +292,15 @@ pub unsafe extern "C" fn jdai_mex_load(
                 // the annotated arrays decoded natively before the tree is built, as
                 // the gateway decodes them (column-major); a refused annotation keeps
                 // its place and sets needdecode
-                let (v, nd, decoded) = crate::jdata::decode_tree(&v, jdata_decode != 0)?;
+                let (v, nd, decoded) = crate::jdata::decode_tree(&v, jdata_decode != 0)
+                    .map_err(JdError::unsupported)?;
                 needdecode = nd;
                 let mut ctx = crate::convert::Ctx::new(simplify != 0);
                 let mut pos = crate::convert::Pos::new(Vec::new(), &decoded);
                 root = crate::convert::convert(&v, &mut arena, &mut ctx, &mut pos);
+                if let Some(msg) = ctx.unsupported {
+                    return Err(JdError::unsupported(msg));
+                }
                 needdecode |= ctx.needdecode;
             }
 
@@ -366,7 +394,7 @@ pub unsafe extern "C" fn jdai_mex_load_json(
 
             if wantmap {
                 let v = jdai::json::parse_bytes_scanned(bytes, &jo, &mut table)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| JdError::error(e.to_string()))?;
 
                 // the gateway checks every root's first byte; the scan takes a scalar
                 // root in its stride, so the roots it recorded are checked here, and
@@ -381,10 +409,10 @@ pub unsafe extern "C" fn jdai_mex_load_json(
                     nroots += 1;
                     let c = bytes.get((e.start - 1) as usize).copied().unwrap_or(b'{');
                     if c != b'{' && c != b'[' {
-                        return Err(format!(
+                        return Err(JdError::error(format!(
                             "json: the outer level must be an object or an array at byte {}",
                             e.start
-                        ));
+                        )));
                     }
                 }
 
@@ -404,13 +432,13 @@ pub unsafe extern "C" fn jdai_mex_load_json(
                 }
                 while at < bytes.len() {
                     if bytes[at] != b'{' && bytes[at] != b'[' {
-                        return Err(format!(
+                        return Err(JdError::error(format!(
                             "json: the outer level must be an object or an array at byte {}",
                             at + 1
-                        ));
+                        )));
                     }
                     let (v, next) = jdai::json::parse_one_at(bytes, bytes.len(), at, &jo)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| JdError::error(e.to_string()))?;
                     docs.push(v);
                     at = next;
                     while at < bytes.len() && matches!(bytes[at], b' ' | b'\t' | b'\n' | b'\r') {
@@ -459,7 +487,8 @@ pub unsafe extern "C" fn jdai_mex_load_json(
                 // the tree stays as it parsed: the gateway decodes into a side map and
                 // checks it while converting, so loadjson's list scan still sees the
                 // annotation objects
-                let (v, d) = crate::jdata::decode_tree_keep(&docs[0], jdata_decode != 0)?;
+                let (v, d) = crate::jdata::decode_tree_keep(&docs[0], jdata_decode != 0)
+                    .map_err(JdError::unsupported)?;
                 needdecode = d.needdecode;
                 let mut ctx = crate::convert::Ctx::new(simplify != 0);
                 let mut pos = crate::convert::Pos {
@@ -468,12 +497,16 @@ pub unsafe extern "C" fn jdai_mex_load_json(
                     dmap: &d.map,
                 };
                 root = crate::jsonconv::convert_json(&v, &mut arena, &mut ctx, &mut pos, &m, 0);
+                if let Some(msg) = ctx.unsupported {
+                    return Err(JdError::unsupported(msg));
+                }
                 needdecode |= ctx.needdecode;
             } else {
                 // several documents: a cell of the converted ones
                 let mut roots: Vec<i32> = Vec::with_capacity(docs.len());
                 for d in &docs {
-                    let (v, dec) = crate::jdata::decode_tree_keep(d, jdata_decode != 0)?;
+                    let (v, dec) = crate::jdata::decode_tree_keep(d, jdata_decode != 0)
+                        .map_err(JdError::unsupported)?;
                     needdecode |= dec.needdecode;
                     let mut ctx = crate::convert::Ctx::new(simplify != 0);
                     let mut pos = crate::convert::Pos {
@@ -483,6 +516,9 @@ pub unsafe extern "C" fn jdai_mex_load_json(
                     };
                     let idx =
                         crate::jsonconv::convert_json(&v, &mut arena, &mut ctx, &mut pos, &m, 0);
+                    if let Some(msg) = ctx.unsupported {
+                        return Err(JdError::unsupported(msg));
+                    }
                     needdecode |= ctx.needdecode;
                     roots.push(idx);
                 }
@@ -568,8 +604,8 @@ pub unsafe extern "C" fn jdai_mex_load_msgpack(
             let mut docs: Vec<jdai::value::Value> = Vec::new();
             let mut at = 0usize;
             while at < bytes.len() {
-                let (v, next) =
-                    jdai::msgpack::parse_at(&bytes[at..], &ro).map_err(|e| e.to_string())?;
+                let (v, next) = jdai::msgpack::parse_at(&bytes[at..], &ro)
+                    .map_err(|e| JdError::error(e.to_string()))?;
                 docs.push(v);
                 at += next;
             }
@@ -581,23 +617,31 @@ pub unsafe extern "C" fn jdai_mex_load_msgpack(
             if docs.is_empty() {
                 root = arena.null();
             } else if docs.len() == 1 {
-                let (v, nd, decoded) = crate::jdata::decode_tree(&docs[0], jdata_decode != 0)?;
+                let (v, nd, decoded) = crate::jdata::decode_tree(&docs[0], jdata_decode != 0)
+                    .map_err(JdError::unsupported)?;
                 needdecode = nd;
                 let mut ctx = crate::convert::Ctx::new(simplify != 0);
                 ctx.msgpack = true;
                 let mut pos = crate::convert::Pos::new(Vec::new(), &decoded);
                 root = crate::convert::convert(&v, &mut arena, &mut ctx, &mut pos);
+                if let Some(msg) = ctx.unsupported {
+                    return Err(JdError::unsupported(msg));
+                }
                 needdecode |= ctx.needdecode;
             } else {
                 // several documents: a cell of the converted ones
                 let mut roots: Vec<i32> = Vec::with_capacity(docs.len());
                 for d in &docs {
-                    let (v, nd, decoded) = crate::jdata::decode_tree(d, jdata_decode != 0)?;
+                    let (v, nd, decoded) = crate::jdata::decode_tree(d, jdata_decode != 0)
+                        .map_err(JdError::unsupported)?;
                     needdecode |= nd;
                     let mut ctx = crate::convert::Ctx::new(simplify != 0);
                     ctx.msgpack = true;
                     let mut pos = crate::convert::Pos::new(Vec::new(), &decoded);
                     let idx = crate::convert::convert(&v, &mut arena, &mut ctx, &mut pos);
+                    if let Some(msg) = ctx.unsupported {
+                        return Err(JdError::unsupported(msg));
+                    }
                     needdecode |= ctx.needdecode;
                     roots.push(idx);
                 }
@@ -696,13 +740,13 @@ pub unsafe extern "C" fn jdai_mex_save(
                     let n = bytes.len();
                     let layout = match std::alloc::Layout::from_size_align(n.max(1), 1) {
                         Ok(l) => l,
-                        Err(_) => panic!("jdai:error|a too large save"),
+                        Err(_) => return Err(JdError::error("a too large save")),
                     };
                     // SAFETY: the layout is non-zero sized and aligned; the
                     // allocation is handed to the shim, which frees it with free()
                     let p = std::alloc::alloc(layout);
                     if p.is_null() {
-                        panic!("jdai:error|out of memory");
+                        return Err(JdError::error("out of memory"));
                     }
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, n);
                     // SAFETY: `out` and `out_len` are writable per the contract
@@ -712,7 +756,7 @@ pub unsafe extern "C" fn jdai_mex_save(
                     }
                     Ok(0)
                 }
-                Err(crate::save::Unsupported(m)) => panic!("jdai:unsupported|{}", m),
+                Err(crate::save::Unsupported(m)) => Err(JdError::unsupported(m)),
             }
         },
         err_id,
@@ -775,13 +819,13 @@ pub unsafe extern "C" fn jdai_mex_save_json(
                     let n = bytes.len();
                     let layout = match std::alloc::Layout::from_size_align(n.max(1), 1) {
                         Ok(l) => l,
-                        Err(_) => panic!("jdai:error|a too large save"),
+                        Err(_) => return Err(JdError::error("a too large save")),
                     };
                     // SAFETY: the layout is non-zero sized and aligned; the
                     // allocation is handed to the shim, which frees it with free()
                     let p = std::alloc::alloc(layout);
                     if p.is_null() {
-                        panic!("jdai:error|out of memory");
+                        return Err(JdError::error("out of memory"));
                     }
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, n);
                     // SAFETY: `out` and `out_len` are writable per the contract
@@ -791,7 +835,7 @@ pub unsafe extern "C" fn jdai_mex_save_json(
                     }
                     Ok(0)
                 }
-                Err(crate::save::Unsupported(m)) => panic!("jdai:unsupported|{}", m),
+                Err(crate::save::Unsupported(m)) => Err(JdError::unsupported(m)),
             }
         },
         err_id,
@@ -833,7 +877,7 @@ pub unsafe extern "C" fn jdai_mex_zip(
     guarded(
         || {
             if method.is_null() || out.is_null() || out_len.is_null() {
-                return Err("a missing zip input".to_string());
+                return Err(JdError::error("a missing zip input"));
             }
             // SAFETY: `method` is a NUL-terminated C string per the contract
             let method = unsafe { std::ffi::CStr::from_ptr(method) }
@@ -848,21 +892,23 @@ pub unsafe extern "C" fn jdai_mex_zip(
 
             let o = jdai_codecs::zmat::Options::default();
             let z = if unzip != 0 {
-                jdai_codecs::zmat::decompress(&method, data, &o).map_err(|e| e.to_string())?
+                jdai_codecs::zmat::decompress(&method, data, &o)
+                    .map_err(|e| JdError::error(e.to_string()))?
             } else {
-                jdai_codecs::zmat::compress(&method, data, level, &o).map_err(|e| e.to_string())?
+                jdai_codecs::zmat::compress(&method, data, level, &o)
+                    .map_err(|e| JdError::error(e.to_string()))?
             };
 
             let n = z.len();
             let layout = match std::alloc::Layout::from_size_align(n.max(1), 1) {
                 Ok(l) => l,
-                Err(_) => panic!("jdai:error|a too large zip"),
+                Err(_) => return Err(JdError::error("a too large zip")),
             };
             // SAFETY: the layout is non-zero sized; the allocation is handed to the
             // shim, which frees it with free()
             let p = std::alloc::alloc(layout);
             if p.is_null() {
-                panic!("jdai:error|out of memory");
+                return Err(JdError::error("out of memory"));
             }
             std::ptr::copy_nonoverlapping(z.as_ptr(), p, n);
             // SAFETY: `out` and `out_len` are writable per the contract
