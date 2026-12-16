@@ -526,17 +526,21 @@ mod tests {
         drop(b);
         assert!(!is_mapped(&path), "the last handle gone: unregistered");
 
-        // the same file through another spelling is the same entry
-        let link = dir.join("link.bin");
-        let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(&path, &link).unwrap();
-        let m = MappedFile::map(&link).unwrap();
-        assert!(is_mapped(&path), "the symlink's target is the entry");
-        assert!(is_mapped(&link));
-        drop(m);
-        assert!(!is_mapped(&path));
+        // the same file through another spelling is the same entry (a symlink
+        // needs no privilege on Unix; Windows needs developer mode for one)
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.bin");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            let m = MappedFile::map(&link).unwrap();
+            assert!(is_mapped(&path), "the symlink's target is the entry");
+            assert!(is_mapped(&link));
+            drop(m);
+            assert!(!is_mapped(&path));
+            std::fs::remove_file(&link).ok();
+        }
 
-        std::fs::remove_file(&link).ok();
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
     }
