@@ -698,7 +698,7 @@ impl JsonSaver {
                 }
                 let rows = *d.first().unwrap_or(&0);
                 let n = v.numel.max(0) as usize;
-                let cols = if rows > 0 { n / rows } else { n };
+                let cols = n.checked_div(rows).unwrap_or(n);
                 self.cell(out, name, v, rows, cols, level, nosub)
             }
             JDV_STRUCT => self.strct(out, name, v, level, nosub),

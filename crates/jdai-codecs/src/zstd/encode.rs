@@ -67,9 +67,8 @@ pub fn ml_code(v: u32) -> u8 {
 /// Repeat-offset bookkeeping shared by the encoder (RFC 8878 3.1.2.5): the
 /// offset's coded value and the history update the decoder makes.
 pub fn offset_value(rep: &mut [u32; 3], off: u32, ll: u32) -> u32 {
-    let ofv;
-    if ll > 0 {
-        ofv = if off == rep[0] {
+    let ofv = if ll > 0 {
+        if off == rep[0] {
             1
         } else if off == rep[1] {
             2
@@ -77,16 +76,16 @@ pub fn offset_value(rep: &mut [u32; 3], off: u32, ll: u32) -> u32 {
             3
         } else {
             off + 3
-        };
+        }
     } else if off == rep[1] {
-        ofv = 1;
+        1
     } else if off == rep[2] {
-        ofv = 2;
+        2
     } else if rep[0] > 1 && off == rep[0] - 1 {
-        ofv = 3;
+        3
     } else {
-        ofv = off + 3;
-    }
+        off + 3
+    };
 
     // the same history update the decoder makes
     if ofv > 3 {

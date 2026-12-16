@@ -196,7 +196,7 @@ pub fn xxh64(p: &[u8], seed: u64) -> u64 {
 
     #[inline]
     fn rotl(x: u64, r: u32) -> u64 {
-        (x << r) | (x >> (64 - r))
+        x.rotate_left(r)
     }
     #[inline]
     fn round(acc: u64, input: u64) -> u64 {

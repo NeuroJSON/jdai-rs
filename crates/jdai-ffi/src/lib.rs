@@ -735,7 +735,7 @@ pub unsafe extern "C" fn jdai_nd_dims(v: *const jdai_value, dims: *mut u64) {
     }
     guard((), || match borrow(v).and_then(|v| v.as_ndarray().ok()) {
         Some(a) => {
-            let n = a.dims.len().min(usize::MAX);
+            let n = a.dims.len();
             let d = slice::from_raw_parts_mut(dims, n);
             for (slot, &x) in d.iter_mut().zip(a.dims.iter()) {
                 *slot = x;

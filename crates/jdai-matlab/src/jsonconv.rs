@@ -205,18 +205,16 @@ fn scan(v: &Value, s: &mut Scan, level: i32) {
             s.colon = true;
         }
         Value::Null => s.evalbad = true,
-        Value::String(t) | Value::BigNum(t) => {
-            if !special(t) {
-                s.quote = true;
-                if t.iter().any(|&c| c == b':' || c == b'(') {
-                    s.colon = true;
-                }
-                // a quote ends the eval'd literal early; with escapes, sprintf would
-                // also read a '%' as a format
-                let escaped = t.iter().any(|&c| c == b'\\' || c < 0x20);
-                if t.iter().any(|&c| c == b'\'' || c == b'"') || (escaped && t.contains(&b'%')) {
-                    s.evalbad = true;
-                }
+        Value::String(t) | Value::BigNum(t) if !special(t) => {
+            s.quote = true;
+            if t.iter().any(|&c| c == b':' || c == b'(') {
+                s.colon = true;
+            }
+            // a quote ends the eval'd literal early; with escapes, sprintf would
+            // also read a '%' as a format
+            let escaped = t.iter().any(|&c| c == b'\\' || c < 0x20);
+            if t.iter().any(|&c| c == b'\'' || c == b'"') || (escaped && t.contains(&b'%')) {
+                s.evalbad = true;
             }
         }
         _ => {}

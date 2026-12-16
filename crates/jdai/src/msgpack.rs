@@ -240,15 +240,14 @@ impl MpReader<'_> {
     fn map_key(&mut self) -> Result<Key> {
         let at = self.at;
         let kv = self.value()?;
-        let key;
 
-        if kv.is_string() {
+        let key = if kv.is_string() {
             // the key keeps its bytes: a msgpack str that holds bytes which are
             // not UTF-8 round-trips exactly, as C++'s std::string does
-            key = Key::from(kv.as_bytes().unwrap_or(&[]));
+            Key::from(kv.as_bytes().unwrap_or(&[]))
         } else if kv.is_number() {
             let t = kv.dtype();
-            key = if t.is_integer() {
+            if t.is_integer() {
                 if t.is_signed() {
                     Key::from(kv.as_i64()?.to_string())
                 } else {
@@ -256,17 +255,17 @@ impl MpReader<'_> {
                 }
             } else {
                 Key::from(g17(kv.as_double()?))
-            };
+            }
         } else if kv.is_bool() {
-            key = Key::from(if kv.as_bool()? { "true" } else { "false" });
+            Key::from(if kv.as_bool()? { "true" } else { "false" })
         } else if kv.is_null() {
-            key = Key::from("null");
+            Key::from("null")
         } else {
             return Err(Error::malformed(
                 "msgpack: a map key must be text, a number, a boolean or nil",
                 at,
             ));
-        }
+        };
 
         Ok(key)
     }

@@ -609,7 +609,7 @@ impl<'a> TableScan<'a> {
     /// A BJData integer of marker `m` (little-endian).
     fn bj_int(&mut self, m: u8, v: &mut i64, neg: &mut bool) -> bool {
         const SIZES: [usize; 8] = [1, 1, 2, 2, 4, 4, 8, 8];
-        const MARKS: [u8; 8] = [b'i', b'U', b'I', b'u', b'l', b'm', b'L', b'M'];
+        const MARKS: [u8; 8] = *b"iUIulmLM";
         let mut k = 0;
 
         while k < 8 && MARKS[k] != m {

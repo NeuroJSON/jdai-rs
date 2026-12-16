@@ -407,17 +407,14 @@ impl<'a, 'v> BjWriter<'a, 'v> {
     /// another, borrowed (C++ `payload`'s `chunks` branch). Else as
     /// [`payload`](Self::payload).
     fn payload_ref(&mut self, p: &'v [u8], es: usize) {
-        if self.pieces.is_some()
-            && !self.defer_payload
-            && !(self.big && es > 1)
-            && p.len() >= EXTERNAL_MIN
-        {
-            let own = std::mem::take(&mut self.cur);
-            self.flushed += own.len() + p.len();
-            let pieces = self.pieces.as_mut().expect("pieces mode");
-            pieces.push(Piece::Own(own));
-            pieces.push(Piece::Ext(p));
-            return;
+        if !(self.defer_payload || (self.big && es > 1)) && p.len() >= EXTERNAL_MIN {
+            if let Some(pieces) = self.pieces.as_mut() {
+                let own = std::mem::take(&mut self.cur);
+                self.flushed += own.len() + p.len();
+                pieces.push(Piece::Own(own));
+                pieces.push(Piece::Ext(p));
+                return;
+            }
         }
 
         self.payload(p, es);
@@ -1557,11 +1554,8 @@ impl<'a, 'v> BjWriter<'a, 'v> {
                 self.any(it)?;
             }
 
-            if self.o.chunk_slack != 0 {
-                self.cur.extend(std::iter::repeat_n(
-                    b'N',
-                    (64).max(len / self.o.chunk_slack),
-                ));
+            if let Some(slack) = len.checked_div(self.o.chunk_slack) {
+                self.cur.extend(std::iter::repeat_n(b'N', (64).max(slack)));
             }
         }
 
@@ -2647,7 +2641,7 @@ mod tests {
         );
 
         // the markers present are only the UBJSON ones
-        for m in [b'u', b'h', b'M', b'B'] {
+        for m in *b"uhMB" {
             assert!(
                 !out.contains(&m),
                 "UBJSON must not write the marker {}",

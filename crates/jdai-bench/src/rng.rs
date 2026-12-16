@@ -125,11 +125,10 @@ impl Normal {
 
     /// The next standard normal draw.
     pub fn next(&mut self) -> f64 {
-        let ret;
-
+        // mean 0, stddev 1
         if self.saved_available {
             self.saved_available = false;
-            ret = self.saved;
+            self.saved
         } else {
             let (x, y, r2);
 
@@ -149,11 +148,8 @@ impl Normal {
             let mult = (-2.0 * r2.ln() / r2).sqrt();
             self.saved = x * mult;
             self.saved_available = true;
-            ret = y * mult;
+            y * mult
         }
-
-        // mean 0, stddev 1
-        ret
     }
 }
 

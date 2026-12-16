@@ -504,8 +504,8 @@ impl<'a> Inflater<'a> {
             }
         } else if dst == 1 {
             let b = self.out[from];
-            for k in at..at + len {
-                self.out[k] = b;
+            for slot in &mut self.out[at..at + len] {
+                *slot = b;
             }
         } else {
             // a period of 2..7 bytes: repeat the pattern, then the rest

@@ -476,21 +476,23 @@ fn decode_segment(p: &[u8], starts: &[usize], j: usize, guess: usize, limit: usi
     f.base = start;
     f.stop = Some(stop);
     match f.run() {
-        Ok(()) => Seg {
-            final_: f.stopped_at.is_none(),
-            end: if f.stopped_at.is_none() {
-                f.consumed_stream()
-            } else {
-                f.stopped_at.unwrap()
-            },
-            // the sum of a large segment on threads: with one proven start
-            // covering the stream, this is the whole output, and a one-thread
-            // sum of it is a noticeable part of the decode (pieces up to
-            // PARALLEL_PIECE stay serial, so a piecewise stream's segments do)
-            sum: adler32_parallel(&f.out, 0),
-            out: std::mem::take(&mut f.out),
-            ok: true,
-        },
+        Ok(()) => {
+            let (final_, end) = match f.stopped_at {
+                None => (true, f.consumed_stream()),
+                Some(at) => (false, at),
+            };
+            Seg {
+                final_,
+                end,
+                // the sum of a large segment on threads: with one proven start
+                // covering the stream, this is the whole output, and a one-thread
+                // sum of it is a noticeable part of the decode (pieces up to
+                // PARALLEL_PIECE stay serial, so a piecewise stream's segments do)
+                sum: adler32_parallel(&f.out, 0),
+                out: std::mem::take(&mut f.out),
+                ok: true,
+            }
+        }
         Err(_) => Seg {
             // a chance mark, or a back-reference into earlier data
             out: Vec::new(),

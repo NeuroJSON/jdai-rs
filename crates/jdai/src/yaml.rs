@@ -236,8 +236,8 @@ impl Parser<'_> {
             self.n
         };
         let mut no = 1usize;
-        for k in 0..at.min(self.n) {
-            no += usize::from(self.s[k] == b'\n');
+        for &b in self.s.iter().take(at.min(self.n)) {
+            no += usize::from(b == b'\n');
         }
         Error::malformed(format!("yaml: line {no}: {what}"), at)
     }
@@ -809,15 +809,14 @@ impl Parser<'_> {
                 // "? key" (a node, on this line and deeper ones), then an optional
                 // ": value" line
                 let rest = self.skip_blanks(self.lines[i].b + 1, self.lines[i].ce);
-                let kv;
-                if rest >= self.lines[i].ce {
+                let kv = if rest >= self.lines[i].ce {
                     self.i += 1;
-                    kv = self.block(ind, depth + 1)?;
+                    self.block(ind, depth + 1)?
                 } else {
                     self.lines[i].b = rest;
                     self.lines[i].indent = (rest - self.lines[i].start) as i64;
-                    kv = self.block(ind, depth + 1)?;
-                }
+                    self.block(ind, depth + 1)?
+                };
                 key = self.scalar_key(&kv, self.i.saturating_sub(1))?;
                 self.skip_blank_lines();
                 let mut val = Value::Null;

@@ -1554,9 +1554,7 @@ pub fn update(path: &str, target: &str, v: &Value, o: &SaveOptions) -> Result<()
                 } else if same && !uo.jdata.chunks.is_empty() {
                     let mut c = uo.jdata.chunks.clone();
 
-                    for k in c.len()..a.dims.len() {
-                        c.push(a.dims[k]);
-                    }
+                    c.extend_from_slice(&a.dims[c.len()..]);
 
                     for k in 0..c.len().min(a.dims.len()) {
                         c[k] = c[k].max(1).min(a.dims[k]);

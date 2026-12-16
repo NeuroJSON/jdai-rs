@@ -13,7 +13,6 @@ repository.workspace = true
 # default features off
 jdai-codecs = { path = "../jdai-codecs", version = "0.1.0", default-features = false }
 jdai-mmap = { workspace = true }
-indexmap = "2"
 ryu = "1.0.23"
 
 [features]
@@ -24,3 +23,6 @@ default = ["xz"]
 xz = ["jdai-codecs/xz"]
 
 [dev-dependencies]
+
+[lints]
+workspace = true

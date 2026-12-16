@@ -26,7 +26,17 @@ repository = "https://github.com/NeuroJSON/jdai-rs"
 jdai = { path = "crates/jdai", version = "0.1.0" }
 jdai-codecs = { path = "crates/jdai-codecs", version = "0.1.0" }
 jdai-mmap = { path = "crates/jdai-mmap", version = "0.1.0" }
-jdai-bench = { path = "crates/jdai-bench", version = "0.1.0" }
+
+# The lints every crate inherits (each crate's Cargo.toml carries
+# `[lints] workspace = true`). chunks_exact_to_as_chunks is new in clippy 1.100
+# and fires on the constant-size chunks_exact/chunks_exact_mut calls of the
+# codecs and converters: as_chunks::<N>() is the newer spelling, but the
+# iterator form these sites use is correct, and converting them — hot codec
+# loops included — is its own change. Allowed here until then. (On toolchains
+# whose clippy does not know the lint yet, the allow draws an unknown-lint
+# warning; the CI's stable knows it, and `make check` runs on the same stable.)
+[workspace.lints.clippy]
+chunks_exact_to_as_chunks = "allow"
 
 [profile.release]
 opt-level = 3

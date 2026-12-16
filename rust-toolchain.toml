@@ -1,0 +1,8 @@
+# The toolchain the workspace is built and checked with: stable, the same
+# channel CI uses (dtolnay/rust-toolchain@stable). The clippy lints a stable
+# release adds then show up in `make check` before they show up in CI — an
+# older toolchain here would also not know lints the workspace's lints table
+# allows (an unknown-lint warning of its own).
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]

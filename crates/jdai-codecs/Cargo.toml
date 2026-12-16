@@ -27,3 +27,6 @@ default = ["xz"]
 xz = ["dep:xz2"]
 
 [dev-dependencies]
+
+[lints]
+workspace = true

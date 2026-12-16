@@ -23,3 +23,6 @@ wasm-bindgen-test = "0.3"
 
 [package.metadata.docs.rs]
 targets = ["wasm32-unknown-unknown"]
+
+[lints]
+workspace = true
