@@ -24,6 +24,10 @@
  * refused rather than overflowed. */
 #define JDAI_MAX_NDIM 64
 
+/* The deepest field path a structure-of-arrays record carries on the shim's stack;
+ * a deeper record falls back to allocated names (the schema nests that deep is rare). */
+#define SOA_PATH_MAX 16
+
 /* What a node is. */
 enum {
     JD_NULL = 0,    /* [] — an empty double */

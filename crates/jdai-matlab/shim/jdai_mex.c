@@ -125,6 +125,9 @@ static int is_octave(void)
 
 /* a malloc'd copy of a C string (mxMalloc, so the caller frees with mxFree) */
 static char *mxStringToMalloc(const char *s);
+/* mat_field_name into a caller's buffer (64 bytes or more), for the per-record
+ * paths that must not allocate a string per element */
+static void mat_field_name_buf(const uint8_t *bytes, int32_t off, char *buf, int32_t *len);
 
 /* a case-insensitive strcmp (the opt struct's names are case-insensitive, as the
  * gateway's Opts reads them) */
@@ -488,6 +491,55 @@ static char *mat_field_name(const uint8_t *bytes, int32_t off, int32_t *len)
     }
 }
 
+/* mat_field_name into the caller's buffer instead of an mxMalloc'd string: the
+ * per-record paths (a struct array's cells) run this once per record per field,
+ * and a malloc per name is a malloc Octave tracks in its rb-tree. The buffer
+ * holds 64 bytes; a name (or its encodevarname) over 63 characters is refused,
+ * as the gateway refuses them, so it always fits. */
+static void mat_field_name_buf(const uint8_t *bytes, int32_t off, char *buf, int32_t *len)
+{
+    uint32_t n;
+    memcpy(&n, bytes + off, sizeof(n));
+
+    if (n > 63) {
+        raise_unsupported(
+                          "member names longer than 63 characters");
+    }
+
+    memcpy(buf, bytes + off + 4, n);
+    buf[n] = '\0';
+    *len = (int32_t)n;
+
+    if (n == 0) {
+        strcpy(buf, "x0x0_");
+        return;
+    }
+    if (plain_name(buf, (int)n)) {
+        return;
+    }
+
+    {
+        mxArray *in = mxCreateString(buf);
+        mxArray *out = NULL;
+        char *enc;
+        mexCallMATLAB(1, &out, 1, &in, "encodevarname");
+        mxDestroyArray(in);
+        enc = mxArrayToString(out);
+        mxDestroyArray(out);
+        if (!enc) {
+            strcpy(buf, "x");
+            return;
+        }
+        if (strlen(enc) > 63) {
+            mxFree(enc);
+            raise_unsupported(
+                              "member names longer than 63 characters");
+        }
+        strcpy(buf, enc);
+        mxFree(enc);
+    }
+}
+
 /* a malloc'd copy of a C string (mxMalloc, so the caller frees with mxFree) */
 static char *mxStringToMalloc(const char *s)
 {
@@ -497,36 +549,60 @@ static char *mxStringToMalloc(const char *s)
 }
 
 /* a struct (1x1): the field names (encoded as loadbj sets them) and the child
- * values the node describes */
+ * values the node describes. A 1x1 struct is often materialised once per record
+ * (a list of structs), so the names — at most 63 characters each — live on the
+ * stack when there are at most SOA_PATH_MAX of them: an mxMalloc per struct is
+ * an mxMalloc Octave tracks in its rb-tree. */
 static mxArray *mat_struct(const mat *c, const jd_node *nd)
 {
     const uint8_t *bytes = c->bytes;
-    char **names;
+    char namebuf[SOA_PATH_MAX][64];
+    const char *names_stack[SOA_PATH_MAX];
+    const char **names;
+    char **heap = NULL;
     mxArray *r;
     int32_t off = nd->fields_off;
     int f;
+    int on_stack;
 
     if (nd->nfields <= 0) {
         return mxCreateStructMatrix(1, 1, 0, NULL);
     }
-    names = (char **)mxMalloc(sizeof(char *) * (size_t)nd->nfields);
+
+    on_stack = nd->nfields <= SOA_PATH_MAX;
+    names = on_stack ? (const char **)names_stack
+                     : (const char **)mxMalloc(sizeof(char *) * (size_t)nd->nfields);
+    if (!on_stack) {
+        heap = (char **)mxMalloc(sizeof(char *) * (size_t)nd->nfields);
+    }
     for (f = 0; f < nd->nfields; ++f) {
         int32_t len;
-        names[f] = mat_field_name(bytes, off, &len);
+        char *dst;
+        if (on_stack) {
+            dst = namebuf[f];
+        } else {
+            dst = (char *)mxMalloc(64);
+            heap[f] = dst;
+        }
+        mat_field_name_buf(bytes, off, dst, &len);
+        names[f] = dst;
         off += 4 + len;
     }
 
-    r = mxCreateStructMatrix(1, 1, nd->nfields, (const char **)names);
+    r = mxCreateStructMatrix(1, 1, nd->nfields, names);
     if (r) {
         for (f = 0; f < nd->nfields; ++f) {
             mxArray *v = mat_node(c, mat_child(c, nd, f));
             mxSetFieldByNumber(r, 0, f, v);
         }
     }
-    for (f = 0; f < nd->nfields; ++f) {
-        mxFree(names[f]);
+    if (!on_stack) {
+        for (f = 0; f < nd->nfields; ++f) {
+            mxFree(heap[f]);
+        }
+        mxFree(heap);
+        mxFree((void *)names);
     }
-    mxFree(names);
     return r;
 }
 
@@ -664,23 +740,37 @@ static mxArray *mat_soa(const mat *c, const jd_node *nd)
 
     for (k = 0; k < nd->count; ++k) {
         const jd_node *sc = &c->nodes[mat_child(c, nd, (int)k)];
+        /* the record's field path: the names run at most 63 characters, so they
+         * live on the stack — a malloc per record per field is a malloc Octave
+         * tracks in its rb-tree, and the records share the schema's names.
+         * Deeper nesting than SOA_PATH_MAX falls back to the allocated form. */
+        char namebuf[SOA_PATH_MAX][64];
+        const char *path_stack[SOA_PATH_MAX];
         const char **path;
+        char *heap_names = NULL;
         mxArray *value;
         int32_t off = sc->off;
         int32_t j;
 
-        path = (const char **)mxMalloc(sizeof(char *) * (size_t)sc->nfields);
+        if (sc->nfields <= SOA_PATH_MAX) {
+            path = path_stack;
+        } else {
+            path = (const char **)mxMalloc(sizeof(char *) * (size_t)sc->nfields);
+            heap_names = (char *)mxMalloc(64 * (size_t)sc->nfields);
+        }
         for (j = 0; j < sc->nfields; ++j) {
             int32_t len;
-            path[j] = mat_field_name(bytes, off, &len);
+            char *dst = heap_names ? heap_names + 64 * (size_t)j : namebuf[j];
+            mat_field_name_buf(bytes, off, dst, &len);
+            path[j] = dst;
             off += 4 + len;
         }
         value = mat_node(c, sc->first);
         soa_set_path(s, (mwIndex)sc->count, path, sc->nfields, value);
-        for (j = 0; j < sc->nfields; ++j) {
-            mxFree((char *)path[j]);
+        if (heap_names) {
+            mxFree((char *)path);
+            mxFree(heap_names);
         }
-        mxFree((void *)path);
     }
 
     if (nd->complex && ndims > 1) {
