@@ -27,9 +27,10 @@ pub mod msgpack;
 pub mod ndops;
 pub mod replace;
 pub mod ryu;
+pub mod syntax;
 pub mod value;
 pub mod yaml;
 
 pub use dtype::DType;
 pub use error::{Error, Result};
-pub use value::Owner;
+pub use value::{FromValue, Owner, ToValue, Value};
