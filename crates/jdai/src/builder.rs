@@ -303,6 +303,14 @@ impl Builder for ValueBuilder {
 ///
 /// When the target builder rejects an event.
 pub fn emit(v: &Value, b: &mut dyn Builder) -> Result<()> {
+    if v.is_array() || v.is_object() {
+        crate::stack::guard(|| emit_here(v, b))
+    } else {
+        emit_here(v, b)
+    }
+}
+
+fn emit_here(v: &Value, b: &mut dyn Builder) -> Result<()> {
     match v {
         Value::Null => b.null()?,
         Value::Bool(x) => b.boolean(*x)?,

@@ -311,6 +311,10 @@ fn walk_stubs(
         }
 
         fn go(&mut self, v: &mut Value) -> Result<()> {
+            crate::stack::guard(|| self.go_here(v))
+        }
+
+        fn go_here(&mut self, v: &mut Value) -> Result<()> {
             if let Some(k) = stub_ref(v)? {
                 let at = self.here();
                 let mut r = Value::Null;

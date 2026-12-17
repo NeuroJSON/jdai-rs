@@ -14,6 +14,9 @@ repository.workspace = true
 jdai-codecs = { path = "../jdai-codecs", version = "0.2.0", default-features = false }
 jdai-mmap = { workspace = true }
 ryu = "1.0.23"
+# moves a deep recursion onto a new stack segment when the thread's runs low (see
+# src/stack.rs); the rust-lang crate rustc uses for the same purpose
+stacker = "0.1.25"
 
 [features]
 default = ["xz"]

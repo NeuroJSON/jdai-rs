@@ -1623,14 +1623,18 @@ impl std::fmt::Debug for Value {
             Value::Number(n) => write!(f, "{n}"),
             Value::String(s) => write!(f, "{:?}", String::from_utf8_lossy(s)),
             Value::BigNum(s) => write!(f, "BigNum({:?})", String::from_utf8_lossy(s)),
-            Value::Array(a) => f.debug_list().entries(a.items.iter()).finish(),
-            Value::Object(o) => {
+            // a deep value is printed on a new stack segment when the stack
+            // runs low, as the writers do (see crate::stack)
+            Value::Array(a) => {
+                crate::stack::guard(|| f.debug_list().entries(a.items.iter()).finish())
+            }
+            Value::Object(o) => crate::stack::guard(|| {
                 let mut m = f.debug_map();
                 for (k, v) in o.iter() {
                     m.entry(k, v);
                 }
                 m.finish()
-            }
+            }),
             Value::Nd(a) => write!(f, "Nd({}, {:?})", a.dtype.name(), a.dims),
             Value::Ext(e) => write!(f, "Ext({}, {} bytes)", e.type_id, e.bytes.len()),
         }

@@ -998,7 +998,7 @@ impl<'a, 'v> BjWriter<'a, 'v> {
                     self.put(f.idxtype);
                     self.put(b']');
                 }
-                SoaKind::Sub => self.schema(&f.sub),
+                SoaKind::Sub => crate::stack::guard(|| self.schema(&f.sub)),
             }
         }
 
@@ -1116,7 +1116,8 @@ impl<'a, 'v> BjWriter<'a, 'v> {
                         }
                     }
 
-                    let (subparts, mut subdeferred) = Self::columns(&fd.sub, &subcols, row);
+                    let (subparts, mut subdeferred) =
+                        crate::stack::guard(|| Self::columns(&fd.sub, &subcols, row));
                     deferred.append(&mut subdeferred);
 
                     if row {
@@ -1231,7 +1232,7 @@ impl<'a, 'v> BjWriter<'a, 'v> {
                 }
 
                 fd.kind = SoaKind::Sub;
-                fd.sub = self.soa_fields(&subcols, &subnames)?;
+                fd.sub = crate::stack::guard(|| self.soa_fields(&subcols, &subnames))?;
                 out.push(fd);
                 continue;
             }
@@ -1603,7 +1604,17 @@ impl<'a, 'v> BjWriter<'a, 'v> {
             + a.dims.len() * marker_bytes(count_marker(mx, self.big))
     }
 
+    /// Any value; a list or object on a new stack segment when the stack runs
+    /// low.
     fn any(&mut self, v: &'v Value) -> Result<()> {
+        if v.is_array() || v.is_object() {
+            crate::stack::guard_deep(self.level, || self.any_here(v))
+        } else {
+            self.any_here(v)
+        }
+    }
+
+    fn any_here(&mut self, v: &'v Value) -> Result<()> {
         match v.kind() {
             Kind::Null => self.put(b'Z'),
             Kind::Bool => self.put(if v.as_bool().unwrap_or(false) {

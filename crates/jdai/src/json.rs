@@ -481,8 +481,8 @@ impl<'a> Reader<'a> {
 
         let v = match self.s[p] {
             b'"' => Value::string_bytes(self.text(&mut p)?),
-            b'{' => self.object(&mut p)?,
-            b'[' => self.array(&mut p)?,
+            b'{' => crate::stack::guard_deep(self.depth, || self.object(&mut p))?,
+            b'[' => crate::stack::guard_deep(self.depth, || self.array(&mut p))?,
             b'-' | b'0'..=b'9' => self.number(&mut p)?,
             _ => {
                 let rest = &self.s[p..];
@@ -1230,8 +1230,13 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    /// Any value.
+    /// Any value, deep ones on a new stack segment when the stack runs low.
     fn any(&mut self, v: &Value, level: usize) -> Result<()> {
+        crate::stack::guard_deep(level, || self.any_here(v, level))
+    }
+
+    /// Any value.
+    fn any_here(&mut self, v: &Value, level: usize) -> Result<()> {
         match v {
             Value::Null => self.ws("null"),
             Value::Bool(b) => self.ws(if *b { "true" } else { "false" }),

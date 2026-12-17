@@ -335,7 +335,7 @@ impl MpReader<'_> {
             ));
         }
 
-        let v = self.value_inner();
+        let v = crate::stack::guard_deep(self.depth, || self.value_inner());
         self.depth -= 1;
         v
     }
@@ -841,8 +841,17 @@ impl MpWriter {
         Ok(())
     }
 
-    /// Any value.
+    /// Any value; a list or object on a new stack segment when the stack runs
+    /// low.
     fn any(&mut self, v: &Value) -> Result<()> {
+        if v.is_array() || v.is_object() {
+            crate::stack::guard(|| self.any_here(v))
+        } else {
+            self.any_here(v)
+        }
+    }
+
+    fn any_here(&mut self, v: &Value) -> Result<()> {
         match v.kind() {
             Kind::Null => self.out.push(0xC0),
             Kind::Bool => self.out.push(if v.as_bool()? { 0xC3 } else { 0xC2 }),

@@ -674,6 +674,10 @@ impl Parser<'_> {
     /// a block sequence or an inline value); a missing node (the next line not
     /// deeper) is null.
     fn block(&mut self, parent: i64, depth: usize) -> Result<Value> {
+        crate::stack::guard_deep(depth, || self.block_here(parent, depth))
+    }
+
+    fn block_here(&mut self, parent: i64, depth: usize) -> Result<Value> {
         if depth > self.o.max_depth {
             return Err(self.bad(self.i, "nested too deeply"));
         }
@@ -1500,6 +1504,10 @@ impl Parser<'_> {
 impl Parser<'_> {
     /// A flow node at `t[at]`: `[..]`, `{..}`, a quoted or plain scalar, an alias.
     fn flow(&mut self, t: &str, pos: &mut usize, line: usize, depth: usize) -> Result<Value> {
+        crate::stack::guard_deep(depth, || self.flow_here(t, pos, line, depth))
+    }
+
+    fn flow_here(&mut self, t: &str, pos: &mut usize, line: usize, depth: usize) -> Result<Value> {
         if depth > self.o.max_depth {
             return Err(self.bad(line, "nested too deeply"));
         }
@@ -2127,6 +2135,10 @@ impl YamlWriter<'_> {
     }
 
     fn members(&mut self, v: &Value, col: usize, first_inline: bool) -> Result<()> {
+        crate::stack::guard(|| self.members_here(v, col, first_inline))
+    }
+
+    fn members_here(&mut self, v: &Value, col: usize, first_inline: bool) -> Result<()> {
         let m = v.as_object()?.to_vec();
         for (k, (key, val)) in m.iter().enumerate() {
             if k > 0 || !first_inline {
@@ -2140,6 +2152,10 @@ impl YamlWriter<'_> {
     }
 
     fn items(&mut self, v: &Value, col: usize, first_inline: bool) -> Result<()> {
+        crate::stack::guard(|| self.items_here(v, col, first_inline))
+    }
+
+    fn items_here(&mut self, v: &Value, col: usize, first_inline: bool) -> Result<()> {
         if let Value::Nd(a) = v {
             return self.rows(a, col, first_inline);
         }

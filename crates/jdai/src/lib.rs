@@ -27,6 +27,7 @@ pub mod msgpack;
 pub mod ndops;
 pub mod replace;
 pub mod ryu;
+pub mod stack;
 pub mod syntax;
 pub mod value;
 pub mod yaml;

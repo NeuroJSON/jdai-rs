@@ -873,6 +873,10 @@ impl<'a, 'b> Decoder<'a, 'b> {
     /// The annotated nodes of a tree, in the order [`Decoder::any`] visits
     /// them.
     fn collect<'v>(v: &'v Value, jobs: &mut Vec<&'v Value>) {
+        crate::stack::guard(|| Decoder::collect_here(v, jobs))
+    }
+
+    fn collect_here<'v>(v: &'v Value, jobs: &mut Vec<&'v Value>) {
         if Decoder::job_node(v) {
             jobs.push(v);
         } else if let Ok(m) = v.as_object() {
@@ -1719,8 +1723,17 @@ impl<'a, 'b> Decoder<'a, 'b> {
         Ok(Some(Value::nd(r)))
     }
 
-    /// Decode `v`; `changed` tells whether the result differs from `v`.
+    /// Decode `v`; `changed` tells whether the result differs from `v`. A list
+    /// or object is decoded on a new stack segment when the stack runs low.
     fn any(&self, v: &Value, changed: &mut bool) -> Result<Value> {
+        if v.is_array() || v.is_object() {
+            crate::stack::guard(|| self.any_here(v, changed))
+        } else {
+            self.any_here(v, changed)
+        }
+    }
+
+    fn any_here(&self, v: &Value, changed: &mut bool) -> Result<Value> {
         *changed = false;
 
         if v.is_string() {
@@ -1951,6 +1964,10 @@ impl<'a, 'b> Decoder<'a, 'b> {
     }
 
     fn nest(flat: &[Value], dims: &[u64], d: usize, at: &mut usize) -> Result<Value> {
+        crate::stack::guard_deep(d, || Decoder::nest_here(flat, dims, d, at))
+    }
+
+    fn nest_here(flat: &[Value], dims: &[u64], d: usize, at: &mut usize) -> Result<Value> {
         let mut items = Vec::new();
 
         for _ in 0..dims[d] {
@@ -2467,6 +2484,10 @@ impl Encoder<'_> {
     /// The arrays of a tree that need an annotation, in the order
     /// [`Encoder::any`] visits them.
     fn collect<'v>(o: &EncodeOptions, v: &'v Value, jobs: &mut Vec<&'v NdArray>) {
+        crate::stack::guard(|| Self::collect_here(o, v, jobs))
+    }
+
+    fn collect_here<'v>(o: &EncodeOptions, v: &'v Value, jobs: &mut Vec<&'v NdArray>) {
         let e = Encoder { o };
 
         if let Ok(a) = v.as_ndarray() {
@@ -2571,6 +2592,14 @@ impl Encoder<'_> {
     /// Whether encoding leaves `v` as it is: no array to annotate, no list of
     /// strings long enough to be an enumeration (a walk without copies).
     fn plain(&self, v: &Value) -> bool {
+        if v.is_array() || v.is_object() {
+            crate::stack::guard(|| self.plain_here(v))
+        } else {
+            self.plain_here(v)
+        }
+    }
+
+    fn plain_here(&self, v: &Value) -> bool {
         if let Ok(a) = v.as_ndarray() {
             return !self.needs(a);
         }
@@ -2614,7 +2643,17 @@ impl Encoder<'_> {
         ))))
     }
 
+    /// Encode `v`; a list or object on a new stack segment when the stack runs
+    /// low.
     fn any(&self, v: &Value) -> Result<Value> {
+        if v.is_array() || v.is_object() {
+            crate::stack::guard(|| self.any_here(v))
+        } else {
+            self.any_here(v)
+        }
+    }
+
+    fn any_here(&self, v: &Value) -> Result<Value> {
         if let Ok(a) = v.as_ndarray() {
             if !self.needs(a) {
                 return Ok(v.clone());

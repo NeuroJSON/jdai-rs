@@ -415,7 +415,7 @@ impl Reader<'_> {
         }
 
         let m = self.next()?;
-        let v = self.value_of(m);
+        let v = crate::stack::guard_deep(self.depth, || self.value_of(m));
         self.depth -= 1;
         v
     }
@@ -936,7 +936,7 @@ impl Reader<'_> {
             if f.kind == b'O' {
                 out.push(here);
             } else if f.kind == b'{' || f.kind == b'[' {
-                Reader::collect_offsets(&f.sub, out, &here);
+                crate::stack::guard(|| Reader::collect_offsets(&f.sub, out, &here));
             }
         }
     }
@@ -1000,7 +1000,7 @@ impl Reader<'_> {
             let sh: Vec<u64>;
 
             if s.kind == b'[' {
-                let (sd, sb, sdims, slv) = Reader::uniform(s)?;
+                let (sd, sb, sdims, slv) = crate::stack::guard(|| Reader::uniform(s))?;
 
                 if k == 0 {
                     dt = sd;
@@ -1064,7 +1064,7 @@ impl Reader<'_> {
             for (k, s) in f.sub.iter().enumerate() {
                 let mut sub = path.to_vec();
                 sub.push(k);
-                let v = self.record_value(fs, &sub, e, tables, count)?;
+                let v = crate::stack::guard(|| self.record_value(fs, &sub, e, tables, count))?;
                 m.push((s.name.clone(), v));
             }
 
@@ -1110,7 +1110,9 @@ impl Reader<'_> {
         for k in 0..f.sub.len() {
             let mut sub = path.to_vec();
             sub.push(k);
-            items.push(self.record_value(fs, &sub, e, tables, count)?);
+            items.push(crate::stack::guard(|| {
+                self.record_value(fs, &sub, e, tables, count)
+            })?);
         }
 
         Ok(Value::list(items))
@@ -1131,7 +1133,9 @@ impl Reader<'_> {
     ) {
         for f in fs.iter_mut() {
             if f.kind == b'{' || f.kind == b'[' {
-                Reader::place(&mut f.sub, base, rec, columnar, count, inrec, colstart);
+                crate::stack::guard(|| {
+                    Reader::place(&mut f.sub, base, rec, columnar, count, inrec, colstart)
+                });
             } else if columnar {
                 f.col = base + *colstart;
                 f.stride = f.width;
@@ -1162,7 +1166,9 @@ impl Reader<'_> {
             for (k, s) in f.sub.iter().enumerate() {
                 let mut sub = path.to_vec();
                 sub.push(k);
-                let v = self.field_column(fs, &sub, count, dims, order, tables)?;
+                let v = crate::stack::guard(|| {
+                    self.field_column(fs, &sub, count, dims, order, tables)
+                })?;
                 m.push((s.name.clone(), v));
             }
 
