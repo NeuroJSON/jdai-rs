@@ -354,6 +354,72 @@ fn vector<T: Element>(xs: &[T]) -> Value {
     Value::nd(a)
 }
 
+// ---------------------------------------------------------------------------
+// jdata!({...})
+// ---------------------------------------------------------------------------
+
+/// A value written as JSON, as C++'s initializer lists and serde_json's
+/// `json!`:
+///
+/// ```
+/// use jdai::jdata;
+///
+/// let subject = "s01";
+/// let j = jdata!({
+///     "name": "scan",
+///     "tags": ["a", "b", null],
+///     "dims": [181, 217, 181],
+///     "meta": {"subject": subject, "age": 30 + 1, "ok": true},
+///     "spectrum": (vec![0.0f32; 16])
+/// });
+/// assert_eq!(j["meta"]["subject"].as_str().unwrap(), "s01");
+/// ```
+///
+/// A member's name is a string literal, a variable, or an expression in
+/// parentheses. A value is `null`, a list `[..]`, an object `{..}`, or any Rust
+/// expression that converts into a [`Value`](crate::value::Value) (numbers,
+/// strings, booleans, `Vec`s, typed arrays, values); an expression that holds
+/// a comma or braces goes in parentheses. A list of numbers here is a list, as
+/// C++'s braces make one; a `Vec` of numbers is a typed 1-D array. A large
+/// literal may need a higher `#![recursion_limit]`, as with `json!`.
+#[macro_export]
+macro_rules! jdata {
+    // a list's items, gathered one at a time
+    (@list [$($done:expr,)*] []) => { vec![$($done,)*] };
+    (@list [$($done:expr,)*] [$($cur:tt)+]) => { vec![$($done,)* $crate::jdata!($($cur)+)] };
+    (@list [$($done:expr,)*] [$($cur:tt)+] , $($rest:tt)*) => {
+        $crate::jdata!(@list [$($done,)* $crate::jdata!($($cur)+),] [] $($rest)*)
+    };
+    (@list [$($done:expr,)*] [$($cur:tt)*] $t:tt $($rest:tt)*) => {
+        $crate::jdata!(@list [$($done,)*] [$($cur)* $t] $($rest)*)
+    };
+
+    // an object's members, gathered one at a time
+    (@obj [$($done:expr,)*] []) => { vec![$($done,)*] };
+    (@obj [$($done:expr,)*] [$k:tt : $($cur:tt)+]) => {
+        vec![$($done,)* ($crate::jdata!(@key $k), $crate::jdata!($($cur)+))]
+    };
+    (@obj [$($done:expr,)*] [$k:tt : $($cur:tt)+] , $($rest:tt)*) => {
+        $crate::jdata!(@obj [$($done,)* ($crate::jdata!(@key $k), $crate::jdata!($($cur)+)),] [] $($rest)*)
+    };
+    (@obj [$($done:expr,)*] [$($cur:tt)*] $t:tt $($rest:tt)*) => {
+        $crate::jdata!(@obj [$($done,)*] [$($cur)* $t] $($rest)*)
+    };
+
+    (@key $k:literal) => { $crate::value::Key::from($k) };
+    (@key ($k:expr)) => { $crate::value::Key::from($k) };
+    (@key $k:ident) => { $crate::value::Key::from($k) };
+
+    (null) => { $crate::value::Value::Null };
+    ([]) => { $crate::value::Value::array() };
+    ([ $($t:tt)+ ]) => { $crate::value::Value::list($crate::jdata!(@list [] [] $($t)+)) };
+    ({}) => { $crate::value::Value::object() };
+    ({ $($t:tt)+ }) => {
+        $crate::value::Value::map::<$crate::value::Key>($crate::jdata!(@obj [] [] $($t)+))
+    };
+    ($e:expr) => { $crate::value::Value::from($e) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,5 +544,30 @@ mod tests {
             .collect();
         assert_eq!(idx, ["0", "1"]);
         assert_eq!(Value::Bool(true).items().count(), 0);
+    }
+
+    #[test]
+    fn the_jdata_macro_builds_nested_values() {
+        let who = "s01";
+        let key = String::from("dyn");
+        let j = jdata!({
+            "name": "scan",
+            "empty": {},
+            "none": [],
+            "tags": ["a", "b", null,],
+            "n": -2,
+            "x": 1.5 * 2.0,
+            "meta": {"subject": who, "ok": true},
+            (key): [[1, 2], [3]],
+            "vec": (vec![1.0f32, 2.0]),
+        });
+        assert_eq!(
+            crate::json::dump(&j, &Default::default()).unwrap(),
+            r#"{"name":"scan","empty":{},"none":[],"tags":["a","b",null],"n":-2,"x":3,"meta":{"subject":"s01","ok":true},"dyn":[[1,2],[3]],"vec":[1,2]}"#
+        );
+        assert!(j["vec"].as_ndarray().is_ok());
+        assert!(j["tags"].as_array().is_ok());
+        assert!(jdata!(null).is_null());
+        assert_eq!(jdata!("s").as_str().unwrap(), "s");
     }
 }
