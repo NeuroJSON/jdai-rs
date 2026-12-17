@@ -26,3 +26,17 @@ xz = ["jdai-codecs/xz"]
 
 [lints]
 workspace = true
+
+# The user-facing examples live in the repository's examples/ folder, beside the
+# Python and C ones; `cargo run -p jdai --example hello_jdata` runs one.
+[[example]]
+name = "hello_jdata"
+path = "../../examples/rust/hello_jdata.rs"
+
+[[example]]
+name = "arrays"
+path = "../../examples/rust/arrays.rs"
+
+[[example]]
+name = "records"
+path = "../../examples/rust/records.rs"

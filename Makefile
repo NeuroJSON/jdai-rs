@@ -9,6 +9,7 @@
 #   make matlab    build the jdai_mex MEX (crates/jdai-matlab)
 #   make matlab-test  test_jdai.m's nine modes and the UBJSON cross-check
 #                     against a jsonlab checkout
+#   make examples  build and run examples/ (Rust, C, Python, Fortran)
 # The CI's format job runs `make pretty` and fails when it changes anything.
 #
 # The toolchain: cargo needs the rustfmt and clippy components. The system
@@ -32,7 +33,7 @@ ifneq ($(SYSTEM_HAS_FMT),yes)
   endif
 endif
 
-.PHONY: pretty check fmt clippy test wasm-test wasm-e2e matlab matlab-test
+.PHONY: pretty check fmt clippy test wasm-test wasm-e2e matlab matlab-test examples
 
 pretty:
 	cargo fmt --all
@@ -63,6 +64,11 @@ wasm-e2e:
 	sh crates/jdai-wasm/js/test/run_wasm_e2e.sh
 
 check: fmt clippy test
+
+# the examples in examples/: Rust, C (C99 and C11), Python (when numpy is there)
+# and Fortran (when gfortran and a jdi checkout, JDI=, are there)
+examples:
+	sh examples/run_examples.sh
 
 # the MATLAB/Octave binding (crates/jdai-matlab): the MEX behind jsonlab's
 # loadbj/savebj and the rest, built from the Rust crate with the host's own mex.h

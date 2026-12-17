@@ -70,7 +70,7 @@ jobs:
         run: sh tests/python/run_py_tests.sh
 
   c-api:
-    name: C API (test_dlpack + Fortran binding against the static library)
+    name: C API (test_dlpack + Fortran binding against the static library) and the examples
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -91,6 +91,17 @@ jobs:
         run: sh crates/jdai-ffi/tests/run_c_tests.sh
         env:
           JDI: ${{ github.workspace }}/jdi
+      # examples/ in Rust, C, Python and Fortran, as a user would run them
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: numpy, for the Python examples
+        run: python -m pip install numpy
+      - name: Run the examples
+        run: sh examples/run_examples.sh
+        env:
+          JDI: ${{ github.workspace }}/jdi
+          PY: python
 
   matlab:
     name: matlab (test_jdai.m's nine modes and the UBJSON cross-check, in Octave)
