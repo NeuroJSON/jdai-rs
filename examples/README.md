@@ -14,9 +14,9 @@ Run one with `cargo run --release -p jdai --example <name>`.
 
 | example | shows |
 |---|---|
-| [`rust/hello_jdata.rs`](rust/hello_jdata.rs) | a document built with `Value::object`/`set`, or parsed from JSON text; members read and changed; JSON text, BJData bytes and the round trip; JSON-Mmap paths and JSON Pointers; errors |
+| [`rust/hello_jdata.rs`](rust/hello_jdata.rs) | a document written with `jdata!`, or parsed from JSON text; members read and changed with `j["key"]`, `push`, `get_as` and `items`; JSON text, BJData bytes and the round trip; JSON-Mmap paths and JSON Pointers; errors |
 | [`rust/arrays.rs`](rust/arrays.rs) | typed N-D arrays: a matrix from its values, a volume filled element by element; saved with zstd, byte shuffling and N-D tiles into a `.pmat` file; read back whole, members read alone (`keys`), one updated in place (`api::update`), and one slice read through `ChunkedArray` without decoding the rest |
-| [`rust/records.rs`](rust/records.rs) | a list of objects with the same members as records, written in BJData as a structure of arrays (one typed column per member) and read back |
+| [`rust/records.rs`](rust/records.rs) | a Rust struct made convertible with `jdai_define_type!`; a `Vec` of them stored as records, written in BJData as a structure of arrays (one typed column per member), and read back into the structs |
 
 ## Python: the `jdai` module
 

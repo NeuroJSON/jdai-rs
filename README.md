@@ -21,6 +21,7 @@
 - [Why a Rust port?](#why-a-rust-port)
 - [Installation](#installation)
 - [Using jdai-rs in Rust](#using-jdai-rs-in-rust)
+  - [The jdata syntax](#the-jdata-syntax)
 - [Using jdai-rs in Python](#using-jdai-rs-in-python)
 - [Using jdai-rs in MATLAB and GNU Octave](#using-jdai-rs-in-matlab-and-gnu-octave)
 - [Using jdai-rs in C and Fortran](#using-jdai-rs-in-c-and-fortran)
@@ -59,6 +60,10 @@ C++ library's, whose features and file formats it shares.
   for browsers and Node.js, and the `jdai_mex` MEX file behind
   [jsonlab](https://github.com/NeuroJSON/jsonlab) in MATLAB and Octave. Code written against
   the C++ jdai works unchanged with jdai-rs's builds.
+- **The C++ library's nlohmann/json-style syntax, in Rust**: `j["meta"]["subject"] = "s01".into()`,
+  `jdata!({...})` literals, `get_as::<T>()`, `items()`, typed arrays from `Vec`s, `matrix` and
+  `zeros`, typed views of N-D arrays, and `jdai_define_type!` for your own structs (see
+  [The jdata syntax](#the-jdata-syntax)).
 - **`jdaiconv`**, the command line converter, with the same options as the C++ one.
 - **Examples and guides**: [examples/](examples/README.md) in Rust, Python, C and Fortran, run on
   every commit, and a guide for each binding.
@@ -153,17 +158,12 @@ writing `xz` then reports that the codec is not in the build.
 
 ```rust
 use jdai::api::{self, LoadOptions, SaveOptions};
-use jdai::value::{NdArray, Order, Value};
-use jdai::DType;
+use jdai::syntax::zeros;
+use jdai::{jdata, Value};
 
 fn main() -> jdai::Result<()> {
-    // a 128 x 128 x 64 volume of float32
-    let vol = NdArray::from_bytes(DType::Single, vec![128, 128, 64], Order::RowMajor, false,
-                                  vec![0u8; 128 * 128 * 64 * 4])?;
-    let mut doc = Value::object();
-    doc.set("name", Value::string("scan"));
-    doc.set("n", Value::integer(7, DType::Int32));
-    doc.set("image", Value::nd(vol));
+    let mut doc = jdata!({"name": "scan", "n": 7});
+    doc["image"] = zeros::<f32>(&[128, 128, 64])?;   // a 128 x 128 x 64 volume of float32
 
     let mut o = SaveOptions::default();
     o.jdata.compression = "zstd".into();
@@ -172,13 +172,77 @@ fn main() -> jdai::Result<()> {
     api::save("scan.pmat", &doc, &o)?;     // the format from the file name
 
     let back = api::load("scan.pmat", &LoadOptions::default())?;
-    println!("{}", back.at_path("$.name")?.as_str()?);
+    let name: String = back["name"].get_as()?;
+    println!("{name}");
 
     let json = api::save_bytes(&back, &SaveOptions { format: api::Format::Json, ..Default::default() })?;
     let again = api::load_bytes(&json, &LoadOptions::default())?;
     Ok(())
 }
 ```
+
+### The jdata syntax
+
+The C++ library's `neurojson::jdata` is written like
+[nlohmann/json](https://github.com/nlohmann/json). The same forms work on jdai-rs's `Value`,
+in the manner of Rust's serde_json:
+
+```rust
+use jdai::syntax::{matrix, zeros};
+use jdai::{jdai_define_type, jdata, Value};
+
+let mut j = jdata!({
+    "name": "scan",
+    "tags": ["a", "b"],                                  // a list
+    "affine": (matrix(&[[1., 0.], [0., 1.]])),           // a typed 2x2 double array
+    "spectrum": (vec![0.0f64; 1024])                     // a typed 1-D array
+});
+j["img"] = zeros::<f32>(&[181, 217, 181])?;              // a typed N-D array of zeros
+j["meta"]["subject"] = "s01".into();                     // members are created on assignment
+j["tags"].push("c");
+let name: String = j["name"].get_as()?;
+let s: Vec<f64> = j["spectrum"].get_as()?;               // from a typed array or a list
+let mut img = j["img"].view_mut::<f32>()?;               // a typed view: get, set, shape
+img.set(&[90, 108, 90], 1.0);
+for (key, value) in j.items() { /* ... */ }
+
+#[derive(Debug, PartialEq)]
+struct Point { x: f64, y: f64, label: String }
+jdai_define_type!(Point, x, y, label);
+
+let pts = vec![Point { x: 1., y: 2., label: "a".into() }];
+let p = Value::from(&pts[..]);                           // records: a structure of arrays in BJData
+let again: Vec<Point> = p.get_as()?;
+```
+
+| C++ (`neurojson::jdata`) | Rust (`jdai::Value`) |
+|---|---|
+| `jdata j = {{"name", "scan"}, {"tags", {"a", "b"}}};` | `let j = jdata!({"name": "scan", "tags": ["a", "b"]});` |
+| `j["meta"]["subject"] = "s01";` | `j["meta"]["subject"] = "s01".into();` |
+| `j["tags"].push_back("c");` | `j["tags"].push("c");` |
+| `std::string s = j["name"];`, `j["name"].get<std::string>()` | `let s: String = j["name"].get_as()?;` |
+| `j.at("name")` (throws when missing) | `j.at("name")?` |
+| `for (auto& el : j.items())` | `for (key, value) in j.items()` |
+| `std::vector<double>(1024)` as a value | `Value::from(vec![0.0f64; 1024])`, a typed 1-D array |
+| `matrix({{1., 0.}, {0., 1.}})`, `zeros<float>({181, 217, 181})`, `ndarray(dims, data)` | `matrix(&[[1., 0.], [0., 1.]])`, `zeros::<f32>(&[181, 217, 181])?`, `ndarray(&dims, &data)?` |
+| `auto img = j["img"].nd<float>(); img(90, 108, 90) = 1.0f;` | `let mut img = j["img"].view_mut::<f32>()?; img.set(&[90, 108, 90], 1.0);` |
+| `JDAI_DEFINE_TYPE(Point, x, y, label)` | `jdai_define_type!(Point, x, y, label);` |
+| `jdata::parse(text)`, `j.dump(2)` | `jdai::json::parse(text)?`, `jdai::json::dump(&j, &options)?` |
+
+Where it differs from C++, it follows Rust's conventions:
+
+- Reading a member or item that is not there (`j["nope"]`) gives null, as in serde_json; the
+  C++ const `operator[]` throws. Use `j.at("nope")?` to get an error.
+- Indexing a value that is not an object with a key, or one that is not a list with an index,
+  panics, as Rust's containers do. `get_mut`, `at_mut` and `index_mut_opt` return `None` or an
+  error instead.
+- A typed view reads and writes elements with `get(&[i, j, k])` and `set(&[i, j, k], x)`, not a
+  reference: the library crate forbids `unsafe` code.
+- A list of numbers written in `jdata!` is a list, as C++'s braces make one; a `Vec` of numbers is
+  a typed array. In a `jdata!` literal, an expression containing commas or braces goes in
+  parentheses.
+- `jdai_define_type!` lists every field of the struct, and reading fails when a member is
+  missing.
 
 Reading and changing parts of a file:
 
@@ -189,7 +253,7 @@ let mut lo = LoadOptions::default();
 lo.keys = vec!["n".into()];                         // only this member is parsed
 let part = api::load("scan.pmat", &lo)?;
 
-api::update("scan.pmat", "n", &Value::integer(8, DType::Int32), &o)?;   // in place
+api::update("scan.pmat", "n", &Value::from(8), &o)?;   // in place
 
 let mut img = ChunkedArray::default();
 if img.open("scan.pmat", "image", &LoadOptions::default())? {
@@ -200,7 +264,7 @@ if img.open("scan.pmat", "image", &LoadOptions::default())? {
 The modules of the `jdai` crate: `api` (load, save, update, repack), `value` (the value tree and
 N-D arrays), `json`, `bjdata`/`bjwrite`, `msgpack` and `yaml` (the parsers and writers with all
 their options), `jdata` (the annotations), `mmap` (JSON-Mmap tables), `chunks` (tiled arrays) and
-`builder` (parsing into your own data structures). The codecs are in the `jdai-codecs` crate.
+`builder` (parsing into your own data structures), and `syntax` (the jdata syntax above). The codecs are in the `jdai-codecs` crate.
 `cargo doc --open` documents them all, and [examples/rust](examples/rust) has complete programs
 (`cargo run --release -p jdai --example arrays`).
 
