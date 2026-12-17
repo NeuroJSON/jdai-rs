@@ -284,6 +284,83 @@ fn numbers(v: &Value, out: &mut Vec<f64>) -> Result<()> {
     Ok(())
 }
 
+/// How many numbers [`numbers`] would take from `_ArrayData_`, counted without
+/// building them.
+fn number_count(v: &Value) -> u64 {
+    match v {
+        Value::Nd(a) => (a.numel() as u64).saturating_mul(if a.complex { 2 } else { 1 }),
+        Value::Array(a) => crate::stack::guard(|| {
+            a.items
+                .iter()
+                .fold(0u64, |n, x| n.saturating_add(number_count(x)))
+        }),
+        Value::Null | Value::Object(_) => 0,
+        _ => 1,
+    }
+}
+
+/// An upper bound on the bytes of a `_ArrayZipData_` payload.
+fn payload_bound(z: &Value) -> u64 {
+    match z {
+        Value::Nd(a) => a.nbytes() as u64,
+        Value::String(t) | Value::BigNum(t) => t.len() as u64,
+        _ => number_count(z).saturating_mul(8),
+    }
+}
+
+/// Checks a declared array against what its data can hold, before the array is
+/// allocated: else a few bytes declaring a huge `_ArraySize_` make the decoder
+/// allocate (and fault in) that much memory before it finds the data short.
+/// Uncompressed data must hold the element count (as [`Decoder::raw_data`]
+/// requires anyway); a compressed payload is bounded by its codec's largest
+/// expansion — deflate 1032:1, lz4 255:1, a zstd block at most 128 KiB per
+/// 4 bytes, LZMA far beyond any encoder (2^20:1) — with 1 MiB to spare. Codecs
+/// without such a bound (labelac, chains of codecs) are not checked.
+fn plausible_size(
+    total: usize,
+    count: usize,
+    dt: DType,
+    data: Option<&Value>,
+    zd: Option<&Value>,
+    method: &str,
+) -> Result<()> {
+    if let Some(z) = zd {
+        let ratio: u64 = match method {
+            "zlib" | "gzip" | "deflate" => 1032,
+            "lz4" | "lz4hc" => 255,
+            "zstd" => 65536,
+            "lzma" | "xz" | "lzip" => 1 << 20,
+            "base64" => 1,
+            _ => return Ok(()),
+        };
+        let n = payload_bound(z);
+        if total as u64 > n.saturating_mul(ratio).saturating_add(1 << 20) {
+            return Err(bad(format!(
+                "a compressed array declares {total} bytes, more than its {n}-byte {method} payload can hold"
+            )));
+        }
+    } else if let Some(d) = data {
+        // char data may be text, one string for many code units
+        if dt != DType::Char && number_count(d) < count as u64 {
+            return Err(bad("array data have the wrong number of elements"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a compressed payload declares more than deflate's ratio could give
+/// it: possible for zstd, LZMA and the codecs without a bound, but then the
+/// result's memory is faulted in only as the payload fills it, so a hostile
+/// declaration costs nothing until data back it.
+fn loose_size(total: usize, zd: Option<&Value>, method: &str) -> bool {
+    zd.is_some_and(|z| {
+        !matches!(
+            method,
+            "zlib" | "gzip" | "deflate" | "lz4" | "lz4hc" | "base64"
+        ) && total as u64 > payload_bound(z).saturating_mul(1032)
+    })
+}
+
 /// The bits of 64-bit integers in a list (exact for integer-typed numbers;
 /// saturating casts of others).
 fn exact_ints(v: &Value, sign: bool, out: &mut Vec<u64>) -> Result<()> {
@@ -1276,14 +1353,20 @@ impl<'a, 'b> Decoder<'a, 'b> {
         let es = st.size();
         let count = numel as usize * if cpx { 2 } else { 1 };
         let total = count * es;
+        plausible_size(total, count, dt, data, zd, &method)?;
 
         if dt == DType::Char {
             return self.chars(a, &size, order, data, zd, &method, &zipsize, big);
         }
 
         if !cpx && self.direct(order, &size) {
-            // straight into the result's memory
-            let mut r = NdArray::make(dt, &size, order, false)?;
+            // straight into the result's memory; faulted in as it is written
+            // when the payload might not fill it (see `loose_size`)
+            let mut r = if loose_size(total, zd, &method) {
+                NdArray::make_lazy(dt, &size, order, false)?
+            } else {
+                NdArray::make(dt, &size, order, false)?
+            };
 
             if let Some(zd) = zd {
                 self.inflated(
@@ -4579,6 +4662,44 @@ mod tests {
         );
         let e =
             decode(&doc, &DecodeOptions::default()).expect_err("an 800 GB array must not allocate");
-        assert!(e.to_string().contains("beyond"), "{e}");
+        // refused before the allocation: 3 payload bytes cannot hold 800 GB
+        assert!(e.to_string().contains("more than"), "{e}");
+    }
+
+    #[test]
+    fn a_declared_size_the_data_cannot_fill_is_refused_before_allocating() {
+        // 4 numbers for 191 million: refused before 1.5 GB is allocated
+        let doc = pjson(
+            "{\"_ArrayType_\":\"double\",\"_ArraySize_\":[95516161,2],\"_ArrayData_\":[1,2,3,4]}",
+        );
+        let e = decode(&doc, &DecodeOptions::default()).unwrap_err();
+        assert!(e.to_string().contains("wrong number of elements"), "{e}");
+
+        // a 12-byte zlib stream cannot inflate to 4 GB (deflate's ratio is at
+        // most 1032:1)
+        let doc = pjson(
+            "{\"_ArrayType_\":\"uint8\",\"_ArraySize_\":[4000000000],\"_ArrayZipType_\":\"zlib\",\"_ArrayZipSize_\":[1,4000000000],\"_ArrayZipData_\":\"eJwDAAAAAAE=\"}",
+        );
+        let e = decode(&doc, &DecodeOptions::default()).unwrap_err();
+        assert!(e.to_string().contains("more than its"), "{e}");
+
+        // highly compressible data within the bound still decode: 4 MB of
+        // zeros, zlib-compressed to about 4 KB
+        let z = crate::api::save_bytes(
+            &crate::value::Value::nd(
+                NdArray::make(DType::UInt8, &[4 << 20], Order::RowMajor, false).unwrap(),
+            ),
+            &crate::api::SaveOptions {
+                format: crate::api::Format::Json,
+                jdata: EncodeOptions {
+                    compression: "zlib".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let v = crate::api::load_bytes(&z, &Default::default()).unwrap();
+        assert_eq!(v.as_ndarray().unwrap().numel(), 4 << 20);
     }
 }

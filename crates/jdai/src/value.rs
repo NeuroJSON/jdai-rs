@@ -219,6 +219,24 @@ impl Buffer {
         Some(Buffer::Large(a))
     }
 
+    /// `n` zeroed bytes whose pages are faulted in only as they are written:
+    /// for an array whose declared size its (compressed) data may not fill,
+    /// so a short or hostile payload costs the memory it produces, not the
+    /// memory it declares.
+    ///
+    /// # Errors
+    ///
+    /// As [`Buffer::try_zeroed`].
+    pub fn try_lazy_zeroed(n: usize) -> Result<Buffer> {
+        if n >= LARGE {
+            if let Ok(a) = jdai_mmap::AnonBuf::zeroed(n) {
+                return Ok(Buffer::Large(a));
+            }
+        }
+
+        Ok(Buffer::Owned(try_zeroed_vec(n)?))
+    }
+
     /// `n` zeroed bytes.
     pub fn zeroed(n: usize) -> Buffer {
         Buffer::large(n, true).unwrap_or_else(|| Buffer::Owned(vec![0u8; n]))
@@ -415,6 +433,23 @@ impl NdArray {
             complex,
             buf: Buffer::try_zeroed(n)?,
         })
+    }
+
+    /// [`NdArray::make`], its memory faulted in only as it is written (see
+    /// [`Buffer::try_lazy_zeroed`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`NdArray::make`].
+    pub fn make_lazy(dtype: DType, dims: &[u64], order: Order, complex: bool) -> Result<NdArray> {
+        let mut a = NdArray::make(dtype, &[0], order, complex)?;
+        let numel = NdArray::count(dims)?;
+        let n = numel
+            .checked_mul(dtype.size() * if complex { 2 } else { 1 })
+            .ok_or_else(|| Error::OutOfRange("the array is too large".into()))?;
+        a.dims = dims.to_vec();
+        a.buf = Buffer::try_lazy_zeroed(n)?;
+        Ok(a)
     }
 
     /// An array around these bytes, which it does not copy.
