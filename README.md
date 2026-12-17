@@ -1,113 +1,530 @@
-# jdai-rs
+![jdai](https://neurojson.org/wiki/upload/neurojson_banner_long.png)
 
-A safe, fast Rust reimplementation of [jdai](https://github.com/NeuroJSON/jdai):
-JSON / BJData / UBJSON / MessagePack with JData annotations, typed N-D arrays,
-block-parallel compression, and JSON-Mmap files with partial reads and
-in-place updates.
+# jdai-rs: a safe and fast Rust library, with Python, MATLAB/Octave, C and WebAssembly bindings, for JSON, BJData, UBJSON, MessagePack and YAML with JData annotations
 
-**Status: early development.** The C++ original in [`../jdi`](https://github.com/NeuroJSON/jdai)
-is the reference for stream formats and semantics; this crate aims for
-byte-identical output, verified in both directions against the C++ library. The
-benchmark harness, a port of C++'s, puts the Rust port slightly ahead overall
-(total save 1.02 s against 1.24 s, total load 0.63 s against 0.67 s, one
-machine, best of 5), but not on every path: zlib loads, lz4 saves and the
-`int_big` zstd save are still behind. [`bench/README.md`](bench/README.md) has
-the per-format breakdown.
+- **Copyright:** (C) 2026 Qianqian Fang \<q.fang at neu.edu\>
+- **License:** BSD 3-Clause License or GNU General Public License version 3 or later, at your
+  choice; see LICENSE_BSD.txt and LICENSE_GPLv3.txt
+- **Version:** 0.2.0 (Darth Maul)
+- **URL:** https://neurojson.org/Page/jdai
+- **Github:** https://github.com/NeuroJSON/jdai-rs
+- **Acknowledgement:** This project is part of the [NeuroJSON project](https://neurojson.org)
+  supported by US National Institute of Health (NIH)
+  grant [U24-NS124027](https://reporter.nih.gov/project-details/10308329)
 
-## Workspace
+[![CI](https://github.com/NeuroJSON/jdai-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/NeuroJSON/jdai-rs/actions/workflows/ci.yml)
+
+## Table of Contents
+
+- [What's New](#whats-new)
+- [Introduction](#introduction)
+- [Why a Rust port?](#why-a-rust-port)
+- [Installation](#installation)
+- [Using jdai-rs in Rust](#using-jdai-rs-in-rust)
+- [Using jdai-rs in Python](#using-jdai-rs-in-python)
+- [Using jdai-rs in MATLAB and GNU Octave](#using-jdai-rs-in-matlab-and-gnu-octave)
+- [Using jdai-rs in C and Fortran](#using-jdai-rs-in-c-and-fortran)
+- [Using jdai-rs in JavaScript (WebAssembly)](#using-jdai-rs-in-javascript-webassembly)
+- [The jdaiconv command line tool](#the-jdaiconv-command-line-tool)
+- [Choosing the options](#choosing-the-options)
+- [Compatibility with the C++ jdai](#compatibility-with-the-c-jdai)
+- [Performance](#performance)
+- [Project layout](#project-layout)
+- [Contribution and Feedback](#contribution-and-feedback)
+- [Acknowledgement](#acknowledgement)
+
+## What's New
+
+### jdai-rs 0.2.0 (Darth Maul)
+
+The first release of jdai-rs, a reimplementation in Rust of the C++ library
+[jdai](https://github.com/NeuroJSON/jdai) 0.2 (Master Qui-Gon Jinn). The version number follows the
+C++ library's, whose features and file formats it shares.
+
+- **The whole of jdai, in safe Rust**: JSON, BJData (Draft 4), UBJSON, MessagePack and YAML
+  (experimental), with every [JData](https://neurojson.org/jdata/draft3) annotation decoded and
+  encoded: N-D arrays of any element type and memory order, complex, sparse, compressed and
+  chunked arrays, structure-of-arrays records, enumerations, byte streams and big integers.
+- **Byte-identical to the C++ library**: what jdai-rs writes, the C++ jdai writes byte for byte,
+  in every format and with every codec (see [Compatibility](#compatibility-with-the-c-jdai) for
+  the one exception), and each library reads what the other writes. Both directions are checked
+  against the C++ library's reference outputs on every commit.
+- **All the codecs, without C**: zlib and gzip (block-parallel, still standard streams), zstd,
+  lz4 and lz4hc, lzma and lzip, base64, byte shuffling, and the experimental `labelac`/`slabelac`
+  codecs for label volumes, are pure Rust. Only `xz` uses liblzma (C).
+- **JSON-Mmap and N-D tiles**: one member of a `.pmat`/`.jmat` file, or one region of a chunked
+  array, is read or updated in place without parsing or decompressing the rest.
+- **Four bindings, with the C++ library's interfaces**: a C API (`jdai.h`, the same header and
+  functions, also usable from Fortran), a Python module with numpy arrays, a WebAssembly module
+  for browsers and Node.js, and the `jdai_mex` MEX file behind
+  [jsonlab](https://github.com/NeuroJSON/jsonlab) in MATLAB and Octave. Code written against
+  the C++ jdai works unchanged with jdai-rs's builds.
+- **`jdaiconv`**, the command line converter, with the same options as the C++ one.
+- **Examples and guides**: [examples/](examples/README.md) in Rust, Python, C and Fortran, run on
+  every commit, and a guide for each binding.
+- **As fast as C++**: on the C++ library's own benchmark, jdai-rs saves and loads slightly
+  faster overall (see [Performance](#performance)).
+- **Hardened against bad input**: a corrupt, truncated or malicious file gives an error, not a
+  crash or an out-of-memory abort, on Linux, macOS and Windows.
+
+## Introduction
+
+jdai-rs ("JData Interface", in Rust) reads and writes the JSON-based data formats of the
+NeuroJSON project. A JSON or binary JSON document is read into a value tree (or straight into
+Python dicts and numpy arrays, MATLAB structs and arrays, JavaScript objects), with the JData
+annotations it holds decoded on the way. An object such as
+
+```json
+{"_ArrayType_": "single", "_ArraySize_": [181, 217, 181], "_ArrayZipType_": "zstd",
+ "_ArrayZipSize_": [1, 7109137], "_ArrayZipData_": "KLUv/WBQ..."}
+```
+
+becomes a 181 x 217 x 181 array of floats. Writing does the reverse, choosing the annotations a
+value needs. The format is chosen from the file name or from the content:
+
+| extension | format |
+|---|---|
+| `.json` `.jdt` `.jnii` `.jmsh` `.jbids` `.jmat` | JSON |
+| `.bjd` `.jdb` `.bnii` `.bmsh` `.pmat` `.jbat` | BJData (binary JSON) |
+| `.ubj` | UBJSON |
+| `.msgpack` `.mpk` | MessagePack |
+| `.yaml` `.yml` | YAML (experimental) |
+
+It implements, and is tested against:
+
+- [JSON](https://www.rfc-editor.org/rfc/rfc8259) (RFC 8259), with exact, locale-independent
+  number conversion and the shortest text that reads back the same double;
+- [BJData Draft 4](https://neurojson.org/bjdata/draft4) and UBJSON, including typed N-D arrays
+  and structure-of-arrays containers, and MessagePack;
+- [JData](https://neurojson.org/jdata/draft3) annotations, including compressed and chunked
+  arrays, byte shuffling and enumerations;
+- [JSON-Mmap](https://neurojson.org/jsonmmap/draft1) tables, for direct access to members of a
+  file.
+
+Large payloads, the chunks of an array and the arrays of a document are compressed and
+decompressed on up to 8 threads.
+
+## Why a Rust port?
+
+The C++ jdai is fast and well tested, and remains the reference. jdai-rs gives the same
+features and the same files with guarantees that matter when the data come from elsewhere:
+
+- **Memory safety.** The library crate is `#![forbid(unsafe_code)]`, and the codecs crate has
+  no `unsafe` of its own. The workspace's own `unsafe` is confined to the memory-mapping crate
+  (one `mmap` call, one memory-size query) and to the C, MATLAB and Python boundaries. A file
+  cannot make the parser read or write outside its buffers.
+- **Errors, not crashes.** Corrupt input, a size field claiming terabytes, a decompression bomb
+  or a truncated stream is reported as an error (an exception in Python, MATLAB and JavaScript).
+  This is checked with the hostile cases in the test suite and with fuzzed files.
+- **One toolchain, every platform.** `cargo build` makes the library, the tool and the bindings
+  on Linux, macOS and Windows, and the same source builds for WebAssembly with no Emscripten.
+
+## Installation
+
+jdai-rs builds with a current stable Rust toolchain ([rustup](https://rustup.rs)):
+
+```shell
+git clone https://github.com/NeuroJSON/jdai-rs.git
+cd jdai-rs
+cargo build --release          # the library, jdaiconv, the C library, the Python module
+cargo test --workspace         # about 500 tests
+```
+
+This gives, under `target/release/`:
+
+| file | what it is |
+|---|---|
+| `jdaiconv` (`jdaiconv.exe`) | the command line converter |
+| `libjdai.a`, `libjdai.so` (`.dylib`, `jdai.dll`) | the C library, for `crates/jdai-ffi/include/jdai/jdai.h` |
+| `libjdai_python.so` | the Python module (copy it as `jdai.so`, see below) |
+
+To use the library in your own Rust project, add it as a dependency:
+
+```toml
+[dependencies]
+jdai = { git = "https://github.com/NeuroJSON/jdai-rs" }
+```
+
+The `xz` codec links liblzma (built from source by the `xz2` crate when the system has none).
+`default-features = false` leaves `xz` out and makes a build with no C at all; reading or
+writing `xz` then reports that the codec is not in the build.
+
+## Using jdai-rs in Rust
+
+```rust
+use jdai::api::{self, LoadOptions, SaveOptions};
+use jdai::value::{NdArray, Order, Value};
+use jdai::DType;
+
+fn main() -> jdai::Result<()> {
+    // a 128 x 128 x 64 volume of float32
+    let vol = NdArray::from_bytes(DType::Single, vec![128, 128, 64], Order::RowMajor, false,
+                                  vec![0u8; 128 * 128 * 64 * 4])?;
+    let mut doc = Value::object();
+    doc.set("name", Value::string("scan"));
+    doc.set("n", Value::integer(7, DType::Int32));
+    doc.set("image", Value::nd(vol));
+
+    let mut o = SaveOptions::default();
+    o.jdata.compression = "zstd".into();
+    o.jdata.shuffle = -1;                  // byte-shuffle by the element size
+    o.jdata.chunk_auto = true;             // N-D tiles for large arrays
+    api::save("scan.pmat", &doc, &o)?;     // the format from the file name
+
+    let back = api::load("scan.pmat", &LoadOptions::default())?;
+    println!("{}", back.at_path("$.name")?.as_str()?);
+
+    let json = api::save_bytes(&back, &SaveOptions { format: api::Format::Json, ..Default::default() })?;
+    let again = api::load_bytes(&json, &LoadOptions::default())?;
+    Ok(())
+}
+```
+
+Reading and changing parts of a file:
+
+```rust
+use jdai::chunks::ChunkedArray;
+
+let mut lo = LoadOptions::default();
+lo.keys = vec!["n".into()];                         // only this member is parsed
+let part = api::load("scan.pmat", &lo)?;
+
+api::update("scan.pmat", "n", &Value::integer(8, DType::Int32), &o)?;   // in place
+
+let mut img = ChunkedArray::default();
+if img.open("scan.pmat", "image", &LoadOptions::default())? {
+    let slice = img.read(&[0, 0, 10], &[128, 128, 11])?;   // decodes only the tiles it meets
+}
+```
+
+The modules of the `jdai` crate: `api` (load, save, update, repack), `value` (the value tree and
+N-D arrays), `json`, `bjdata`/`bjwrite`, `msgpack` and `yaml` (the parsers and writers with all
+their options), `jdata` (the annotations), `mmap` (JSON-Mmap tables), `chunks` (tiled arrays) and
+`builder` (parsing into your own data structures). The codecs are in the `jdai-codecs` crate.
+`cargo doc --open` documents them all, and [examples/rust](examples/rust) has complete programs
+(`cargo run --release -p jdai --example arrays`).
+
+## Using jdai-rs in Python
+
+Build the module and put it on the Python path (it needs numpy):
+
+```shell
+cargo build --release -p jdai-python
+cp target/release/libjdai_python.so /some/dir/jdai.so      # macOS: libjdai_python.dylib; Windows: jdai_python.dll as jdai.pyd
+export PYTHONPATH=/some/dir
+```
+
+It is the same module, with the same functions and options, as the C++ jdai's
+(`pip install jdai`), so the two are interchangeable:
+
+```python
+import numpy as np
+import jdai
+
+obj = {"name": "scan", "image": np.zeros((256, 256, 64), np.uint16), "tags": ["a", "b"]}
+
+jdai.save(obj, "scan.bjd", compression="zstd")   # the format from the file name
+back = jdai.load("scan.bjd")                     # numpy arrays come back with their dtype and shape
+
+b = jdai.dumps(obj)                              # BJData bytes
+t = jdai.dumps(obj, format="json", indent=2)     # JSON text (arrays as JData annotations)
+obj = jdai.loads(b)
+
+ann = jdai.encode(obj, compression="zlib")       # the JData-annotated form (dicts)
+obj = jdai.decode(ann)
+```
+
+Reading and changing part of a file:
+
+```python
+jdai.save({"meta": {"subject": "s01"}, "image": vol, "n": 7}, "scan.pmat",
+          compression="zstd", shuffle=True, chunks="auto")  # N-D tiles, with a JSON-Mmap table
+
+jdai.load("scan.pmat", keys="n")                  # 7: only those bytes are parsed
+jdai.load("scan.pmat", keys="$.meta.subject")     # a JSON-Mmap path
+jdai.load_region("scan.pmat", "image", (90,))     # one slice: only the tiles it meets are decoded
+jdai.update("scan.pmat", "n", 8)                  # in place
+jdai.update_region("scan.pmat", "image", (slice(0, 32), slice(0, 32), slice(0, 32)), block)
+
+jdai.save({"x": x}, "raw.bjd", align=64)          # uncompressed arrays aligned in the file
+v = jdai.load("raw.bjd", view=True)               # ... and read as zero-copy views of it
+```
+
+`jdai.set_threads(n)` sets the number of threads. Strings and keys that are not valid UTF-8 are
+kept: they arrive as `surrogateescape`-decoded `str` and are written back as the same bytes.
+[crates/jdai-python/README.md](crates/jdai-python/README.md) describes every function and option,
+how Python values are stored, and what differs from the C++ module.
+
+## Using jdai-rs in MATLAB and GNU Octave
+
+jdai-rs gives [jsonlab](https://github.com/NeuroJSON/jsonlab) a compiled backend: the `jdai`
+class and the MEX file behind it, `jdai_mex`. With both on the path, jsonlab's `loadjson`,
+`loadbj`, `loadubjson`, `loadyaml`, `loadmsgpack`, `savejson`, `savebj`, `saveyaml` and
+`savemsgpack` use it by themselves, with the same results as jsonlab's own `.m` code and many
+times faster. Anything the MEX does not handle (a `containers.Map`, a list of codecs, ...) falls
+back to the `.m` code.
+
+To build it (with MATLAB's `mex` when MATLAB is found, otherwise Octave's `mkoctfile`):
+
+```shell
+make matlab
+```
+
+or, from MATLAB or Octave:
+
+```matlab
+cd crates/jdai-matlab/matlab
+make_jdai
+```
+
+Then:
+
+```matlab
+addpath('/path/to/jsonlab');
+addpath('/path/to/jdai-rs/crates/jdai-matlab/matlab');
+
+data = loadbj('scan.bjd');                 % jdai-rs does the work
+savejson('', data, 'FileName', 'scan.json', 'Compression', 'zlib');
+
+[data, needdecode] = jdai.loadbj('scan.bjd');      % or call it directly
+bytes = jdai.savebj('', data, 'Compression', 'zstd');
+z = jdai.zip(uint8(bytes), 'zstd');                % raw bytes; jdai.unzip(z, 'zstd') reverses it
+jdai.threads(4);
+jdai.version()
+```
+
+jsonlab's `Backend` option chooses: `'auto'` (the default) uses the MEX when it is there, `'mex'`
+requires it, `'m'` never uses it. `make matlab-test JSONLAB=... JDAI_CPP=...` checks the MEX
+against jsonlab's `.m` code with the C++ jdai's test suite. The MEX is tested in GNU Octave on
+every commit; see [crates/jdai-matlab/README.md](crates/jdai-matlab/README.md) for the details.
+
+## Using jdai-rs in C and Fortran
+
+The C library has the same interface as the C++ jdai's: the header `jdai.h` (in
+`crates/jdai-ffi/include/jdai`) with its `jdai_*` functions and the `JData` table, which reads
+as the other languages do:
+
+```c
+#include <stdio.h>
+#include "jdai/jdai.h"
+
+int main(void) {
+    double affine[4][4] = {{1, 0, 0, -90}, {0, 1, 0, -126}, {0, 0, 1, -72}, {0, 0, 0, 1}};
+
+    jdai_value* doc = JData.object();
+    JData.set(doc, "name", JData.string("scan"));            /* set and append take ownership */
+    JData.set(doc, "age", JData.integer(31));
+    JData.set(doc, "affine", JData.matrix(JDAI_DOUBLE, 4, 4, affine));   /* a typed 4x4 */
+    JData.set(doc, "subject", JData.parse("{\"id\": \"s01\"}"));
+
+    jdai_save_options o = JData.options();
+    o.compression = "zstd";
+    JData.save_with("scan.pmat", doc, &o);                   /* or JData.save(path, doc) */
+
+    jdai_value* back = JData.load("scan.pmat");
+    printf("%s\n", JData.as_string(JData.get(back, "name"), NULL));
+    printf("%s\n", JData.as_string(JData.get(back, "$.subject.id"), NULL));  /* or "/subject/id" */
+    char* text = JData.dumps(back, 2);                       /* JSON text */
+    puts(text);
+    JData.release_buffer(text);
+    JData.release(back);
+    JData.release(doc);
+    return 0;
+}
+```
+
+```shell
+cc -Icrates/jdai-ffi/include hello.c target/release/libjdai.a -llzma -lpthread -ldl -lm -o hello
+```
+
+Functions return NULL, or a negative number, on failure, and `JData.error()` says why. Strings
+returned by `as_string` stay valid as long as their value. N-D arrays
+are exchanged with other libraries as [DLPack](https://dmlc.github.io/dlpack) tensors
+(`jdai_to_dlpack`, `jdai_from_dlpack`). The C++ jdai's Fortran 2008 module (`bindings/fortran/jdai.f90`
+in the jdai repository) builds against this library unchanged; `crates/jdai-ffi/tests/run_c_tests.sh`
+runs its test suite, with the C tests, on every commit. See
+[crates/jdai-ffi/README.md](crates/jdai-ffi/README.md).
+
+## Using jdai-rs in JavaScript (WebAssembly)
+
+The WebAssembly module is built with Cargo and `wasm-bindgen`, for browsers and Node.js 18 or
+later:
+
+```shell
+rustup target add wasm32-unknown-unknown
+cargo build -p jdai-wasm --target wasm32-unknown-unknown --release
+wasm-bindgen target/wasm32-unknown-unknown/release/jdai_wasm.wasm \
+    --out-dir pkg --target web                 # or --target nodejs
+cp crates/jdai-wasm/js/jdai-api.js pkg/
+```
+
+`jdai-api.js` reads one member of a JSON-Mmap file, or a region of a chunked array, through
+`File.slice` or HTTP Range requests, so a gigabyte-sized file is never downloaded whole:
+
+```js
+import init, * as wasm from './pkg/jdai_wasm.js';
+import { api } from './pkg/jdai-api.js';
+await init();
+const jd = api(wasm);
+
+const v = wasm.load(bytes, {});                  // a document, N-D arrays as { data, shape, dtype, ... }
+const b = wasm.save(v, { compression: 'zstd' });
+
+const f = await jd.open('https://example.org/atlas.pmat');   // a URL, a File or a Blob
+const meta = await f.get('$.meta');              // only that member's bytes are fetched
+```
+
+The module has `load`, `loads`, `save`, `dumps`, `convert`, `encode`, `decode`, `compress`,
+`decompress`, `mmap_table`, `chunk_decode`, `version`, `threads` and `set_threads`. `xz` is left
+out of the WebAssembly build. [crates/jdai-wasm/README.md](crates/jdai-wasm/README.md) describes
+the options, the partial reads, the worker pool and the differences from the C++ build.
+
+## The jdaiconv command line tool
+
+`jdaiconv` converts between the formats, compressing arrays on the way:
+
+```shell
+jdaiconv data.json data.bjd                      # JSON to BJData
+jdaiconv -z zstd -s data.bjd data.jdt            # to JSON with zstd-compressed, shuffled arrays
+jdaiconv -z zlib --chunks auto vol.bnii vol.pmat # N-D tiles, with a JSON-Mmap table
+jdaiconv -z slabelac --chunks auto seg.bnii seg.pmat   # a label volume
+jdaiconv --align 64 vol.bnii vol_aligned.bjd     # uncompressed arrays at multiples of 64 bytes
+jdaiconv -p data.bjd                             # a summary of the structure
+jdaiconv -v data.bjd                             # only check that it parses
+```
+
+`jdaiconv -h` lists the options.
+
+## Choosing the options
+
+How an array is stored decides what reading it costs. A compressed array is always decoded; one
+compressed as a single payload is decoded whole, even to read one slice; one stored in N-D tiles
+is decoded only where a read meets it. The options are named as in Python; in Rust they are
+fields of `SaveOptions::jdata` (`compression`, `level`, `shuffle`, `chunks`/`chunk_auto`,
+`compress_min`).
+
+| the data, the need | options |
+|---|---|
+| **The recommended default:** numeric arrays, small files and fast reads | `.pmat`, `compression="zstd"`, `shuffle=True`, `chunks="auto"` |
+| Files every reader can open (jsonlab without toolboxes, Python's standard library) | `compression="zlib"`, with `shuffle` and `chunks` as above |
+| The fastest saves and loads, size second | `compression="lz4"`, `shuffle=True` |
+| The fastest reads of large arrays from a local disk | no compression, `.pmat`, `load(..., view=True)` |
+| Slices or blocks of big arrays, updated in place | `chunks={"shape": "auto", "index": True, "slack": 16}`, then `load_region` / `update_region` |
+| Label volumes (segmentations, atlases, masks) | `compression="slabelac"`, `chunks="auto"` (about a third of zlib's size) |
+| Many small arrays | no compression (arrays of up to 300 elements are left alone by default) |
+| Documents of many small values | `.pmat`, then `load(..., keys=...)` and `update` for single members |
+| Text that people read or edit | `.json`/`.jmat` with the same options |
+
+The C++ jdai's [README](https://github.com/NeuroJSON/jdai#performance) explains these choices
+and compares the formats with HDF5, Arrow, Parquet and Blosc2; jdai-rs writes the same files at
+the same speed.
+
+## Compatibility with the C++ jdai
+
+jdai-rs is a port, not a new format: the C++ jdai is the reference for every stream, option and
+behaviour, and the two are checked against each other.
+
+- **Files:** for every format, codec, shuffle and tile setting, jdai-rs writes the same bytes
+  as the C++ jdai, and reads every file the C++ library writes. The test suite compares against
+  reference outputs of the C++ library in both directions. (One exception: `lzip`, and possibly
+  `lzma`, at levels 1 to 4, where the two encoders' fast parsers differ; the files still read
+  back the same in both libraries.)
+- **Interfaces:** the Python module, the C header, the MATLAB/Octave MEX and `jdaiconv` take the
+  same function names, options and values. In MATLAB and Octave, the C++ jdai's test suite gives
+  the same results with either MEX file.
+- **Differences:** a JavaScript string cannot hold bytes that are not UTF-8, so the WebAssembly
+  module replaces them (with U+FFFD); the C and Python interfaces keep them exactly, as C++ does.
+  `xz` is not in the WebAssembly build. YAML is experimental in both libraries.
+
+## Performance
+
+On the C++ jdai's own benchmark (ported to Rust in `crates/jdai-bench`; 2048 x 2048 arrays of
+random, smooth, zero and integer data, nested documents and JSON-Mmap files, in six formats),
+jdai-rs is slightly faster overall: all saves take 1.02 s against C++'s 1.24 s, and all loads 0.63 s
+against 0.67 s (16 cores, files in `/dev/shm`, best of 5 runs). The file sizes match on every
+row. Summed over the six array cases, in milliseconds:
+
+| format | save, C++ | save, Rust | load, C++ | load, Rust |
+|---|---:|---:|---:|---:|
+| BJData, uncompressed | 10.5 | 10.3 | 6.7 | 4.5 |
+| zlib | 118.2 | 63.4 | 39.8 | 45.5 |
+| zstd | 115.9 | 115.7 | 17.4 | 15.6 |
+| lz4 | 22.2 | 26.3 | 11.6 | 7.7 |
+| JSON + zstd | 252.0 | 195.8 | 81.2 | 70.5 |
+| MessagePack | 195.9 | 85.7 | 295.6 | 304.6 |
+
+zlib loads and lz4 saves are still somewhat slower than C++. In MATLAB and Octave, the jdai-rs MEX
+runs within about 15% of the C++ MEX. `sh bench/parity.sh` runs both libraries' benchmarks side by
+side on your machine; [bench/README.md](bench/README.md) has the details.
+
+## Project layout
+
+jdai-rs is a Cargo workspace:
 
 | crate | contents |
 |---|---|
-| `crates/jdai` | the library: value model, JSON/BJData/UBJSON/MessagePack, JData, JSON-Mmap |
-| `crates/jdai-codecs` | the codecs: deflate/zlib, zstd, lz4, lzma, xz, labelac, base64, shuffle |
-| `crates/jdai-mmap` | file mapping — the workspace's one home for `mmap`'s unsafe, behind a safe `MappedFile`; the mapping is private and writable (copy-on-write), as C++ jdai's |
-| `crates/jdaiconv` | command-line converter (port of `tools/jdaiconv.cpp`) |
-| `crates/jdai-ffi` | the C ABI (port of `include/jdai/jdai.h`), for C, Fortran and MATLAB callers |
-| `crates/jdai-python` | the PyO3 module (port of `bindings/python`), with numpy arrays for the N-D arrays |
-| `crates/jdai-wasm` | the wasm-bindgen module (port of `bindings/wasm`), for browsers and Node.js |
-| `crates/jdai-matlab` | the MATLAB/Octave MEX binding (port of `bindings/matlab`): jsonlab's compiled backend, built with `make matlab` |
+| `crates/jdai` | the library: the value tree, JSON, BJData, UBJSON, MessagePack, YAML, JData, JSON-Mmap, tiled arrays |
+| `crates/jdai-codecs` | the codecs: zlib/gzip (block-parallel), zstd, lz4/lz4hc, lzma, lzip, xz, labelac/slabelac, base64, shuffle |
+| `crates/jdai-mmap` | memory-mapped files and large allocations, the one home of the library's `unsafe` |
+| `crates/jdaiconv` | the command line converter |
+| `crates/jdai-ffi` | the C library and `jdai.h` |
+| `crates/jdai-python` | the Python module |
+| `crates/jdai-wasm` | the WebAssembly module and `jdai-api.js` |
+| `crates/jdai-matlab` | the MATLAB/Octave MEX file and the `jdai` class |
+| `crates/jdai-bench` | the benchmark harness |
 
-`jdai` is `#![forbid(unsafe_code)]`, and `jdai-codecs` writes no `unsafe` of its
-own. The codecs are pure Rust except `.xz`, whose LZMA2 and xz framing come from
-`xz2` (liblzma) — the `unsafe` and the C live in those crates, behind a safe API;
-`.lzma` is the pure-Rust `lzma-sdk-rs`. The only `unsafe` the workspace itself
-writes is the single `mmap` call `jdai-mmap` wraps.
+Beside them: [examples/](examples/README.md) (Rust, Python, C and Fortran programs),
+[bench/](bench/README.md) (the benchmark against the C++ jdai), `tests/` (the Python suite and the
+C++ library's reference outputs) and [licensing.json](licensing.json).
 
-## Build and test
+The CI builds and tests every crate on Linux, macOS and Windows, builds the WebAssembly module,
+runs the C, Python and Octave tests, and checks the formatting.
 
-```sh
-cargo fmt --all
-cargo clippy --all-targets -- -D warnings
-cargo test --workspace
+## Contribution and Feedback
+
+jdai-rs is an open-source project. You can use it and modify it as you wish, and contribute your
+changes back so that everyone else can enjoy the improvement. Get the source code with
+
+```shell
+git clone https://github.com/NeuroJSON/jdai-rs.git
 ```
 
-## Bindings
+or browse it at https://github.com/NeuroJSON/jdai-rs, and submit your changes as a "pull
+request" on GitHub. The project maintainer, Dr. Qianqian Fang, will review the changes and
+choose to accept them.
 
-The four bindings mirror `jdi`'s `bindings/` directory and carry the same
-option names and semantics, so a caller written against the C++ library meets
-the same API:
+Before committing, run
 
-- **C ABI** (`crates/jdai-ffi`) — a `cdylib`/`staticlib` over `jdai.h`'s
-  interface, built with `cargo build -p jdai-ffi`. The static library
-  (`target/<profile>/libjdai.a`) does not bundle liblzma, so a program that
-  links it also needs `-llzma` — with `-lpthread -ldl -lm`, as
-  `crates/jdai-ffi/tests/run_c_tests.sh` does for its C and Fortran tests.
-- **Python** (`crates/jdai-python`) — a PyO3 extension module, built with
-  `maturin build -p jdai-python` (or `cargo build` and the `.so` renamed), with
-  numpy arrays for the typed N-D arrays. Strings and object keys keep bytes
-  that are not UTF-8: they cross as `surrogateescape`-decoded `str` and encode
-  back to the same bytes, so a document with such a key or value round-trips
-  exactly, as C++'s `std::string` does.
-- **WebAssembly** (`crates/jdai-wasm`) — a wasm-bindgen module:
+```shell
+make pretty        # cargo fmt
+make check         # formatting, clippy with warnings as errors, and the tests
+```
 
-  ```sh
-  rustup target add wasm32-unknown-unknown
-  cargo build -p jdai-wasm --target wasm32-unknown-unknown --release
-  wasm-bindgen target/wasm32-unknown-unknown/release/jdai_wasm.wasm \
-      --out-dir pkg --target nodejs        # or --target web for a browser
-  ```
+A change to a stream format or a codec should keep the output byte-identical to the C++ jdai's;
+the tests under `tests/reference` check it.
 
-  `load`, `loads`, `save`, `dumps`, `convert`, `encode`, `decode`,
-  `compress`, `decompress`, `mmap_table`, `chunk_decode`, `version`,
-  `threads` and `set_threads` are the entry points; values cross as
-  JavaScript values, an N-D array being `{ data, shape, dtype, order,
-  complex }`. The generated module needs a current runtime — Node.js 18 or
-  later, or a current browser, as the C++ build's does. The `.xz` container
-  is left out where liblzma's C cannot build, as the C++ build's
-  `JDAI_NO_LZMA` leaves it out. A JavaScript string is UTF-16 and has no
-  `surrogateescape`, so a string or object key holding bytes that are not UTF-8
-  is converted lossily (to U+FFFD) crossing into JS — the one binding that does
-  not keep those bytes exactly; the Python (`surrogateescape`) and C ABI
-  (raw bytes) ones do.
+Please use the NeuroJSON forum for questions and feedback:
+[NeuroJSON forum](https://github.com/orgs/NeuroJSON/discussions)
 
-  `js/jdai-api.js` is the JavaScript layer over the module, the counterpart
-  of the C++ `bindings/wasm/jdai-api.js`: it adds `open()` for partial reads
-  through a JSON-Mmap table — `f.get(path)` reads one member's bytes through a
-  `File.slice` or an HTTP Range, and `f.chunked(path).region(lo, hi)` reads a
-  chunked array tile by tile with `chunk_decode` — so a gigabyte-sized file is
-  never read whole:
+## Acknowledgement
 
-  ```js
-  import init, * as wasm from './pkg/jdai_wasm.js';
-  import { api } from './pkg/jdai-api.js';
-  await init();
-  const jd = api(wasm);
-  const f = await jd.open(file);          // a File, Blob, URL or reader
-  const vol = await f.get('vol');         // only that member's bytes
-  ```
+jdai-rs's parsers, writers, and its DEFLATE, Zstandard and labelac codecs are its own (ported from
+the C++ jdai). [licensing.json](licensing.json) lists the third-party code in the tree and the
+crates it is built with:
 
-- **MATLAB / Octave** (`crates/jdai-matlab`) — the `jdai_mex` MEX behind
-  jsonlab's `loadbj` / `savebj` and the rest, built with `make matlab` (MATLAB's
-  `mex` when MATLAB is on the path, else Octave's `mkoctfile`) and tested with
-  `make matlab-test` against a jsonlab checkout: a Rust static library behind a
-  C shim compiled against the host's own `mex.h`, no MEX API in Rust. jsonlab's
-  `Backend` option dispatches to the MEX when it is on the path; what the
-  gateway leaves to jsonlab's `.m` code raises `jdai:unsupported` and the `.m`
-  code takes over, as with the C++ gateway. Verified under Octave; MATLAB
-  itself is not yet tested — see
-  [`crates/jdai-matlab/README.md`](crates/jdai-matlab/README.md).
-
-## License
-
-Dual-licensed under BSD-3-Clause or GPL-3.0-or-later, like jdai:
-see `LICENSE_BSD.txt` and `LICENSE_GPLv3.txt`.
+1. **LZ4**: https://github.com/lz4/lz4 (version 1.10.0)
+   - Copyright (c) 2011-2020, Yann Collet
+   - License: BSD 2-Clause License (`crates/jdai-codecs/src/lz4/LICENSE-LZ4`)
+   - Used for: the lz4 and lz4hc codecs, ported to Rust so that their blocks match the C library's
+2. **lzma-sdk-rs**: https://github.com/danifunker/lzma-sdk-rs (version 0.2301.1, vendored in
+   `third_party/lzma-sdk-rs` with an end-of-stream marker and a non-panicking decoder added)
+   - Copyright (c) 2026, Dani Sarfati; a port of the LZMA SDK by Igor Pavlov (public domain)
+   - License: BSD 3-Clause License (`third_party/lzma-sdk-rs/LICENSE`)
+   - Used for: the lzma and lzip codecs
+3. **DLPack**: https://github.com/dmlc/dlpack (version 1.1)
+   - License: Apache License 2.0 (`crates/jdai-ffi/third_party/dlpack/LICENSE`)
+   - Used for: the tensor structs of the C interface (header only)
+4. **Crates** fetched by Cargo: `ryu` (Apache 2.0 or Boost; the shortest digits of doubles),
+   `memmap2`, `libc`, `pyo3`, `wasm-bindgen` and `js-sys` (MIT or Apache 2.0), `memchr` (MIT or
+   Unlicense), `numpy` (rust-numpy, BSD 2-Clause), and `xz2`/`lzma-sys` (MIT or Apache 2.0), which
+   build liblzma from xz 5.2 (public domain) for the xz codec
