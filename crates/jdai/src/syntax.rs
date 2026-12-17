@@ -3,6 +3,31 @@
 
 //! The nlohmann/json-style syntax of C++ jdai's `neurojson::jdata`, for [`Value`].
 //!
+//! ```
+//! use jdai::{jdata, Value};
+//! use jdai::syntax::{matrix, zeros};
+//!
+//! let mut j = jdata!({
+//!     "name": "scan",
+//!     "tags": ["a", "b"],                          // a list
+//!     "affine": (matrix(&[[1., 0.], [0., 1.]])),   // a typed 2x2 double array
+//!     "spectrum": (vec![0.0f64; 1024])             // a typed 1-D array
+//! });
+//! j["img"] = zeros::<f32>(&[181, 217, 181]).unwrap(); // a typed N-D array of zeros
+//! j["meta"]["subject"] = "s01".into();             // members are created on assignment
+//! j["tags"].push("c");
+//!
+//! let name: String = j["name"].get_as().unwrap();
+//! let s: Vec<f64> = j["spectrum"].get_as().unwrap(); // from a typed array or a list
+//! let mut img = j["img"].view_mut::<f32>().unwrap(); // a typed view: get, set, shape
+//! img.set(&[90, 108, 90], 1.0);
+//! for (key, value) in j.items() {
+//!     let _ = (key, value);
+//! }
+//! # assert_eq!(name, "scan");
+//! # assert_eq!(s.len(), 1024);
+//! ```
+//!
 //! Reading a member that is not there (`j["nope"]`) gives null, as serde_json
 //! does (C++'s const `operator[]` throws; [`Value::at`] is that form here).
 //! Assigning to one creates it, a null value becoming an object or a list as in
@@ -583,6 +608,90 @@ impl<T: Element> NdViewMut<'_, T> {
 }
 
 // ---------------------------------------------------------------------------
+// User types: jdai_define_type!
+// ---------------------------------------------------------------------------
+
+/// A type [`jdai_define_type!`](crate::jdai_define_type) made into an object of
+/// its fields; a list of them becomes records (a structure-of-arrays in BJData),
+/// as C++'s `std::vector` of a `JDAI_DEFINE_TYPE` type.
+pub trait Record: ToValue + FromValue {}
+
+impl<T: Record> From<&[T]> for Value {
+    /// A list of the objects, marked as records when there are any.
+    fn from(xs: &[T]) -> Value {
+        let items: Vec<Value> = xs.iter().map(ToValue::to_value).collect();
+        if items.is_empty() {
+            Value::list(items)
+        } else {
+            Value::records(items)
+        }
+    }
+}
+
+impl<T: Record> From<Vec<T>> for Value {
+    /// A list of the objects, marked as records when there are any.
+    fn from(xs: Vec<T>) -> Value {
+        Value::from(xs.as_slice())
+    }
+}
+
+/// Makes a struct an object of its fields and back, as C++'s
+/// `JDAI_DEFINE_TYPE(Type, members...)`; a `Vec` of it becomes records.
+///
+/// ```
+/// use jdai::{jdai_define_type, Value};
+///
+/// #[derive(Debug, PartialEq)]
+/// struct Point { x: f64, y: f64, label: String }
+/// jdai_define_type!(Point, x, y, label);
+///
+/// let pts = vec![Point { x: 1., y: 2., label: "a".into() }];
+/// let v = Value::from(pts);                       // [{"x": 1.0, "y": 2.0, "label": "a"}]
+/// assert!(v.is_records());
+/// let again: Vec<Point> = v.get_as().unwrap();
+/// assert_eq!(again[0].label, "a");
+/// ```
+///
+/// Every field must be listed (the struct is built from them), and each field's
+/// type must convert itself ([`ToValue`] and [`FromValue`]): numbers, strings,
+/// `Vec`s and `Option`s of them, [`Value`], or another type defined this way.
+/// Reading fails when a member is missing.
+#[macro_export]
+macro_rules! jdai_define_type {
+    ($t:ty, $($f:ident),+ $(,)?) => {
+        impl $crate::value::ToValue for $t {
+            fn to_value(&self) -> $crate::value::Value {
+                let mut j = $crate::value::Value::object();
+                $( j.set(stringify!($f), $crate::value::ToValue::to_value(&self.$f)); )+
+                j
+            }
+        }
+
+        impl $crate::value::FromValue for $t {
+            fn from_value(v: &$crate::value::Value) -> $crate::Result<Self> {
+                Ok(Self {
+                    $( $f: $crate::value::FromValue::from_value(v.at(stringify!($f))?)?, )+
+                })
+            }
+        }
+
+        impl $crate::syntax::Record for $t {}
+
+        impl ::std::convert::From<$t> for $crate::value::Value {
+            fn from(x: $t) -> $crate::value::Value {
+                $crate::value::ToValue::to_value(&x)
+            }
+        }
+
+        impl ::std::convert::From<&$t> for $crate::value::Value {
+            fn from(x: &$t) -> $crate::value::Value {
+                $crate::value::ToValue::to_value(x)
+            }
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
 // jdata!({...})
 // ---------------------------------------------------------------------------
 
@@ -856,5 +965,63 @@ mod tests {
         assert!(j["tags"].as_array().is_ok());
         assert!(jdata!(null).is_null());
         assert_eq!(jdata!("s").as_str().unwrap(), "s");
+    }
+
+    #[derive(Debug, PartialEq, Clone)]
+    struct Point {
+        x: f64,
+        y: f64,
+        label: String,
+    }
+    jdai_define_type!(Point, x, y, label);
+
+    #[derive(Debug, PartialEq)]
+    struct Shape {
+        name: String,
+        corners: Vec<Point>,
+        weight: Option<i32>,
+    }
+    jdai_define_type!(Shape, name, corners, weight);
+
+    #[test]
+    fn defined_types_round_trip_and_make_records() {
+        let p = Point {
+            x: 1.0,
+            y: 2.0,
+            label: "a".into(),
+        };
+        let v = Value::from(&p);
+        assert_eq!(v["label"].as_str().unwrap(), "a");
+        assert_eq!(v.get_as::<Point>().unwrap(), p);
+
+        let pts = vec![
+            p.clone(),
+            Point {
+                x: 3.0,
+                y: 4.0,
+                label: "b".into(),
+            },
+        ];
+        let r = Value::from(pts.clone());
+        assert!(r.is_records());
+        assert_eq!(r.get_as::<Vec<Point>>().unwrap(), pts);
+        assert!(!Value::from(Vec::<Point>::new()).is_records());
+
+        // through BJData, where records are a structure of arrays
+        let bytes = crate::api::save_bytes(&r, &Default::default()).unwrap();
+        let back = crate::api::load_bytes(&bytes, &Default::default()).unwrap();
+        assert_eq!(back.get_as::<Vec<Point>>().unwrap(), pts);
+
+        let s = Shape {
+            name: "tri".into(),
+            corners: pts,
+            weight: None,
+        };
+        let sv = Value::from(&s);
+        assert!(sv["weight"].is_null());
+        assert_eq!(sv.get_as::<Shape>().unwrap(), s);
+
+        let missing = jdata!({"x": 1.0, "y": 2.0});
+        assert!(missing.get_as::<Point>().is_err());
     }
 }
