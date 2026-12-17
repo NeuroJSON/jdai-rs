@@ -1831,11 +1831,26 @@ impl FromValue for f32 {
     }
 }
 
+/// A number as an `i64`, an error for an unsigned one above `i64::MAX` (which
+/// [`Value::as_i64`] wraps).
+fn signed_of(v: &Value) -> Result<i64> {
+    match v {
+        Value::Number(n) if n.is_unsigned() => i64::try_from(n.as_u64())
+            .map_err(|_| Error::OutOfRange(format!("the number {} does not fit", n.as_u64()))),
+        _ => v.as_i64(),
+    }
+}
+
+/// A number as a `u64` ([`Value::as_u64`]).
+fn unsigned_of(v: &Value) -> Result<u64> {
+    v.as_u64()
+}
+
 macro_rules! from_value_int {
     ($($t:ty => $get:ident,)*) => {
         $(impl FromValue for $t {
             fn from_value(v: &Value) -> Result<$t> {
-                let n = v.as_i64()?;
+                let n = $get(v)?;
                 let x = <$t>::try_from(n)
                     .map_err(|_| Error::OutOfRange(format!("the number {n} does not fit")))?;
                 Ok(x)
@@ -1845,14 +1860,14 @@ macro_rules! from_value_int {
 }
 
 from_value_int! {
-    i8 => as_i64,
-    i16 => as_i64,
-    i32 => as_i64,
-    i64 => as_i64,
-    u8 => as_i64,
-    u16 => as_i64,
-    u32 => as_i64,
-    u64 => as_i64,
+    i8 => signed_of,
+    i16 => signed_of,
+    i32 => signed_of,
+    i64 => signed_of,
+    u8 => signed_of,
+    u16 => signed_of,
+    u32 => signed_of,
+    u64 => unsigned_of,
 }
 
 impl FromValue for String {
@@ -1895,6 +1910,22 @@ impl FromValue for NdArray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_u64_reads_numbers_above_i64_max() {
+        let v = Value::uinteger(u64::MAX, DType::UInt64);
+        assert_eq!(u64::from_value(&v).unwrap(), u64::MAX);
+        assert!(u64::from_value(&Value::integer(-1, DType::Int64)).is_err());
+        assert!(i64::from_value(&v).is_err());
+        assert_eq!(
+            i64::from_value(&Value::uinteger(7, DType::UInt64)).unwrap(),
+            7
+        );
+        assert_eq!(
+            i8::from_value(&Value::integer(-128, DType::Int64)).unwrap(),
+            -128
+        );
+    }
 
     #[test]
     fn a_size_beyond_physical_memory_is_an_error_on_every_path() {
