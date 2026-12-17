@@ -4,6 +4,7 @@
 //! The value tree: JSON-like values, typed N-D arrays and the extensions that
 //! carry a BJData marker's payload.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::dtype::{f32_to_half, half_to_f32, DType};
@@ -1428,7 +1429,8 @@ impl Value {
     }
 
     /// Adds an item to a list, which a null value becomes.
-    pub fn push(&mut self, v: Value) {
+    pub fn push(&mut self, v: impl Into<Value>) {
+        let v = v.into();
         if self.is_null() {
             *self = Value::array();
         }
@@ -1440,7 +1442,8 @@ impl Value {
 
     /// Sets a member, adding it when the key is not there; a null value becomes
     /// an object.
-    pub fn set(&mut self, key: &str, v: Value) {
+    pub fn set(&mut self, key: &str, v: impl Into<Value>) {
+        let v = v.into();
         if self.is_null() {
             *self = Value::object();
         }
@@ -1885,9 +1888,66 @@ impl FromValue for Arc<str> {
     }
 }
 
+/// A list's items, or an N-D array's elements (its rows, for more than one
+/// dimension), as C++'s `get<std::vector<T>>()` takes either form.
 impl<T: FromValue> FromValue for Vec<T> {
     fn from_value(v: &Value) -> Result<Vec<T>> {
-        v.as_array()?.iter().map(T::from_value).collect()
+        match v {
+            Value::Nd(a) if !a.complex => nd_items(a).iter().map(T::from_value).collect(),
+            _ => v.as_array()?.iter().map(T::from_value).collect(),
+        }
+    }
+}
+
+/// An N-D array's elements as number values when it has one dimension, its
+/// rows (arrays of one dimension fewer) otherwise.
+fn nd_items(a: &NdArray) -> Vec<Value> {
+    if a.dims.len() <= 1 {
+        return (0..a.numel()).map(|k| nd_element(a, k)).collect();
+    }
+
+    let a = if a.order == Order::RowMajor {
+        Cow::Borrowed(a)
+    } else {
+        Cow::Owned(a.to_order(Order::RowMajor))
+    };
+    let rows = a.dims[0] as usize;
+    let sub = a.dims[1..].to_vec();
+    let len = a.nbytes().checked_div(rows).unwrap_or(0);
+
+    (0..rows)
+        .map(|r| {
+            let bytes = a.bytes()[r * len..(r + 1) * len].to_vec();
+            let row = NdArray::from_bytes(a.dtype, sub.clone(), Order::RowMajor, false, bytes)
+                .expect("a row is a whole number of elements");
+            Value::nd(row)
+        })
+        .collect()
+}
+
+/// Element `k` of a real array as a number value, exact for 64-bit integers.
+fn nd_element(a: &NdArray, k: usize) -> Value {
+    let es = a.elem_size();
+    let q = &a.bytes()[k * es..k * es + a.dtype.size()];
+    let mut u = 0u64;
+    for (i, b) in q.iter().enumerate() {
+        u |= u64::from(*b) << (8 * i);
+    }
+
+    if a.dtype.is_signed() {
+        let bits = (a.dtype.size() * 8) as u32;
+        let s = if bits < 64 && ((u >> (bits - 1)) & 1) != 0 {
+            (u | (!0u64 << bits)) as i64
+        } else {
+            u as i64
+        };
+        Value::integer(s, a.dtype)
+    } else if a.dtype.is_integer() || a.dtype == DType::Byte {
+        Value::uinteger(u, a.dtype)
+    } else if a.dtype == DType::Bool {
+        Value::Bool(u != 0)
+    } else {
+        Value::number(a.dtype, a.get(k))
     }
 }
 
