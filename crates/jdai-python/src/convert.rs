@@ -114,7 +114,18 @@ pub fn value_to_py(v: &Value, py: Python<'_>) -> PyResult<PyObject> {
     convert(v, py, 0, &mut std::collections::HashMap::new())
 }
 
+/// [`convert_here`], deep values on a new stack segment when the thread's runs
+/// low (a Python thread may have 512 KiB or less; see `jdai::stack`).
 fn convert(v: &Value, py: Python<'_>, depth: usize, cache: &mut StrCache) -> PyResult<PyObject> {
+    jdai::stack::guard_deep(depth, || convert_here(v, py, depth, cache))
+}
+
+fn convert_here(
+    v: &Value,
+    py: Python<'_>,
+    depth: usize,
+    cache: &mut StrCache,
+) -> PyResult<PyObject> {
     if depth > MAX_DEPTH {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "jdai: nesting deeper than 1024 (a circular reference?)",
@@ -540,7 +551,13 @@ fn key_to_key(ob: &Bound<'_, PyAny>) -> PyResult<Key> {
     )))
 }
 
+/// [`from_py_here`], deep objects on a new stack segment when the thread's
+/// runs low.
 fn from_py(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult<Value> {
+    jdai::stack::guard_deep(depth, || from_py_here(ob, py, depth))
+}
+
+fn from_py_here(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult<Value> {
     if depth > MAX_DEPTH {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "jdai: nesting deeper than 1024 (a circular reference?)",
