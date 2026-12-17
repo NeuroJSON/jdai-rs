@@ -182,6 +182,44 @@ impl Value {
             _ => Box::new(std::iter::empty()),
         }
     }
+
+    /// A typed view of an N-D array's elements: `view::<f32>()?.get(&[i, j, k])`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Type`] when the value is not a real N-D array of `T`.
+    pub fn view<T: Element>(&self) -> Result<NdView<'_, T>> {
+        let a = self.as_ndarray()?;
+        check_view::<T>(a)?;
+        Ok(NdView {
+            a,
+            _t: std::marker::PhantomData,
+        })
+    }
+
+    /// A typed view to change an N-D array's elements in place:
+    /// `view_mut::<f32>()?.set(&[i, j, k], 1.0)` (C++'s `nd<T>()`). The array
+    /// is copied first when another value shares it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Type`] when the value is not a real N-D array of `T`.
+    pub fn view_mut<T: Element>(&mut self) -> Result<NdViewMut<'_, T>> {
+        let a = match self {
+            Value::Nd(a) => a,
+            other => {
+                return Err(Error::Type(format!(
+                    "the value is not an N-D array (it is {})",
+                    other.type_name()
+                )))
+            }
+        };
+        check_view::<T>(a)?;
+        Ok(NdViewMut {
+            a: Arc::make_mut(a),
+            _t: std::marker::PhantomData,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -352,6 +390,196 @@ fn vector<T: Element>(xs: &[T]) -> Value {
     )
     .expect("the bytes are the elements");
     Value::nd(a)
+}
+
+/// A 2-D array of `T` from its rows, row major: `matrix(&[[1., 2.], [3., 4.]])`
+/// is a 2x2 double array (C++'s `matrix({{1., 2.}, {3., 4.}})`). Other shapes
+/// come from [`ndarray`].
+pub fn matrix<T: Element, const N: usize>(rows: &[[T; N]]) -> Value {
+    let flat: Vec<T> = rows.iter().flatten().copied().collect();
+    let a = NdArray::from_bytes(
+        T::DTYPE,
+        vec![rows.len() as u64, N as u64],
+        Order::RowMajor,
+        false,
+        pack(&flat),
+    )
+    .expect("the bytes are the elements");
+    Value::nd(a)
+}
+
+/// A zero-filled N-D array of `T` of this shape, row major:
+/// `zeros::<f32>(&[181, 217, 181])`.
+///
+/// # Errors
+///
+/// [`Error::OutOfRange`] when there are no dimensions or the size overflows,
+/// or an allocation error when the memory is not there.
+pub fn zeros<T: Element>(dims: &[u64]) -> Result<Value> {
+    Ok(Value::nd(NdArray::make(
+        T::DTYPE,
+        dims,
+        Order::RowMajor,
+        false,
+    )?))
+}
+
+/// An N-D array of this shape from its elements in row-major order:
+/// `ndarray(&[2, 3, 4], &data)` (C++'s `ndarray(dims, data)`).
+///
+/// # Errors
+///
+/// [`Error::OutOfRange`] when the number of elements is not the product of
+/// `dims`, or there are no dimensions.
+pub fn ndarray<T: Element>(dims: &[u64], data: &[T]) -> Result<Value> {
+    let want = NdArray::count(dims)?;
+    if dims.is_empty() || want != data.len() {
+        return Err(Error::OutOfRange(format!(
+            "ndarray(): {} elements for {want}",
+            data.len()
+        )));
+    }
+    Ok(Value::nd(NdArray::from_bytes(
+        T::DTYPE,
+        dims.to_vec(),
+        Order::RowMajor,
+        false,
+        pack(data),
+    )?))
+}
+
+fn check_view<T: Element>(a: &NdArray) -> Result<()> {
+    if a.complex || a.dtype != T::DTYPE {
+        return Err(Error::Type(format!(
+            "the array is {}{}, not {}",
+            if a.complex { "complex " } else { "" },
+            a.dtype.name(),
+            T::DTYPE.name()
+        )));
+    }
+    Ok(())
+}
+
+/// The offset of an element by its subscripts, in the array's memory order.
+fn offset(a: &NdArray, idx: &[usize]) -> usize {
+    assert!(
+        idx.len() == a.dims.len(),
+        "{} subscripts for a {}-D array",
+        idx.len(),
+        a.dims.len()
+    );
+
+    let mut k = 0usize;
+    let mut stride = 1usize;
+    let mut step = |d: usize| {
+        let n = a.dims[d] as usize;
+        assert!(
+            idx[d] < n,
+            "subscript {} is past the extent {n} of axis {d}",
+            idx[d]
+        );
+        k += idx[d] * stride;
+        stride *= n;
+    };
+
+    match a.order {
+        Order::RowMajor => (0..idx.len()).rev().for_each(&mut step),
+        Order::ColMajor => (0..idx.len()).for_each(&mut step),
+    }
+
+    k
+}
+
+/// A typed, read-only view of an N-D array ([`Value::view`]).
+pub struct NdView<'a, T: Element> {
+    a: &'a NdArray,
+    _t: std::marker::PhantomData<T>,
+}
+
+/// A typed view to change an N-D array in place ([`Value::view_mut`]).
+pub struct NdViewMut<'a, T: Element> {
+    a: &'a mut NdArray,
+    _t: std::marker::PhantomData<T>,
+}
+
+macro_rules! view_reads {
+    ($v:ident) => {
+        impl<T: Element> $v<'_, T> {
+            /// The extent of each axis.
+            pub fn shape(&self) -> &[u64] {
+                &self.a.dims
+            }
+
+            /// The number of elements.
+            pub fn len(&self) -> usize {
+                self.a.numel()
+            }
+
+            /// Whether the array has no elements.
+            pub fn is_empty(&self) -> bool {
+                self.len() == 0
+            }
+
+            /// The element at these subscripts, one per axis.
+            ///
+            /// # Panics
+            ///
+            /// When the number of subscripts is not the array's, or one is
+            /// past its axis.
+            pub fn get(&self, idx: &[usize]) -> T {
+                self.flat(offset(&*self.a, idx))
+            }
+
+            /// The `k`th element in memory order.
+            ///
+            /// # Panics
+            ///
+            /// When `k` is past the end.
+            pub fn flat(&self, k: usize) -> T {
+                let es = T::DTYPE.size();
+                T::take(&self.a.bytes()[k * es..(k + 1) * es])
+            }
+
+            /// The elements, in memory order.
+            pub fn to_vec(&self) -> Vec<T> {
+                let es = T::DTYPE.size();
+                self.a.bytes().chunks_exact(es).map(T::take).collect()
+            }
+        }
+    };
+}
+
+view_reads!(NdView);
+view_reads!(NdViewMut);
+
+impl<T: Element> NdViewMut<'_, T> {
+    /// Sets the element at these subscripts, one per axis.
+    ///
+    /// # Panics
+    ///
+    /// As [`NdViewMut::get`].
+    pub fn set(&mut self, idx: &[usize], x: T) {
+        let k = offset(self.a, idx);
+        self.set_flat(k, x);
+    }
+
+    /// Sets the `k`th element in memory order.
+    ///
+    /// # Panics
+    ///
+    /// When `k` is past the end.
+    pub fn set_flat(&mut self, k: usize, x: T) {
+        let es = T::DTYPE.size();
+        x.put(&mut self.a.bytes_mut()[k * es..(k + 1) * es]);
+    }
+
+    /// Sets every element.
+    pub fn fill(&mut self, x: T) {
+        let es = T::DTYPE.size();
+        for out in self.a.bytes_mut().chunks_exact_mut(es) {
+            x.put(out);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -529,6 +757,65 @@ mod tests {
         assert_eq!(i.get_as::<Vec<i16>>().unwrap(), vec![-1, 7]);
         let big = Value::from(vec![u64::MAX]);
         assert_eq!(big.get_as::<Vec<u64>>().unwrap(), vec![u64::MAX]);
+    }
+
+    #[test]
+    fn matrix_zeros_and_ndarray() {
+        let m = matrix(&[[1., 2., 3.], [4., 5., 6.]]);
+        let a = m.as_ndarray().unwrap();
+        assert_eq!((a.dtype, a.dims.clone()), (DType::Double, vec![2, 3]));
+        assert_eq!(m.view::<f64>().unwrap().get(&[1, 0]), 4.0);
+        let rows: Vec<Vec<f64>> = m.get_as().unwrap();
+        assert_eq!(rows, vec![vec![1., 2., 3.], vec![4., 5., 6.]]);
+
+        let z = zeros::<u8>(&[2, 3, 4]).unwrap();
+        let a = z.as_ndarray().unwrap();
+        assert_eq!(
+            (a.dtype, a.dims.clone(), a.nbytes()),
+            (DType::UInt8, vec![2, 3, 4], 24)
+        );
+        assert!(a.bytes().iter().all(|&b| b == 0));
+
+        let n = ndarray(&[2, 2], &[1i32, 2, 3, 4]).unwrap();
+        assert_eq!(n.view::<i32>().unwrap().get(&[1, 1]), 4);
+        assert!(ndarray(&[2, 2], &[1i32, 2, 3]).is_err());
+        assert!(zeros::<f32>(&[]).is_err());
+    }
+
+    #[test]
+    fn views_read_and_write_in_either_order() {
+        let mut img = zeros::<f32>(&[3, 4, 5]).unwrap();
+        let shared = img.clone();
+        {
+            let mut v = img.view_mut::<f32>().unwrap();
+            assert_eq!(v.shape(), &[3, 4, 5]);
+            v.set(&[2, 1, 3], 7.5);
+            assert_eq!(v.get(&[2, 1, 3]), 7.5);
+            assert_eq!(v.flat(2 * 20 + 5 + 3), 7.5); // row major
+        }
+        assert_eq!(shared.view::<f32>().unwrap().get(&[2, 1, 3]), 0.0); // copy on write
+        assert_eq!(img.view::<f32>().unwrap().to_vec().iter().sum::<f32>(), 7.5);
+
+        let col = img.as_ndarray().unwrap().to_order(Order::ColMajor);
+        let col = Value::nd(col);
+        let v = col.view::<f32>().unwrap();
+        assert_eq!(v.get(&[2, 1, 3]), 7.5);
+        assert_eq!(v.flat(2 + 3 + 3 * 12), 7.5); // column major
+
+        assert!(img.view::<f64>().is_err());
+        assert!(Value::from(1).view::<f32>().is_err());
+        img.view_mut::<f32>().unwrap().fill(1.0);
+        assert_eq!(
+            img.view::<f32>().unwrap().to_vec().iter().sum::<f32>(),
+            60.0
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "past the extent")]
+    fn a_view_subscript_past_the_end_panics() {
+        let z = zeros::<f32>(&[2, 2]).unwrap();
+        z.view::<f32>().unwrap().get(&[0, 2]);
     }
 
     #[test]

@@ -469,7 +469,7 @@ impl NdArray {
     }
 
     /// The product of the dimensions, or an error when it overflows `usize`.
-    fn count(dims: &[u64]) -> Result<usize> {
+    pub(crate) fn count(dims: &[u64]) -> Result<usize> {
         let mut n: usize = 1;
         for &d in dims {
             n = n
