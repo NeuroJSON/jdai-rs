@@ -28,7 +28,12 @@ use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::json::{self, JsonReadOptions, JsonWriteOptions, NonFinite};
 use crate::value::{Key, Kind, NdArray, Order, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+/// The most nodes a YAML document's aliases may expand it to (or 16 per byte of
+/// its text, when that is more); see `Parser::check_expansion`.
+pub const MAX_EXPANSION: u64 = 1 << 20;
 
 // ----------------------------------------------------------------------
 // Scalars
@@ -534,6 +539,9 @@ impl Parser<'_> {
 
             if self.i < self.end {
                 let v = self.block(-1, 0)?;
+                if !self.anchors.is_empty() {
+                    self.check_expansion(&v)?;
+                }
                 self.skip_blank_lines();
                 if self.i < self.end {
                     return Err(self.bad(self.i, "unexpected content (indentation?)"));
@@ -588,6 +596,47 @@ impl Parser<'_> {
             }
         }
         v // !!int, !!bool, !!null: as resolved; other tags ignored
+    }
+
+    /// An error when the document's aliases make it more than [`MAX_EXPANSION`]
+    /// nodes (or 16 per byte of the text, if more), counting each alias as the
+    /// whole node it repeats: an alias shares its anchor's value, so reading is
+    /// cheap, but decoding and writing walk every repetition, and nine lines of
+    /// nested aliases ("billion laughs") stand for 10^9 nodes. The size is
+    /// counted once per shared node, so the check itself stays linear.
+    fn check_expansion(&self, v: &Value) -> Result<()> {
+        fn size(v: &Value, seen: &mut HashMap<usize, u64>) -> u64 {
+            let key = match v {
+                Value::Array(a) => Arc::as_ptr(a) as *const () as usize,
+                Value::Object(o) => Arc::as_ptr(o) as *const () as usize,
+                _ => return 1,
+            };
+            if let Some(&n) = seen.get(&key) {
+                return n;
+            }
+            let n = crate::stack::guard(|| match v {
+                Value::Array(a) => a
+                    .items
+                    .iter()
+                    .fold(1u64, |n, x| n.saturating_add(size(x, seen))),
+                Value::Object(o) => o
+                    .iter()
+                    .fold(1u64, |n, (_, x)| n.saturating_add(size(x, seen))),
+                _ => 1,
+            });
+            seen.insert(key, n);
+            n
+        }
+
+        // the whole tree is alive while it is counted, so no address is reused
+        let limit = MAX_EXPANSION.max(16 * self.s.len() as u64);
+        let n = size(v, &mut HashMap::new());
+        if n > limit {
+            return Err(Error::bad(format!(
+                "yaml: the aliases expand the document to {n} nodes, more than the {limit} allowed"
+            )));
+        }
+        Ok(())
     }
 
     fn remember(&mut self, p: &Props, v: &Value) {
@@ -2510,6 +2559,21 @@ mod tests {
         for t in ["{\"v\":\"h\\", "a: \"x\\", "- \"\\\n- 1\n", "\"\\"] {
             let _ = parse(t, &JsonReadOptions::default()); // an error or a value, never a panic
         }
+    }
+
+    #[test]
+    fn aliases_that_expand_too_far_are_an_error() {
+        let mut y = String::from("a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n");
+        for i in 1..9 {
+            let refs = vec![format!("*a{}", i - 1); 10].join(", ");
+            y += &format!("a{i}: &a{i} [{refs}]\n");
+        }
+        let e = parse(&y, &JsonReadOptions::default()).unwrap_err();
+        assert!(e.to_string().contains("aliases expand"), "{e}");
+
+        // a few repetitions are fine
+        let v = parse("a: &a [1, 2]\nb: *a\nc: *a\n", &JsonReadOptions::default()).unwrap();
+        assert_eq!(v.at("c").unwrap().size(), 2);
     }
 
     #[test]
