@@ -333,6 +333,40 @@ pub fn update_region(
 }
 
 /// The body of [`update_region`], as C++ `py_update_region_once`.
+/// The region `[lo, hi)` as a numpy subscript into an array that starts at
+/// `origin`: a slice per dimension, an int where the region dropped it (so
+/// values broadcast as for `v[region] = values`).
+fn subscript<'py>(
+    lo: &[u64],
+    hi: &[u64],
+    drop: &[usize],
+    origin: &[u64],
+    py: Python<'py>,
+) -> Bound<'py, PyTuple> {
+    let mut sub: Vec<PyObject> = Vec::with_capacity(lo.len());
+    let mut di = 0;
+
+    for k in 0..lo.len() {
+        if di < drop.len() && drop[di] == k {
+            sub.push(((lo[k] - origin[k]) as isize).into_py(py));
+            di += 1;
+        } else {
+            sub.push(
+                PySlice::new_bound(
+                    py,
+                    (lo[k] - origin[k]) as isize,
+                    (hi[k] - origin[k]) as isize,
+                    1,
+                )
+                .into_any()
+                .unbind(),
+            );
+        }
+    }
+
+    PyTuple::new_bound(py, sub)
+}
+
 #[allow(clippy::field_reassign_with_default)]
 fn update_region_once(
     path: &Bound<'_, PyAny>,
@@ -381,26 +415,7 @@ fn update_region_once(
     let boxv = ca.read(&blo, &bhi).map_err(jdai_err)?;
     let boxpy = value_to_py(&boxv, py)?.into_bound(py);
 
-    // the region inside the box, numpy-style (ints as ints, so values broadcast
-    // as for v[region] = values)
-    let mut sub: Vec<PyObject> = Vec::with_capacity(lo.len());
-    let mut di = 0;
-
-    for k in 0..lo.len() {
-        if di < drop.len() && drop[di] == k {
-            sub.push(((lo[k] - blo[k]) as isize).into_py(py));
-            di += 1;
-        } else {
-            sub.push(
-                PySlice::new_bound(py, (lo[k] - blo[k]) as isize, (hi[k] - blo[k]) as isize, 1)
-                    .into_any()
-                    .unbind(),
-            );
-        }
-    }
-
-    let subt = PyTuple::new_bound(py, sub);
-    boxpy.set_item(subt, values.clone())?;
+    boxpy.set_item(subscript(&lo, &hi, &drop, &blo, py), values.clone())?;
 
     let nb = py_to_value(&boxpy, py)?;
     let inplace = if let Ok(nd) = nb.as_ndarray() {
@@ -426,7 +441,8 @@ fn update_region_once(
     let zero = vec![0u64; again.size().len()];
     let whole = again.read(&zero, again.size()).map_err(jdai_err)?;
     let a = value_to_py(&whole, py)?.into_bound(py);
-    a.set_item(PySlice::full_bound(py), values.clone())?;
+    let zero = vec![0u64; lo.len()];
+    a.set_item(subscript(&lo, &hi, &drop, &zero, py), values.clone())?;
 
     let chunk_index = eo.chunk_index;
     let mut so = jdai::api::SaveOptions::default();

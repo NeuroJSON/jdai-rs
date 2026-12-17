@@ -1022,6 +1022,28 @@ def test_update_region_in_place(tmp_path):
         jdai.update_region(f, "img", (0,), 1)
 
 
+def test_update_region_rewrite_writes_only_the_region(tmp_path):
+    """When a changed tile outgrows its slot, update_region rewrites the member whole with the
+    values in the region only (a block, or a scalar broadcast over it), not over the whole array"""
+    g = np.meshgrid(*[np.linspace(0, 3, n) for n in (48, 48, 48)], indexing="ij")
+    noise = np.random.default_rng(2).standard_normal((16, 16, 16)).astype(np.float32) * 1e3
+    for ch in ({"shape": [16, 16, 16]}, {"shape": [16, 16, 16], "index": True, "constants": True}):
+        for value in (noise, np.float32(7)):
+            a = (np.sin(g[0]) * np.cos(g[1]) * 100).astype(np.float32)
+            a[:16, :16, :16] = 0
+            f = str(tmp_path / "w.pmat")
+            jdai.save({"img": a, "note": "x"}, f, compression="zstd", shuffle=-1, compress_min=0,
+                      chunks=ch)
+            b = (slice(0, 16),) * 3
+            a[b] = value
+            if value is noise:
+                assert not jdai.update_region(f, "img", b, value)  # rewritten, not in place
+            else:
+                jdai.update_region(f, "img", b, value)
+            same(a, jdai.load(f)["img"])
+            assert jdai.load(f)["note"] == "x"
+
+
 def test_repack(tmp_path):
     """jdai.repack: moved chunks and members put back, what updates left behind dropped, nothing
     decoded; jdai.update(..., repack=share) does it when that share of the file is moved data"""
