@@ -2,13 +2,159 @@
 // Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
 
 //! The nlohmann/json-style syntax of C++ jdai's `neurojson::jdata`, for [`Value`].
+//!
+//! Reading a member that is not there (`j["nope"]`) gives null, as serde_json
+//! does (C++'s const `operator[]` throws; [`Value::at`] is that form here).
+//! Assigning to one creates it, a null value becoming an object or a list as in
+//! C++. Indexing a value of another kind with a key or an index panics, as
+//! Rust's own containers do; [`Value::get_mut`] and [`Value::at`] are the
+//! forms that do not.
 
 use std::borrow::Cow;
+use std::ops::{Index, IndexMut};
+use std::sync::Arc;
 
 use crate::value::{FromValue, NdArray, Order, ToValue, Value};
-use crate::{DType, Result};
+use crate::{DType, Error, Result};
+
+/// What `j["nope"]` reads as.
+static NULL: Value = Value::Null;
+
+// ---------------------------------------------------------------------------
+// j["key"], j[i]
+// ---------------------------------------------------------------------------
+
+impl Index<&str> for Value {
+    type Output = Value;
+
+    /// A member, or null when there is none (or the value is not an object).
+    fn index(&self, key: &str) -> &Value {
+        self.get(key).unwrap_or(&NULL)
+    }
+}
+
+impl Index<&String> for Value {
+    type Output = Value;
+
+    fn index(&self, key: &String) -> &Value {
+        &self[key.as_str()]
+    }
+}
+
+impl Index<usize> for Value {
+    type Output = Value;
+
+    /// An item, or null when the index is past the end (or the value is not a
+    /// list).
+    fn index(&self, i: usize) -> &Value {
+        match self {
+            Value::Array(a) => a.items.get(i).unwrap_or(&NULL),
+            _ => &NULL,
+        }
+    }
+}
+
+impl IndexMut<&str> for Value {
+    /// A member to assign to, added (as null) when the key is not there; a null
+    /// value becomes an object first, as C++'s `operator[]`.
+    ///
+    /// # Panics
+    ///
+    /// When the value is neither null nor an object.
+    fn index_mut(&mut self, key: &str) -> &mut Value {
+        if self.is_null() {
+            *self = Value::object();
+        }
+
+        let kind = self.type_name();
+
+        match self {
+            Value::Object(o) => {
+                let o = Arc::make_mut(o);
+                let i = match o.iter().position(|(k, _)| k == key) {
+                    Some(i) => i,
+                    None => {
+                        o.push((key.into(), Value::Null));
+                        o.len() - 1
+                    }
+                };
+                &mut o[i].1
+            }
+            _ => panic!("cannot index {kind} with the key \"{key}\": only an object has members"),
+        }
+    }
+}
+
+impl IndexMut<&String> for Value {
+    fn index_mut(&mut self, key: &String) -> &mut Value {
+        &mut self[key.as_str()]
+    }
+}
+
+impl IndexMut<usize> for Value {
+    /// An item to assign to, the list growing with nulls when the index is past
+    /// the end; a null value becomes a list first, as C++'s `operator[]`.
+    ///
+    /// # Panics
+    ///
+    /// When the value is neither null nor a list (an N-D array's elements are
+    /// reached through a typed view, `view_mut::<T>()`).
+    fn index_mut(&mut self, i: usize) -> &mut Value {
+        if self.is_null() {
+            *self = Value::array();
+        }
+
+        let kind = self.type_name();
+
+        match self {
+            Value::Array(a) => {
+                let a = Arc::make_mut(a);
+                if i >= a.items.len() {
+                    a.items.resize(i + 1, Value::Null);
+                }
+                &mut a.items[i]
+            }
+            Value::Nd(_) => {
+                panic!("an N-D array has no items to index: use view_mut::<T>() for its elements")
+            }
+            _ => panic!("cannot index {kind} with [{i}]: only a list has items"),
+        }
+    }
+}
 
 impl Value {
+    /// A member to change in place, or `None` when there is no such member (or
+    /// the value is not an object).
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
+        match self {
+            Value::Object(o) => {
+                let o = Arc::make_mut(o);
+                o.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
+            }
+            _ => None,
+        }
+    }
+
+    /// An item to change in place, or `None` when the index is past the end (or
+    /// the value is not a list).
+    pub fn index_mut_opt(&mut self, i: usize) -> Option<&mut Value> {
+        match self {
+            Value::Array(a) => Arc::make_mut(a).items.get_mut(i),
+            _ => None,
+        }
+    }
+
+    /// A member to change in place, or an error when it is not there: the
+    /// mutable [`Value::at`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfRange`] when there is no such member.
+    pub fn at_mut(&mut self, key: &str) -> Result<&mut Value> {
+        self.get_mut(key)
+            .ok_or_else(|| Error::OutOfRange(format!("no member '{key}'")))
+    }
+
     /// The value as a Rust type: C++'s `get<T>()`.
     /// `let s: String = j["name"].get_as()?;`
     ///
@@ -211,6 +357,82 @@ fn vector<T: Element>(xs: &[T]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_reads_members_and_items_and_null_when_missing() {
+        let j = crate::json::parse(r#"{"a": {"b": [10, 20]}, "s": "x"}"#).unwrap();
+        assert_eq!(j["a"]["b"][1].as_i64().unwrap(), 20);
+        assert_eq!(j["s"].as_str().unwrap(), "x");
+        assert!(j["nope"].is_null());
+        assert!(j["nope"]["deeper"][3].is_null());
+        assert!(j["s"]["not an object"].is_null());
+        let key = String::from("s");
+        assert_eq!(j[&key].as_str().unwrap(), "x");
+    }
+
+    #[test]
+    fn assignment_creates_members_and_grows_lists() {
+        let mut j = Value::Null;
+        j["meta"]["subject"] = "s01".into();
+        j["meta"]["age"] = 31.into();
+        j["list"][2] = true.into();
+        j["meta"]["subject"] = "s02".into(); // replaces, keeps the order
+        assert_eq!(
+            crate::json::dump(&j, &Default::default()).unwrap(),
+            r#"{"meta":{"subject":"s02","age":31},"list":[null,null,true]}"#
+        );
+    }
+
+    #[test]
+    fn assignment_copies_a_shared_value_first() {
+        let mut a = Value::Null;
+        a["x"] = 1.into();
+        let b = a.clone();
+        a["x"] = 2.into();
+        assert_eq!(a["x"].as_i64().unwrap(), 2);
+        assert_eq!(b["x"].as_i64().unwrap(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "only an object has members")]
+    fn a_key_on_a_number_panics() {
+        let mut j = Value::from(1);
+        j["a"] = 2.into();
+    }
+
+    #[test]
+    #[should_panic(expected = "view_mut")]
+    fn an_index_on_an_nd_array_panics() {
+        let mut j = Value::from(vec![1.0, 2.0]);
+        j[0] = 2.into();
+    }
+
+    #[test]
+    fn push_and_set_on_members() {
+        let mut j = crate::json::parse(r#"{"tags": ["a"]}"#).unwrap();
+        j["tags"].push("b");
+        j["tags"].push(3);
+        j.set("n", 1.5);
+        j["new"].push("first"); // null becomes a list
+        assert_eq!(
+            crate::json::dump(&j, &Default::default()).unwrap(),
+            r#"{"tags":["a","b",3],"n":1.5,"new":["first"]}"#
+        );
+    }
+
+    #[test]
+    fn get_mut_and_at_mut() {
+        let mut j = crate::json::parse(r#"{"a": 1}"#).unwrap();
+        *j.get_mut("a").unwrap() = 5.into();
+        assert!(j.get_mut("b").is_none());
+        assert!(j.at_mut("b").is_err());
+        *j.at_mut("a").unwrap() = 6.into();
+        assert_eq!(j["a"].get_as::<i32>().unwrap(), 6);
+        let mut l = crate::json::parse("[1, 2]").unwrap();
+        *l.index_mut_opt(1).unwrap() = 9.into();
+        assert!(l.index_mut_opt(2).is_none());
+        assert_eq!(l[1].get_as::<i64>().unwrap(), 9);
+    }
 
     #[test]
     fn conversions_keep_their_element_types() {
