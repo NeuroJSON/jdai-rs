@@ -109,16 +109,28 @@ fn clear_error() {
 }
 
 /// Run `f`, turning an `Err` into the thread's error and `failed` as the result — the
-/// C++ `guard`, where no exception may cross the boundary.
+/// C++ `guard`, where no exception may cross the boundary. A panic (a bug, or a
+/// stray index on input no test has met) is caught here too and reported the
+/// same way: unwinding out of an `extern "C"` function aborts the process, which
+/// would let one bad file end the program that called jdai.
 pub(crate) fn guard<T, F>(failed: T, f: F) -> T
 where
     F: FnOnce() -> Result<T, Error>,
 {
     clear_error();
-    match f() {
-        Ok(v) => v,
-        Err(e) => {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
             set_error(&e.to_string());
+            failed
+        }
+        Err(p) => {
+            let what = p
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            set_error(&format!("jdai: internal error: {what}"));
             failed
         }
     }
@@ -1423,6 +1435,19 @@ pub static JData: jdai_api = jdai_api {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panic inside a call is an error return with a message, not an abort of
+    /// the calling program.
+    #[test]
+    fn a_panic_is_an_error_not_an_abort() {
+        let r = guard(-1, || -> Result<i32, Error> { panic!("a bug") });
+        assert_eq!(r, -1);
+        let msg = unsafe { CStr::from_ptr(jdai_last_error()) }
+            .to_str()
+            .unwrap();
+        assert!(msg.contains("internal error: a bug"), "{msg}");
+        assert_eq!(guard(-1, || Ok(7)), 7);
+    }
 
     /// A string pointer stays valid after later calls, as the C++ one (a pointer
     /// into the value) does: printf("%s %s", as_string(a), as_string(b)) prints
