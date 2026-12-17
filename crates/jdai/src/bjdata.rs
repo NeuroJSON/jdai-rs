@@ -904,7 +904,21 @@ impl Reader<'_> {
         Ok(())
     }
 
+    /// A schema, nested schemas counting toward the depth limit as the values
+    /// do (a schema nested without bound would otherwise exhaust the stack).
     fn schema(&mut self) -> Result<Vec<Field>> {
+        self.depth += 1;
+
+        if self.depth > self.o.max_depth {
+            return Err(self.bad("the schema is nested too deeply"));
+        }
+
+        let r = crate::stack::guard_deep(self.depth, || self.schema_here());
+        self.depth -= 1;
+        r
+    }
+
+    fn schema_here(&mut self) -> Result<Vec<Field>> {
         if self.next()? != b'{' {
             return Err(self.bad("a structure-of-arrays without a schema"));
         }
@@ -1578,4 +1592,25 @@ pub fn parse_scanned(p: &[u8], o: &ReadOptions, table: &mut MmapTable) -> Result
 pub fn skip(p: &[u8], o: &ReadOptions) -> Result<usize> {
     let (_, at) = parse_at(p, o)?;
     Ok(at)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_schema_nested_without_bound_is_an_error_not_a_stack_overflow() {
+        // [${ U1a { U1a { ... }}} #U1, nested far past the depth limit: the
+        // schema readers recursed with no limit at all
+        let n = 200_000;
+        let mut d = b"[$".to_vec();
+        for _ in 0..n {
+            d.extend_from_slice(b"{U\x01a");
+        }
+        d.push(b'U');
+        d.extend(std::iter::repeat_n(b'}', n));
+        d.extend_from_slice(b"#U\x01\x01");
+        let e = parse(&d, &ReadOptions::default()).unwrap_err();
+        assert!(e.to_string().contains("nested too deeply"), "{e}");
+    }
 }
