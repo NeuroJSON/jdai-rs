@@ -5,6 +5,11 @@ on:
   pull_request:
   workflow_dispatch:
 
+# the jobs only read the repository: the token gets no write access, whatever
+# the repository's default; the actions are pinned to commits (tags can move)
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -17,8 +22,10 @@ jobs:
     name: format (cargo fmt)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt
       # `make pretty` must be a no-op: the sources are already formatted
@@ -38,16 +45,18 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15, windows-2022]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
       # --all-targets builds jdai-python, whose pyo3 0.22 takes Python up to
       # 3.13: pin it, as the runners' own Python moves on (macos-15 has 3.15)
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: test
@@ -57,14 +66,16 @@ jobs:
     name: python (the jdai module and its suite)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - name: Python packages
         run: python -m pip install numpy pytest
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # the same suite jdi's bindings are checked with, run against this module
       - name: Run tests/python/test_jdai.py
         run: sh tests/python/run_py_tests.sh
@@ -73,18 +84,21 @@ jobs:
     name: C API (test_dlpack + Fortran binding against the static library) and the examples
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      # the C++ jdai repository, for its Fortran binding test (public)
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
+      # the C++ jdai repository, for its Fortran binding test (public)
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
           repository: NeuroJSON/jdai
           path: jdi
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: liblzma and gfortran
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq liblzma-dev gfortran
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # the repr(C) structs and the exported symbols, seen by a real C compiler;
       # then C++'s Fortran binding test against the release static library
       - name: Run the C interface tests
@@ -92,7 +106,7 @@ jobs:
         env:
           JDI: ${{ github.workspace }}/jdi
       # examples/ in Rust, C, Python and Fortran, as a user would run them
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - name: numpy, for the Python examples
@@ -107,27 +121,31 @@ jobs:
     name: matlab (test_jdai.m's nine modes and the UBJSON cross-check, in Octave)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      # the C++ jdai repository, for test_jdai.m and its reference data (public)
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
+      # the C++ jdai repository, for test_jdai.m and its reference data (public)
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
           repository: NeuroJSON/jdai
           path: jdi
       # jsonlab, the .m reference the MEX is compared against (public; its
       # readers and writers carry the Backend/jdai hooks — loadbj.m dispatches
       # to jdai.loadbj when the MEX is on the path)
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           repository: NeuroJSON/jsonlab
           path: jsonlab
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       # Octave and mkoctfile, plus the libraries the MEX links (liblzma)
       - name: Octave
         # (mkoctfile is in octave-dev on Ubuntu 24.04; liboctave-dev is gone)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq octave octave-dev liblzma-dev
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # make matlab builds the MEX with mkoctfile; make matlab-test runs
       # test_jdai.m's nine modes and the UBJSON cross-check (ubjson_check.sh:
       # the reference JSON files as UBJSON, read back with jdai_mex and with
@@ -140,11 +158,13 @@ jobs:
     name: wasm32 build (jdai without xz)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # the module browsers and Node.js use: liblzma's C cannot build for wasm,
       # so this is the no-xz configuration the C++ build's JDAI_NO_LZMA selects
       - name: Build jdai-wasm for wasm32-unknown-unknown
