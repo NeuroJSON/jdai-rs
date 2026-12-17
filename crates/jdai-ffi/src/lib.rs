@@ -32,10 +32,12 @@ use jdai::json::{self, JsonReadOptions, JsonWriteOptions};
 use jdai::value::{Kind, NdArray, Order, Value};
 use jdai_codecs::zmat;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::ptr;
 use std::slice;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// An jdai value. Opaque to C: a `jdai_value*` is a heap-allocated [`Value`], which
 /// C never looks inside, only passes back.
@@ -46,12 +48,54 @@ pub struct jdai_value {
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("").unwrap());
-    /// A growable NUL-terminated buffer [`jdai_get_string`] hands out a pointer into,
-    /// so the pointer needs no freeing and nothing leaks: it stays valid until the
-    /// next [`jdai_get_string`] on this thread (the C++ hands back a pointer into the
-    /// value, valid until the value changes; a Rust `str` is not NUL-terminated, so a
-    /// copy in this buffer is the closest sound equivalent).
-    static STR_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The NUL-terminated copies [`jdai_get_string`] and [`jdai_object_key`] hand out,
+/// one per string allocation (a value's `Arc<[u8]>`), keyed by its address.
+///
+/// The C++ hands back a pointer into the value's `std::string`, valid as long as
+/// the value; a Rust string is not NUL-terminated, so the copy lives here instead,
+/// with a `Weak` to its string. The `Weak` keeps the allocation's address from being
+/// reused while the entry exists, so a pointer stays valid, and the same, for as
+/// long as the string lives, and two strings never share an entry. Entries whose
+/// string is gone are swept when the table has doubled since the last sweep, so
+/// the table holds at most about twice the strings C still reaches.
+struct CStrings {
+    map: HashMap<usize, CStringEntry>,
+    sweep_at: usize,
+}
+
+/// A string's `Weak` and its NUL-terminated copy.
+type CStringEntry = (Weak<[u8]>, Box<[u8]>);
+
+static C_STRINGS: OnceLock<Mutex<CStrings>> = OnceLock::new();
+
+/// A NUL-terminated copy of `s`, valid as long as `s`'s allocation lives.
+fn c_string_of(s: &Arc<[u8]>) -> *const c_char {
+    let table = C_STRINGS.get_or_init(|| {
+        Mutex::new(CStrings {
+            map: HashMap::new(),
+            sweep_at: 64,
+        })
+    });
+    let mut t = table.lock().unwrap_or_else(|e| e.into_inner());
+    let addr = s.as_ptr() as usize;
+    if let Some((_, copy)) = t.map.get(&addr) {
+        // the Weak keeps the address unique to this allocation, and its bytes
+        // never change (an Arc<[u8]> is immutable)
+        return copy.as_ptr() as *const c_char;
+    }
+    if t.map.len() >= t.sweep_at {
+        t.map.retain(|_, (w, _)| w.strong_count() > 0);
+        t.sweep_at = (2 * t.map.len()).max(64);
+    }
+    let mut copy = Vec::with_capacity(s.len() + 1);
+    copy.extend_from_slice(s);
+    copy.push(0);
+    let copy = copy.into_boxed_slice();
+    let p = copy.as_ptr() as *const c_char;
+    t.map.insert(addr, (Arc::downgrade(s), copy));
+    p
 }
 
 pub(crate) fn set_error(msg: &str) {
@@ -587,31 +631,20 @@ pub extern "C" fn jdai_number_dtype(v: *const jdai_value) -> c_int {
 }
 
 /// A string's (or a big number's) UTF-8 bytes, NUL-terminated; its length in `*len`
-/// when not null. The pointer is into a copy owned by this call — actually a leaked
-/// NUL-terminated copy the caller must not free (it lives until the next call); to
-/// keep it, copy it.
+/// when not null. The pointer is valid as long as the string's value (as the C++
+/// one, a pointer into the value); the caller must not free it.
 #[no_mangle]
 pub unsafe extern "C" fn jdai_get_string(v: *const jdai_value, len: *mut usize) -> *const c_char {
     guard(ptr::null(), || match borrow(v) {
         Some(v) => {
-            let bytes: &[u8] = match v {
-                Value::String(s) => &s[..],
-                Value::BigNum(b) => b,
+            let s = match v {
+                Value::String(s) | Value::BigNum(s) => s,
                 _ => return Err(Error::bad("jdai_get_string: not a string")),
             };
-            STR_BUF.with(|buf| {
-                let mut b = buf.borrow_mut();
-                b.clear();
-                b.extend_from_slice(bytes);
-                b.push(0);
-                if !len.is_null() {
-                    *len = bytes.len();
-                }
-                // SAFETY: the buffer outlives this closure's borrow (it lives in the
-                // thread-local), and no other code mutates it between here and the
-                // caller's next jdai_get_string call.
-                Ok(b.as_ptr() as *const c_char)
-            })
+            if !len.is_null() {
+                *len = s.len();
+            }
+            Ok(c_string_of(s))
         }
         None => Err(Error::bad("no value")),
     })
@@ -636,7 +669,7 @@ pub extern "C" fn jdai_array_get(v: *const jdai_value, i: usize) -> *const jdai_
     })
 }
 
-/// The i-th member's key (borrowed, NUL-terminated into the thread-local buffer);
+/// The i-th member's key (borrowed, NUL-terminated, valid as long as the key);
 /// `NULL` when out of range. The length in `*len` when not null.
 #[no_mangle]
 pub unsafe extern "C" fn jdai_object_key(
@@ -647,17 +680,11 @@ pub unsafe extern "C" fn jdai_object_key(
     guard(ptr::null(), || match borrow(v) {
         Some(v) => match v {
             Value::Object(o) if i < o.len() => {
-                let key = o[i].0.as_bytes();
-                STR_BUF.with(|buf| {
-                    let mut b = buf.borrow_mut();
-                    b.clear();
-                    b.extend_from_slice(key);
-                    b.push(0);
-                    if !len.is_null() {
-                        *len = key.len();
-                    }
-                    Ok(b.as_ptr() as *const c_char)
-                })
+                let key = o[i].0.shared();
+                if !len.is_null() {
+                    *len = key.len();
+                }
+                Ok(c_string_of(key))
             }
             Value::Object(_) => Err(Error::bad("object index out of range")),
             _ => Err(Error::bad("jdai_object_key: not an object")),
@@ -1396,6 +1423,49 @@ pub static JData: jdai_api = jdai_api {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A string pointer stays valid after later calls, as the C++ one (a pointer
+    /// into the value) does: printf("%s %s", as_string(a), as_string(b)) prints
+    /// both. Keys too.
+    #[test]
+    fn string_pointers_outlive_later_calls() {
+        let doc = unsafe { jdai_parse(c"{\"name\": \"scan\", \"id\": \"s01\"}".as_ptr()) };
+        assert!(!doc.is_null());
+        unsafe {
+            let a = jdai_get_string(jdai_get(doc, c"name".as_ptr()), ptr::null_mut());
+            let b = jdai_get_string(jdai_get(doc, c"id".as_ptr()), ptr::null_mut());
+            let k0 = jdai_object_key(doc, 0, ptr::null_mut());
+            let k1 = jdai_object_key(doc, 1, ptr::null_mut());
+            assert_eq!(CStr::from_ptr(a).to_bytes(), b"scan");
+            assert_eq!(CStr::from_ptr(b).to_bytes(), b"s01");
+            assert_eq!(CStr::from_ptr(k0).to_bytes(), b"name");
+            assert_eq!(CStr::from_ptr(k1).to_bytes(), b"id");
+            // asking again gives the same pointer
+            let again = jdai_get_string(jdai_get(doc, c"name".as_ptr()), ptr::null_mut());
+            assert_eq!(again, a);
+        }
+        jdai_free(doc);
+    }
+
+    /// Strings of released values leave the table: freeing many documents does
+    /// not grow it without bound.
+    #[test]
+    fn released_strings_are_swept() {
+        for i in 0..2000 {
+            let text = CString::new(format!("{{\"s\": \"value {i}\"}}")).unwrap();
+            let doc = unsafe { jdai_parse(text.as_ptr()) };
+            unsafe {
+                let p = jdai_get_string(jdai_get(doc, c"s".as_ptr()), ptr::null_mut());
+                assert_eq!(
+                    CStr::from_ptr(p).to_bytes(),
+                    format!("value {i}").as_bytes()
+                );
+            }
+            jdai_free(doc);
+        }
+        let t = C_STRINGS.get().unwrap().lock().unwrap();
+        assert!(t.map.len() < 1000, "{} entries left", t.map.len());
+    }
 
     /// A complex array made through the C ABI keeps every element: the bytes
     /// copied are numel x 2 x the element size, not half of them.

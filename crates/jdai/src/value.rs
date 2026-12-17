@@ -806,6 +806,12 @@ impl Key {
     pub fn to_str_lossy(&self) -> std::borrow::Cow<'_, str> {
         String::from_utf8_lossy(&self.0)
     }
+
+    /// The shared allocation holding the key's bytes (the C interface keeps
+    /// a NUL-terminated copy per allocation, as long as the key lives).
+    pub fn shared(&self) -> &Arc<[u8]> {
+        &self.0
+    }
 }
 
 impl From<&str> for Key {
