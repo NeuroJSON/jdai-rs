@@ -1,5 +1,7 @@
 // Copyright (c) 2026 Qianqian Fang. All rights reserved.
 // Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
+// Ported from LZ4 1.10.0, Copyright (c) 2011-2020, Yann Collet, under the BSD 2-Clause License;
+// see LICENSE-LZ4 in this folder.
 
 //! The LZ4 high-compression coder: `LZ4_compress_HC` from the bundled
 //! LZ4 1.10.0, ported for the fresh-state, no-dictionary, full-bound-output

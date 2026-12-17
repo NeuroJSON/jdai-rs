@@ -524,5 +524,5 @@ Each function's docstring (`help(jdai.save)`) lists its options.
 ## License
 
 jdai-rs is dual-licensed under the BSD 3-Clause License or the GNU General Public License version
-3 or later, at your choice. The module is built with PyO3 and rust-numpy (MIT or Apache 2.0); see
+3 or later, at your choice. The module is built with PyO3 (MIT or Apache 2.0) and rust-numpy (BSD 2-Clause); see
 the [main README](../../README.md#acknowledgement) for the libraries jdai-rs uses.

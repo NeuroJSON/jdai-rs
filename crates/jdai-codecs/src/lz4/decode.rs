@@ -1,5 +1,7 @@
 // Copyright (c) 2026 Qianqian Fang. All rights reserved.
 // Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
+// Ported from LZ4 1.10.0, Copyright (c) 2011-2020, Yann Collet, under the BSD 2-Clause License;
+// see LICENSE-LZ4 in this folder.
 
 //! The LZ4 decoder: `LZ4_decompress_safe` from the bundled LZ4 1.10.0, ported
 //! for the `decode_full_block`, `noDict` instantiation jdai uses. jdai grows
