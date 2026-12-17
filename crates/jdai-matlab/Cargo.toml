@@ -14,7 +14,7 @@ name = "jdai_matlab"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-jdai = { path = "../jdai", version = "0.1.0" }
-jdai-codecs = { path = "../jdai-codecs", version = "0.1.0" }
+jdai = { path = "../jdai", version = "0.2.0" }
+jdai-codecs = { path = "../jdai-codecs", version = "0.2.0" }
 [lints]
 workspace = true

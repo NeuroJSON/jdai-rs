@@ -12,7 +12,7 @@ name = "jdai"
 crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
-jdai = { path = "../jdai", version = "0.1.0" }
+jdai = { path = "../jdai", version = "0.2.0" }
 jdai-codecs = { workspace = true }
 jdai-mmap = { workspace = true }
 libc = "0.2"
