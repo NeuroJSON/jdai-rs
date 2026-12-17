@@ -20,13 +20,17 @@
 # RUSTUP_HOME and CARGO_HOME in the environment and put its bin on PATH.
 
 SYSTEM_HAS_FMT := $(shell cargo fmt --version >/dev/null 2>&1 && echo yes)
-TOOLCHAIN_HOME ?= /drives/bixi1/users/fangq/scratchpad/claude-6000/jdai-rs-scratch
+# A machine's own setting (TOOLCHAIN_HOME = /path) goes in local.mk, which git
+# ignores, so the repository carries no machine's paths.
+-include local.mk
+TOOLCHAIN_HOME ?=
+export TOOLCHAIN_HOME
 # the Node the wasm-e2e target runs its test with (the module's glue needs >= 14)
 NODE ?= node
 export NODE
 
 ifneq ($(SYSTEM_HAS_FMT),yes)
-  ifneq ($(wildcard $(TOOLCHAIN_HOME)/cargo-home/bin/cargo),)
+  ifneq ($(and $(TOOLCHAIN_HOME),$(wildcard $(TOOLCHAIN_HOME)/cargo-home/bin/cargo)),)
     export RUSTUP_HOME := $(TOOLCHAIN_HOME)/rustup
     export CARGO_HOME := $(TOOLCHAIN_HOME)/cargo-home
     export PATH := $(TOOLCHAIN_HOME)/cargo-home/bin:$(PATH)

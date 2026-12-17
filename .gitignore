@@ -10,3 +10,5 @@ third_party/lzma-sdk-rs/Cargo.lock
 crates/jdai-wasm/dist/
 # the MEX files make_jdai builds (Octave .mex, MATLAB .mexa64/.mexw64/.mexmaci64)
 crates/jdai-matlab/matlab/jdai_mex.mex*
+# a machine's own make settings (TOOLCHAIN_HOME), kept out of the repository
+local.mk

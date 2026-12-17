@@ -26,8 +26,9 @@ root=$(cd "$here/../../../.." && pwd)
 # the toolchain, as the Makefile resolves it: the system cargo when it can fmt,
 # else the workspace toolchain under TOOLCHAIN_HOME
 if ! cargo fmt --version >/dev/null 2>&1; then
-    TOOLCHAIN_HOME=${TOOLCHAIN_HOME:-/drives/bixi1/users/fangq/scratchpad/claude-6000/jdai-rs-scratch}
-    if [ -f "$TOOLCHAIN_HOME/cargo-home/bin/cargo" ]; then
+    # TOOLCHAIN_HOME from the environment, else from the untracked local.mk
+    TOOLCHAIN_HOME=${TOOLCHAIN_HOME:-$(sed -n 's/^TOOLCHAIN_HOME *[?:]*= *//p' "$root/local.mk" 2>/dev/null)}
+    if [ -n "$TOOLCHAIN_HOME" ] && [ -f "$TOOLCHAIN_HOME/cargo-home/bin/cargo" ]; then
         RUSTUP_HOME="$TOOLCHAIN_HOME/rustup"
         CARGO_HOME="$TOOLCHAIN_HOME/cargo-home"
         PATH="$CARGO_HOME/bin:$PATH"
