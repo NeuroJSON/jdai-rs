@@ -308,23 +308,23 @@ pub fn load_region(
 /// when one no longer fits, the member is rewritten whole with the same layout.
 /// Returns whether the update was done in place. C++ `py_update_region`.
 #[pyfunction]
-#[pyo3(signature = (path, key, region, values, constants=false, repack_share=0.0))]
+#[pyo3(signature = (path, key, region, values, constants=false, repack=0.0))]
 pub fn update_region(
     path: &Bound<'_, PyAny>,
     key: &str,
     region: &Bound<'_, PyAny>,
     values: &Bound<'_, PyAny>,
     constants: bool,
-    repack_share: f64,
+    repack: f64,
     py: Python<'_>,
 ) -> PyResult<PyObject> {
     let inplace = update_region_once(path, key, region, values, constants, py)?;
     let done = inplace.extract::<bool>(py)?;
 
-    if !done && repack_share > 0.0 {
+    if !done && repack > 0.0 {
         let p = path_arg(path)?;
 
-        if jdai::api::moved_fraction(&p).map_err(jdai_err)? > repack_share {
+        if jdai::api::moved_fraction(&p).map_err(jdai_err)? > repack {
             jdai::api::repack(&p, "", 16).map_err(jdai_err)?;
         }
     }

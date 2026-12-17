@@ -1024,7 +1024,8 @@ def test_update_region_in_place(tmp_path):
 
 def test_update_region_rewrite_writes_only_the_region(tmp_path):
     """When a changed tile outgrows its slot, update_region rewrites the member whole with the
-    values in the region only (a block, or a scalar broadcast over it), not over the whole array"""
+    values in the region only (a block, or a scalar broadcast over it), not over the whole array;
+    and repack=share (as the C++ binding names it) then repacks the file"""
     g = np.meshgrid(*[np.linspace(0, 3, n) for n in (48, 48, 48)], indexing="ij")
     noise = np.random.default_rng(2).standard_normal((16, 16, 16)).astype(np.float32) * 1e3
     for ch in ({"shape": [16, 16, 16]}, {"shape": [16, 16, 16], "index": True, "constants": True}):
@@ -1042,6 +1043,13 @@ def test_update_region_rewrite_writes_only_the_region(tmp_path):
                 jdai.update_region(f, "img", b, value)
             same(a, jdai.load(f)["img"])
             assert jdai.load(f)["note"] == "x"
+    a = (np.sin(g[0]) * np.cos(g[1]) * 100).astype(np.float32)
+    a[:16, :16, :16] = 0
+    f = str(tmp_path / "r.pmat")
+    jdai.save({"img": a}, f, compression="zstd", shuffle=-1, compress_min=0,
+              chunks={"shape": [16, 16, 16]})
+    assert not jdai.update_region(f, "img", (slice(0, 16),) * 3, noise, repack=1e-6)
+    assert jdai.moved_fraction(f) == 0  # moved, then repacked
 
 
 def test_repack(tmp_path):
