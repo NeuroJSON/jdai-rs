@@ -337,6 +337,8 @@ impl Parser<'_> {
             }
             k += 1;
         }
+        // a backslash ending a double-quoted scalar's line steps past `e`
+        let mut k = k.min(e);
         while k > b && (self.s[k - 1] == b' ' || self.s[k - 1] == b'\t') {
             k -= 1;
         }
@@ -2501,6 +2503,13 @@ mod tests {
         assert_eq!(s_of(&w, "a"), "text\n  more\n\nnext\n");
         assert_eq!(s_of(&w, "b"), "x\n  \ny\n");
         assert_eq!(s_of(&w, "c"), "k\n");
+    }
+
+    #[test]
+    fn a_backslash_ending_a_quoted_line_is_not_read_past_the_end() {
+        for t in ["{\"v\":\"h\\", "a: \"x\\", "- \"\\\n- 1\n", "\"\\"] {
+            let _ = parse(t, &JsonReadOptions::default()); // an error or a value, never a panic
+        }
     }
 
     #[test]
