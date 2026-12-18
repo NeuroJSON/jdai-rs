@@ -165,6 +165,14 @@ pub(crate) fn number_node(n: &jdai::value::Number, a: &mut Arena) -> i32 {
 /// is written into the arena — one pass straight into the final buffer the shim copies
 /// from, with no intermediate array and no per-element accessor calls.
 pub(crate) fn ndarray_node(nd: &NdArray, a: &mut Arena) -> i32 {
+    // half is read as single (class_of): widened first, as the node's data must be
+    // 4-byte floats (its 2-byte elements were copied as they were, read back as junk)
+    if nd.dtype == DType::Half {
+        if let Ok(w) = jdai::ndops::cast(nd, DType::Single) {
+            return ndarray_node(&w, a);
+        }
+    }
+
     // a 1-D typed array reads as a row (loadbj's typecast)
     let dims: Vec<u32> = if nd.dims.len() == 1 {
         vec![1, nd.dims[0] as u32]
