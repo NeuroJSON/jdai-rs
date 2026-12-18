@@ -1657,4 +1657,45 @@ mod tests {
             assert!(rd(bad).is_err(), "{bad:?}");
         }
     }
+
+    #[test]
+    fn structure_of_arrays_layouts() {
+        let o = ReadOptions::default();
+        let col = ReadOptions {
+            soa_columns: true,
+            soa_marker: true,
+            ..ReadOptions::default()
+        };
+        let ub = ReadOptions {
+            ubjson: true,
+            ..ReadOptions::default()
+        };
+        // a column-major 2 x 3 count: record (i, j) is stored at i + 2 j
+        let mut b = b"[${U\x01aU}#[[U\x02U\x03]]".to_vec();
+        b.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
+        let v = parse(&b, &o).unwrap();
+        let row: Vec<f64> = (0..3)
+            .map(|j| {
+                let r = v.at_index(0).unwrap().at_index(j).unwrap();
+                r.get("a").unwrap().as_double().unwrap()
+            })
+            .collect();
+        assert_eq!(row, vec![1.0, 3.0, 5.0]);
+        // the same as columns, with a pair per record: a 2 x 3 x 2 column-major array
+        let mut b = b"[${U\x01a[UU]}#[[U\x02U\x03]]".to_vec();
+        b.extend_from_slice(&(1..=12).collect::<Vec<u8>>());
+        let v = parse(&b, &col).unwrap();
+        let a = v.get("a").unwrap().as_ndarray().unwrap();
+        assert_eq!(a.dims, vec![2, 3, 2]);
+        assert_eq!(a.order, Order::ColMajor);
+        assert_eq!(a.numel(), 12);
+        // a zero extent: the outer dimension holds empty lists
+        let v = parse(b"[${U\x01aU}#[U\x02U\x00]", &o).unwrap();
+        assert_eq!(v.size(), 2);
+        assert_eq!(v.at_index(1).unwrap().size(), 0);
+        // UBJSON has no structure-of-arrays
+        assert!(parse(b"[${U\x01aI}#U\x01\x01\x02", &ub).is_err());
+        // a schema whose records take no bytes
+        assert!(parse(b"[${U\x01aZ}#U\x02", &o).is_err());
+    }
 }
