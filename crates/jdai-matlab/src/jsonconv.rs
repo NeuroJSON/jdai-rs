@@ -126,7 +126,8 @@ pub(crate) fn text_node(s: &[u8], a: &mut Arena, m: &Mode) -> i32 {
 }
 
 fn text_json(s: &[u8], a: &mut Arena, m: &Mode) -> i32 {
-    if m.octave {
+    // Octave keeps the bytes; '' is 0 x 0 in MATLAB as well (no code points made 1 x 0)
+    if m.octave || s.is_empty() {
         return a.chars(s);
     }
 
