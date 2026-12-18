@@ -182,6 +182,13 @@ pub(crate) fn decode_block(src: &[u8], dst: &mut [u8]) -> Option<usize> {
     // of output remain.
     if oend >= 64 {
         loop {
+            // The loop's stripe copies need 64 bytes of room. The C original keeps that by
+            // leaving for the safe loop (goto safe_match_copy / safe_literal_copy) when a
+            // sequence comes near the end; here such a sequence finishes in its safe copy and
+            // the safe loop takes over at the next one.
+            if op + 64 > oend || ip >= iend {
+                break;
+            }
             let token = src[ip];
             ip += 1;
             let mut length = (token >> 4) as usize; // literal length
@@ -483,4 +490,27 @@ fn safe_match_copy(
     }
     copy_match_inplace(dst, op, match_at, length, offset);
     Some((ip, cpy))
+}
+
+#[cfg(test)]
+mod fast_loop_tests {
+    use super::decode_block;
+
+    #[test]
+    fn a_sequence_ending_near_the_output_end_leaves_the_fast_loop() {
+        // a 1-byte literal and a 89-byte match end 10 bytes before the end of a 100-byte
+        // output (the match's safe copy); then 14 literals, whose 16-byte stripe copy in the
+        // fast loop went past the output (a panic) instead of being refused
+        let mut src = vec![0x1F, b'a', 0x01, 0x00, 70, 0xE0];
+        src.extend_from_slice(&[b'b'; 14]);
+        src.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        let mut dst = vec![0u8; 100];
+        assert_eq!(decode_block(&src, &mut dst), None);
+        // the same block with room for the literals decodes
+        let mut src = vec![0x1F, b'a', 0x01, 0x00, 70, 0xA0];
+        src.extend_from_slice(&[b'b'; 10]);
+        let mut dst = vec![0u8; 100];
+        assert_eq!(decode_block(&src, &mut dst), Some(100));
+        assert!(dst[..90].iter().all(|&c| c == b'a') && dst[90..].iter().all(|&c| c == b'b'));
+    }
 }
