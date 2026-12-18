@@ -430,3 +430,51 @@ fn decompressors_never_panic() {
         );
     }
 }
+
+#[test]
+fn lz4_blocks_never_panic() {
+    // raw blocks, valid ones mutated and random ones, into outputs of every size from 0 up
+    // (the decoder's fast and safe loops and its shortcut switch on the output's room)
+    use jdai_codecs::{lz4_compress, lz4_decompress, lz4_decompress_into};
+    let runs = env_u64("JDAI_FUZZ_RUNS", 4000);
+    let mut r = Rng(env_u64("JDAI_FUZZ_SEED", 0x5DEE_CE66_D1CE_4E5B) | 1);
+    let blocks: Vec<Vec<u8>> = [7usize, 40, 100, 300, 5000]
+        .iter()
+        .map(|&n| {
+            let text: Vec<u8> = (0..n).map(|k| b"abcab cabbage "[k % 14]).collect();
+            lz4_compress(&text, 0).unwrap()
+        })
+        .collect();
+    record_panics();
+    let mut failed: Option<(String, Vec<u8>)> = None;
+
+    for _ in 0..runs {
+        let d = if r.below(4) == 0 {
+            (0..r.below(80)).map(|_| r.next() as u8).collect()
+        } else {
+            let i = r.below(blocks.len());
+            mutate(&mut r, &blocks[i])
+        };
+        let size = [r.below(40), r.below(400), r.below(8000)][r.below(3)];
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let _ = lz4_decompress(&d, size, 0);
+            let mut dst = vec![0u8; size];
+            let _ = lz4_decompress_into(&d, &mut dst, size);
+        }));
+        if res.is_err() {
+            let msg = FIRST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            failed = Some((format!("size {size}: {msg}"), d));
+            break;
+        }
+    }
+
+    if let Some((what, d)) = failed {
+        let report = format!(
+            "a panic decoding an lz4 block, {what}\ninput ({} bytes): {}",
+            d.len(),
+            hex(&d)
+        );
+        eprintln!("{report}");
+        panic!("{report}");
+    }
+}
