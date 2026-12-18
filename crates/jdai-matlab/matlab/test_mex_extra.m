@@ -34,7 +34,11 @@ function nbad = test_mex_extra(jsonlabdir)
              {'MessagePack', 1}, {'UBJSON', 1}, {'Debug', 1}, {'JSONP', 'cb'}, {'Indent', 4}, ...
              {'Compression', 'labelac'}, {'Compression', 'slabelac'}, {'PreEncode', 0}, ...
              {'Compression', 'zlib', 'CompressArraySize', 0}, {'FloatFormat', '%.3e'}, ...
-             {'FloatFormat', '%E'}, {'FloatFormat', '%g'}, {'FlowStyle', 1}, {'IntFormat', '%5d'}};
+             {'FloatFormat', '%E'}, {'FloatFormat', '%g'}, {'FlowStyle', 1}, {'IntFormat', '%5d'}, ...
+             {'FloatFormat', '%+.4f'}, {'FloatFormat', '% .3f'}, {'FloatFormat', '%-12.3f'}, ...
+             {'FloatFormat', '%012.4f'}, {'FloatFormat', '%10.2e'}, {'IntFormat', '%+d'}, {'IntFormat', '%-6d'}, ...
+             {'IntFormat', '%06d'}, {'FloatFormat', '%.3f%%'}, {'FloatFormat', 'x%gy'}, {'FloatFormat', '%d'}, ...
+             {'FloatFormat', 'abc'}, {'FloatFormat', '%g %g'}, {'Compression', {'zlib', 'lz4'}}};
 
     for s = 1:numel(savers)
         for k = 1:numel(names)
@@ -42,6 +46,29 @@ function nbad = test_mex_extra(jsonlabdir)
                 [st, msg] = compare_save(savers{s}, names{k}, v.(names{k}), opts{o});
                 [nsame, nskip, nbad] = tally(st, msg, nsame, nskip, nbad);
             end
+        end
+    end
+
+    % ---- annotations PackedArray writes as they are, not as typed arrays: an unknown
+    % _ArrayType_, an _ArraySize_ that does not match the data
+    annots = {struct('x0x5F_ArrayType_', 'quux', 'x0x5F_ArraySize_', [1 3], 'x0x5F_ArrayData_', [1 2 3]), ...
+              struct('x0x5F_ArrayType_', 'double', 'x0x5F_ArraySize_', [3 3], 'x0x5F_ArrayData_', [1 2 3]), ...
+              struct('x0x5F_ArrayType_', 'double', 'x0x5F_ArraySize_', 'ab', 'x0x5F_ArrayData_', [1 2 3])};
+
+    for t = 1:numel(annots)
+        a = [];
+        b = [];
+        try
+            a = savemsgpack('', annots{t}, 'PackedArray', 1, 'Backend', 'mex');
+        catch
+        end
+        try
+            b = savemsgpack('', annots{t}, 'PackedArray', 1, 'Backend', 'm');
+        catch
+        end
+        [nsame, nbad] = deal(nsame + isequal(a, b), nbad + ~isequal(a, b));
+        if ~isequal(a, b)
+            fprintf('test_mex_extra: savemsgpack PackedArray annotation %d: %d vs %d bytes\n', t, numel(a), numel(b));
         end
     end
 
@@ -74,7 +101,15 @@ function nbad = test_mex_extra(jsonlabdir)
              '{"_ArrayType_":"double","_ArraySize_":[2,2],"_ArrayIsSparse_":true,"_ArrayIsComplex_":true,"_ArrayData_":[[1,1],[1,2],[1,2],[3,4]]}', ...
              '{"_ArrayType_":"logical","_ArraySize_":[2,2],"_ArrayIsSparse_":true,"_ArrayData_":[[1,1],[1,1],[1,1]]}', ...
              '[[1,2],[3,4],[5,6]]', '[[[1,2],[3,4]],[[5,6],[7,8]]]', '[{"a":1},{"a":2,"b":3}]', '[1,"a",[2,3],{"b":4}]', ...
-             '[[1.5,2],[true,false]]', '{"c":["ab","cd"]}', '[[],[]]', '{"x":[[1,2,3]]}'};
+             '[[1.5,2],[true,false]]', '{"c":["ab","cd"]}', '[[],[]]', '{"x":[[1,2,3]]}', ...
+             '[9223372036854775807,1]', '[18446744073709551615,2]', '[18446744073709551615,-1]', ...
+             '[9007199254740993,1.5]', '[9007199254740993,true]', '[9007199254740993,"a"]', ...
+             '[[1,2],9007199254740993]', '[[9007199254740993,1],[2,3]]', '{"a":[9007199254740993,-2]}', ...
+             '[123456789012345678901234567890,1]', '123456789012345678901234567890', ...
+             '[{"a":9007199254740993},{"a":1}]', '[{"a":[1,2]},{"a":[3,4]}]', '[{"a":1},{"b":2}]', ...
+             '[[{"a":1},{"a":2}],[{"a":3},{"a":4}]]', '[{"a":"x"},{"a":"yz"}]', '[{"a":{"b":1}},{"a":{"b":2}}]', ...
+             '[["a","b"],["c","d"]]', '[[true,false],[false,true]]', '[[1,2],["a","b"]]', '[[[1],[2]],[[3],[4]]]', ...
+             '[{},{}]', '[[],{}]', '[null,1]', '[NaN,1]', '["_NaN_",1]', '[1,[2,[3]]]'};
 
     for t = 1:numel(texts)
         for o = 1:numel(lopts)
@@ -231,6 +266,18 @@ function v = values()
     v.empties = {[], {}, '', struct([]), zeros(0, 3)};
     v.structchars = struct('s', {['ab'; 'cd'], 'x'});
     v.int64mat = int64([1 -2; 3 4]);
+    v.ctrl = char([8 12 9 10 13 1 34 92 97]);
+    v.ndchar = reshape('abcdefgh', 2, 2, 2);
+    v.ndcell = reshape(num2cell(1:8), 2, 2, 2);
+    v.nofields = struct();
+    v.nofields2 = repmat(struct(), 1, 2);
+    v.emptystructs = struct('a', {});
+    v.cplxint = complex(int8([1 2]), int8([3 -4]));
+    v.extremes = struct('i64', int64([-9223372036854775807 - 1, 9223372036854775807]), ...
+                        'u64', uint64([0 18446744073709551615]), 'i32', int32([-5 70000]), ...
+                        'sm', single([1.5 2; 3 4]), 'u16m', uint16([1 2; 3 4]));
+    v.annot = struct('x0x5F_ArrayType_', 'int16', 'x0x5F_ArraySize_', [1 3], 'x0x5F_ArrayData_', [1 2 3]);
+    v.annotlogic = struct('x0x5F_ArrayType_', 'logical', 'x0x5F_ArraySize_', [2 1], 'x0x5F_ArrayData_', [1 0]);
     for k = 1:20
         v.manyfields.(sprintf('f%02d', k)) = k;
     end
@@ -332,6 +379,8 @@ function s = describe(opt)
         val = opt{k + 1};
         if isnumeric(val)
             val = num2str(val);
+        elseif iscell(val)
+            val = ['{' strjoin(val, ',') '}'];
         end
         s = [s opt{k} '=' val ' '];
     end
