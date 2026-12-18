@@ -264,8 +264,7 @@ fn object_member(v: &mut Value, j: usize) -> &mut Value {
     let Value::Object(o) = v else {
         unreachable!("walked an object")
     };
-    let o: &mut Vec<(Key, Value)> = std::sync::Arc::make_mut(o);
-    &mut o[j].1
+    std::sync::Arc::make_mut(o).value_at_mut(j)
 }
 
 /// The `j`-th item of an array value, mutably borrowed out of it.

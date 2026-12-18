@@ -889,6 +889,13 @@ impl PartialEq for Key {
 
 impl Eq for Key {}
 
+/// A key is looked up by its bytes (hashing agrees: both hash the bytes).
+impl std::borrow::Borrow<[u8]> for Key {
+    fn borrow(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// Hashing on the raw bytes, consistent with [`PartialEq`].
 impl std::hash::Hash for Key {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -953,6 +960,176 @@ impl std::fmt::Display for Key {
     }
 }
 
+/// The members of a [`Value::Object`], in insertion order.
+///
+/// It reads as the `Vec` of `(key, value)` pairs it holds. A lookup by name
+/// ([`Members::get`], [`Members::position`]) of an object of
+/// [`Members::INDEX_FROM`] members or more builds a hash index of the names on
+/// first use, so later lookups take constant time; [`Members::insert`] and
+/// [`Members::push`] keep the index, and any other change through the `Vec`
+/// drops it (to be rebuilt by the next lookup). With duplicate names, a lookup
+/// finds the first, as a scan would.
+#[derive(Default)]
+pub struct Members {
+    items: Vec<(Key, Value)>,
+    index: std::sync::OnceLock<std::collections::HashMap<Key, usize>>,
+}
+
+impl Members {
+    /// The size from which lookups use a hash index instead of a scan.
+    pub const INDEX_FROM: usize = 16;
+
+    /// No members.
+    pub fn new() -> Members {
+        Members::default()
+    }
+
+    /// No members, with room for `n`.
+    pub fn with_capacity(n: usize) -> Members {
+        Members {
+            items: Vec::with_capacity(n),
+            index: Default::default(),
+        }
+    }
+
+    /// The pairs as a `Vec`, taking them out.
+    pub fn into_vec(self) -> Vec<(Key, Value)> {
+        self.items
+    }
+
+    fn index(&self) -> &std::collections::HashMap<Key, usize> {
+        self.index.get_or_init(|| {
+            let mut m = std::collections::HashMap::with_capacity(self.items.len());
+            for (i, (k, _)) in self.items.iter().enumerate() {
+                m.entry(k.clone()).or_insert(i);
+            }
+            m
+        })
+    }
+
+    /// The position of the first member named `key`.
+    pub fn position(&self, key: &[u8]) -> Option<usize> {
+        if self.items.len() < Self::INDEX_FROM {
+            return self.items.iter().position(|(k, _)| k.as_bytes() == key);
+        }
+        self.index().get(key).copied()
+    }
+
+    /// The value of the first member named `key`.
+    pub fn get(&self, key: &[u8]) -> Option<&Value> {
+        self.position(key).map(|i| &self.items[i].1)
+    }
+
+    /// The value of the first member named `key`, to change.
+    pub fn get_mut(&mut self, key: &[u8]) -> Option<&mut Value> {
+        self.position(key).map(|i| &mut self.items[i].1)
+    }
+
+    /// The value of the `i`-th member, to change (the names, and so the
+    /// index, stay as they are).
+    pub fn value_at_mut(&mut self, i: usize) -> &mut Value {
+        &mut self.items[i].1
+    }
+
+    /// The values, to change in place (the index stays).
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Value> {
+        self.items.iter_mut().map(|(_, v)| v)
+    }
+
+    /// Appends a member (even if one of that name exists), keeping the index.
+    pub fn push(&mut self, kv: (Key, Value)) {
+        let i = self.items.len();
+        if let Some(m) = self.index.get_mut() {
+            m.entry(kv.0.clone()).or_insert(i);
+        }
+        self.items.push(kv);
+    }
+
+    /// Sets the value of the member named `key`, appending it when absent;
+    /// returns the value it replaced.
+    pub fn insert(&mut self, key: Key, v: Value) -> Option<Value> {
+        match self.position(key.as_bytes()) {
+            Some(i) => Some(std::mem::replace(&mut self.items[i].1, v)),
+            None => {
+                self.push((key, v));
+                None
+            }
+        }
+    }
+}
+
+impl Clone for Members {
+    fn clone(&self) -> Members {
+        Members {
+            items: self.items.clone(),
+            index: self.index.clone(),
+        }
+    }
+}
+
+impl std::ops::Deref for Members {
+    type Target = Vec<(Key, Value)>;
+    fn deref(&self) -> &Vec<(Key, Value)> {
+        &self.items
+    }
+}
+
+/// Changing the pairs through the `Vec` drops the index.
+impl std::ops::DerefMut for Members {
+    fn deref_mut(&mut self) -> &mut Vec<(Key, Value)> {
+        self.index.take();
+        &mut self.items
+    }
+}
+
+impl From<Vec<(Key, Value)>> for Members {
+    fn from(items: Vec<(Key, Value)>) -> Members {
+        Members {
+            items,
+            index: Default::default(),
+        }
+    }
+}
+
+impl FromIterator<(Key, Value)> for Members {
+    fn from_iter<I: IntoIterator<Item = (Key, Value)>>(it: I) -> Members {
+        Members::from(it.into_iter().collect::<Vec<_>>())
+    }
+}
+
+impl IntoIterator for Members {
+    type Item = (Key, Value);
+    type IntoIter = std::vec::IntoIter<(Key, Value)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Members {
+    type Item = &'a (Key, Value);
+    type IntoIter = std::slice::Iter<'a, (Key, Value)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
+impl PartialEq for Members {
+    fn eq(&self, o: &Members) -> bool {
+        self.items.len() == o.items.len()
+            && self
+                .items
+                .iter()
+                .zip(o.items.iter())
+                .all(|((ka, va), (kb, vb))| ka == kb && va == vb)
+    }
+}
+
+impl std::fmt::Debug for Members {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.items.fmt(f)
+    }
+}
+
 /// The payload of a [`Value::Array`]: the items, and whether the list is marked
 /// as **records** — a struct array's items, which writers may store as a
 /// structure-of-arrays even under [`WriteOptions::soa_records_only`](crate::bjwrite::WriteOptions)
@@ -1011,7 +1188,7 @@ pub enum Value {
     Array(Arc<Recs>),
     /// An object: members in insertion order. A member's name is a [`Key`], the
     /// key's bytes as they are (a non-UTF-8 key round-trips, as C++'s keeps it).
-    Object(Arc<Vec<(Key, Value)>>),
+    Object(Arc<Members>),
     /// A typed N-D array
     Nd(Arc<NdArray>),
     /// A BJData extension (`E`)
@@ -1046,7 +1223,7 @@ impl Value {
 
     /// An empty object.
     pub fn object() -> Value {
-        Value::Object(Arc::new(Vec::new()))
+        Value::Object(Arc::new(Members::new()))
     }
 
     /// An object of these members, in this order. The key may be anything that
@@ -1414,7 +1591,7 @@ impl Value {
     /// is not an object).
     pub fn get(&self, key: &str) -> Option<&Value> {
         match self {
-            Value::Object(o) => o.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            Value::Object(o) => o.get(key.as_bytes()),
             _ => None,
         }
     }
@@ -1423,7 +1600,7 @@ impl Value {
     /// [`Value::get`], for a name held as a [`Key`] (which need not be UTF-8).
     pub fn get_key(&self, key: &Key) -> Option<&Value> {
         match self {
-            Value::Object(o) => o.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            Value::Object(o) => o.get(key.as_bytes()),
             _ => None,
         }
     }
@@ -1483,11 +1660,7 @@ impl Value {
             *self = Value::object();
         }
         if let Value::Object(o) = self {
-            let o = Arc::make_mut(o);
-            match o.iter().position(|(k, _)| k == key) {
-                Some(i) => o[i].1 = v,
-                None => o.push((key.into(), v)),
-            }
+            Arc::make_mut(o).insert(key.into(), v);
         }
     }
 
@@ -1495,7 +1668,7 @@ impl Value {
     pub fn remove(&mut self, key: &str) -> Option<Value> {
         if let Value::Object(o) = self {
             let o = Arc::make_mut(o);
-            if let Some(i) = o.iter().position(|(k, _)| k == key) {
+            if let Some(i) = o.position(key.as_bytes()) {
                 return Some(o.remove(i).1);
             }
         }
@@ -2799,5 +2972,46 @@ mod tests {
         let back = NdArray::from_value(&v).unwrap();
         assert_eq!(back.dims, vec![2]);
         assert!(NdArray::from_value(&Value::Null).is_err());
+    }
+}
+
+#[cfg(test)]
+mod members_tests {
+    use super::{Key, Members, Value};
+
+    #[test]
+    fn index_follows_changes() {
+        let n = Members::INDEX_FROM * 4;
+        let mut m = Members::new();
+        for i in 0..n {
+            m.insert(Key::from(format!("k{i}")), Value::from(i as f64));
+        }
+        // the first lookup builds the index; inserts and pushes keep it
+        assert_eq!(m.position(b"k7"), Some(7));
+        m.insert(Key::from("new"), Value::Null);
+        assert_eq!(m.position(b"new"), Some(n));
+        assert_eq!(
+            m.insert(Key::from("k3"), Value::Bool(true)),
+            Some(Value::from(3.0))
+        );
+        assert_eq!(m.len(), n + 1);
+        // a duplicate name: lookups find the first, as a scan does
+        m.push((Key::from("k1"), Value::Null));
+        assert_eq!(m.get(b"k1"), Some(&Value::from(1.0)));
+        // a change through the Vec drops the index; the next lookup rebuilds it
+        m.remove(0);
+        assert_eq!(m.position(b"k0"), None);
+        assert_eq!(m.position(b"k7"), Some(6));
+        *m.value_at_mut(0) = Value::Null;
+        assert_eq!(m.get(b"k1"), Some(&Value::Null));
+        // a clone keeps the members and finds the same
+        let c = m.clone();
+        assert_eq!(c, m);
+        assert_eq!(c.position(b"new"), m.position(b"new"));
+        let mut v = Value::Object(std::sync::Arc::new(m));
+        v.set("k9", 1.5);
+        assert_eq!(v.get("k9"), Some(&Value::from(1.5)));
+        assert_eq!(v.remove("k9"), Some(Value::from(1.5)));
+        assert_eq!(v.get("k9"), None);
     }
 }

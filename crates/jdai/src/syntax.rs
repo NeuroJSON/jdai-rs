@@ -96,14 +96,14 @@ impl IndexMut<&str> for Value {
         match self {
             Value::Object(o) => {
                 let o = Arc::make_mut(o);
-                let i = match o.iter().position(|(k, _)| k == key) {
+                let i = match o.position(key.as_bytes()) {
                     Some(i) => i,
                     None => {
                         o.push((key.into(), Value::Null));
                         o.len() - 1
                     }
                 };
-                &mut o[i].1
+                o.value_at_mut(i)
             }
             _ => panic!("cannot index {kind} with the key \"{key}\": only an object has members"),
         }
@@ -152,10 +152,7 @@ impl Value {
     /// the value is not an object).
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
         match self {
-            Value::Object(o) => {
-                let o = Arc::make_mut(o);
-                o.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
-            }
+            Value::Object(o) => Arc::make_mut(o).get_mut(key.as_bytes()),
             _ => None,
         }
     }

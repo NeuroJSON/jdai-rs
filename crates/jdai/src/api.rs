@@ -1483,7 +1483,7 @@ fn set_at(v: &mut Value, steps: &[crate::mmap::MmapStep], val: Value) -> Result<
         unreachable!("checked an object")
     };
     let m = std::sync::Arc::make_mut(m);
-    let i = match m.iter().position(|(k, _)| k == &s.name) {
+    let i = match m.position(s.name.as_bytes()) {
         Some(i) => i,
         None => {
             m.push((s.name.clone().into(), Value::Null));
@@ -1491,7 +1491,7 @@ fn set_at(v: &mut Value, steps: &[crate::mmap::MmapStep], val: Value) -> Result<
         }
     };
 
-    set_at(&mut m[i].1, &steps[1..], val)
+    set_at(m.value_at_mut(i), &steps[1..], val)
 }
 
 /// Replace the value at `target` in a file in place, as [`update_bytes`] does
