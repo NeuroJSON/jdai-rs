@@ -125,6 +125,62 @@ static int is_octave(void)
     return is;
 }
 
+/* A saver's text as a char row: Octave's chars are bytes, so the UTF-8 as it is;
+ * MATLAB's are UTF-16, so valid UTF-8 is decoded to its code units (a byte that is
+ * not UTF-8 stays the char it is), as savejson.m and saveyaml.m return their text */
+static mxArray *text_mx(const uint8_t *p, int64_t n)
+{
+    mwSize dims[2] = {1, (mwSize)n};
+    mxArray *a;
+    mxChar *c;
+    int64_t k = 0, m = 0;
+
+    if (is_octave()) {
+        a = mxCreateCharArray(2, dims);
+        c = mxGetChars(a);
+        for (k = 0; k < n; ++k) {
+            c[k] = (mxChar)p[k];
+        }
+        return a;
+    }
+
+    /* at most one code unit per byte */
+    c = (mxChar *)mxMalloc((size_t)(n > 0 ? n : 1) * sizeof(mxChar));
+    while (k < n) {
+        const unsigned char b = p[k];
+        int extra = b < 0x80 ? 0 : (b >> 5) == 6 ? 1 : (b >> 4) == 14 ? 2 : (b >> 3) == 30 ? 3 : -1;
+        uint32_t cp = b;
+        int i, bad = extra < 0 || k + extra >= n + (extra ? 0 : 1);
+
+        for (i = 1; !bad && i <= extra; ++i) {
+            bad = (p[k + i] & 0xC0) != 0x80;
+        }
+        if (bad) {
+            extra = 0;
+        } else if (extra) {
+            cp = b & (0x3F >> extra);
+            for (i = 1; i <= extra; ++i) {
+                cp = (cp << 6) | (p[k + i] & 0x3F);
+            }
+        }
+        if (cp >= 0x10000) {
+            cp -= 0x10000;
+            c[m++] = (mxChar)(0xD800 + (cp >> 10));
+            c[m++] = (mxChar)(0xDC00 + (cp & 0x3FF));
+        } else {
+            c[m++] = (mxChar)cp;
+        }
+        k += 1 + extra;
+    }
+    dims[1] = (mwSize)m;
+    a = mxCreateCharArray(2, dims);
+    if (m > 0) {
+        memcpy(mxGetChars(a), c, (size_t)m * sizeof(mxChar));
+    }
+    mxFree(c);
+    return a;
+}
+
 /* a malloc'd copy of a C string (mxMalloc, so the caller frees with mxFree) */
 static char *mxStringToMalloc(const char *s);
 /* mat_field_name into a caller's buffer (64 bytes or more), for the per-record
@@ -2011,15 +2067,7 @@ static void do_save_json(int nlhs, mxArray *plhs[], const mxArray *rootin,
         }
 
         if (nlhs > 0 || !wrote) {
-            const mwSize dims[2] = {1, (mwSize)out_len};
-            mxArray *a = mxCreateCharArray(2, dims);
-            mxChar *c = mxGetChars(a);
-            int64_t k;
-
-            for (k = 0; k < out_len; ++k) {
-                c[k] = (mxChar)(unsigned char)out[k];
-            }
-            plhs[0] = a;
+            plhs[0] = text_mx(out, out_len);
         }
     }
 
@@ -2219,15 +2267,7 @@ static void do_save_yaml(int nlhs, mxArray *plhs[], const mxArray *rootin,
                 const mwSize dims[2] = {0, 0};
                 plhs[0] = mxCreateCharArray(2, dims);
             } else {
-                const mwSize dims[2] = {1, (mwSize)out_len};
-                mxArray *a = mxCreateCharArray(2, dims);
-                mxChar *c = mxGetChars(a);
-                int64_t k;
-
-                for (k = 0; k < out_len; ++k) {
-                    c[k] = (mxChar)(unsigned char)out[k];
-                }
-                plhs[0] = a;
+                plhs[0] = text_mx(out, out_len);
             }
         }
     }
