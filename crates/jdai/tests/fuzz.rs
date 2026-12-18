@@ -4,7 +4,7 @@
 //! and JSON text with escapes), mutated, read, and written back in every format.
 //! Any panic fails the test with the input that caused it.
 //!
-//! A few thousand runs by default (seconds); more with JDAI_FUZZ_RUNS=N, and a
+//! 20000 runs by default (about 5 s in a debug build); more with JDAI_FUZZ_RUNS=N, and a
 //! different sequence with JDAI_FUZZ_SEED=S, e.g.
 //!   JDAI_FUZZ_RUNS=2000000 cargo test --release -p jdai --test fuzz -- --nocapture
 
@@ -340,7 +340,7 @@ fn round(d: &[u8], f: Format, decode: bool) {
 fn readers_and_writers_never_panic() {
     let seeds = seeds();
     assert!(seeds.len() > 40, "{} seeds", seeds.len());
-    let runs = env_u64("JDAI_FUZZ_RUNS", 4000);
+    let runs = env_u64("JDAI_FUZZ_RUNS", 20000);
     let mut r = Rng(env_u64("JDAI_FUZZ_SEED", 0x9E37_79B9_7F4A_7C15) | 1);
     let quiet = std::panic::take_hook();
     record_panics();
@@ -386,7 +386,7 @@ fn readers_and_writers_never_panic() {
 #[test]
 fn decompressors_never_panic() {
     use jdai_codecs::zmat::{compress, decompress, Options};
-    let runs = env_u64("JDAI_FUZZ_RUNS", 4000) / 2;
+    let runs = env_u64("JDAI_FUZZ_RUNS", 20000) / 2;
     let mut r = Rng(env_u64("JDAI_FUZZ_SEED", 0x2545_F491_4F6C_DD1D) | 1);
     let text: Vec<u8> = (0..3000u32)
         .flat_map(|k| format!("{} {} ", k % 97, k * k).into_bytes())
@@ -436,7 +436,7 @@ fn lz4_blocks_never_panic() {
     // raw blocks, valid ones mutated and random ones, into outputs of every size from 0 up
     // (the decoder's fast and safe loops and its shortcut switch on the output's room)
     use jdai_codecs::{lz4_compress, lz4_decompress, lz4_decompress_into};
-    let runs = env_u64("JDAI_FUZZ_RUNS", 4000);
+    let runs = env_u64("JDAI_FUZZ_RUNS", 20000);
     let mut r = Rng(env_u64("JDAI_FUZZ_SEED", 0x5DEE_CE66_D1CE_4E5B) | 1);
     let blocks: Vec<Vec<u8>> = [7usize, 40, 100, 300, 5000]
         .iter()
