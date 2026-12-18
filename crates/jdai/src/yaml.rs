@@ -2843,4 +2843,170 @@ mod tests {
         // a well-formed pair still joins
         assert_eq!(s_of(&y("a: \"\\uD83D\\uDE00\"\n", false), "a"), "\u{1F600}");
     }
+
+    #[test]
+    fn reader_corners() {
+        // every escape of a double-quoted scalar
+        let v = y(
+            "a: \"\\0\\a\\b\\t\\n\\v\\f\\r\\e\\ \\\"\\/\\\\\\N\\_\\L\\P\\x41\\u00e9\\U0001F600\"\n",
+            false,
+        );
+        let e = s_of(&v, "a");
+        assert!(
+            e.starts_with("\0\u{7}\u{8}\t\n\u{b}\u{c}\r\u{1b} \"/\\"),
+            "{e:?}"
+        );
+        assert!(
+            e.ends_with("\u{85}\u{a0}\u{2028}\u{2029}A\u{e9}\u{1F600}"),
+            "{e:?}"
+        );
+        assert!(throws("a: \"abc\\"));
+        // a double-quoted scalar over lines: trailing blanks before a break are dropped
+        assert_eq!(s_of(&y("a: \"one   \n  two\"\n", false), "a"), "one two");
+        // document markers: "--- value", empty documents, "..." with directives after
+        let v = y("--- 5\n--- 6\n", false);
+        assert_eq!(v.size(), 2);
+        let v = y("---\n---\na: 1\n", false);
+        assert!(v.at_index(0).unwrap().is_null() && i64_of(v.at_index(1).unwrap(), "a") == 1);
+        let v = y("a: 1\n...\n\n%YAML 1.2\n---\nb: 2\n", false);
+        assert_eq!(i64_of(v.at_index(1).unwrap(), "b"), 2);
+        assert!(throws("a: 1\n  b: 2\n---\nc: 3\n"));
+        // tags on scalars and blocks; unknown tags ignored
+        let v = y(
+            "a: !!str 12\nb: !!str true\nc: !!str ~\nd: !custom 4\ne: !!int 7\nf: !!str 1.5\n",
+            false,
+        );
+        assert!(s_of(&v, "a") == "12" && s_of(&v, "b") == "true" && s_of(&v, "c") == "~");
+        assert!(i64_of(&v, "d") == 4 && i64_of(&v, "e") == 7 && s_of(&v, "f") == "1.5");
+        let v = y("a: !!map\n  x: 1\nb: &q !!seq\n  - 1\nc: *q\n", false);
+        assert_eq!(i64_of(v.get("a").unwrap(), "x"), 1);
+        assert_eq!(v["c"][0].as_i64().unwrap(), 1);
+        let v = y("- &an\n  k: 1\n- *an\n", false);
+        assert_eq!(v[1]["k"].as_i64().unwrap(), 1);
+        // "-" alone and nested lists; a list ending a mapping at the key's indentation
+        let v = y("-\n  - 1\n  - 2\n-\n- 3\n", false);
+        assert!(v[0][1].as_i64().unwrap() == 2 && v[1].is_null() && v[2].as_i64().unwrap() == 3);
+        let v = y("a:\n- 1\n- 2\nb: 3\n", false);
+        assert!(v["a"].size() == 2 && i64_of(&v, "b") == 3);
+        let v = y("k:\n  -\n    x: 1\n", false);
+        assert_eq!(v["k"][0]["x"].as_i64().unwrap(), 1);
+        assert_eq!(y("- 1\n  - 2\n", false)[0].as_str().unwrap(), "1 - 2"); // a continued plain scalar
+                                                                            // repeated keys: the last one wins, in the first one's place
+        let v = y("a: 1\nb: 2\na: 3\n", false);
+        assert!(v.size() == 2 && i64_of(&v, "a") == 3);
+        // merge keys: a list of mappings, and the error for a scalar
+        let v = y(
+            "x: &x {a: 1}\ny: &y {b: 2}\nz:\n  <<: [*x, *y]\n  c: 3\n",
+            false,
+        );
+        assert!(v["z"]["a"].as_i64().unwrap() == 1 && v["z"]["b"].as_i64().unwrap() == 2);
+        assert!(throws("x: &x 5\nz:\n  <<: *x\n"));
+        // keys: an alias as a key, an explicit "? " key, quoted keys
+        assert_eq!(i64_of(&y("k: &k name\n*k : 1\n", false), "name"), 1);
+        let v = y("? a\n: 1\n\"q k\": 2\n'r k': 3\n", false);
+        assert!(i64_of(&v, "a") == 1 && i64_of(&v, "q k") == 2 && i64_of(&v, "r k") == 3);
+        // block scalars: explicit indentation, keep and strip, leading blank lines, tabs
+        let v = y(
+            "a: |2\n    two extra\n  base\nb: |+\n  keep\n\nc: >-\n  folded\n  text\n\n  para\nd: |\n\n  after blank\n",
+            false,
+        );
+        assert_eq!(s_of(&v, "a"), "  two extra\nbase\n");
+        assert_eq!(s_of(&v, "b"), "keep\n\n");
+        assert_eq!(s_of(&v, "c"), "folded text\npara");
+        assert_eq!(s_of(&v, "d"), "\nafter blank\n");
+        assert!(throws("a: |x\n  t\n"));
+        assert_eq!(i64_of(&y("a: |\n\tt1\n\tt2\nb: 1\n", false), "b"), 1);
+        // flow collections: nested, multi-line, properties inside, empty values, errors
+        let v = y(
+            "a: [1, [2, 3], {k: v, e: }, &f 4, *f, !!str 5]\nb: {x: [1,\n  2], y: {}}\nc: []\n",
+            false,
+        );
+        assert!(v["a"][1][1].as_i64().unwrap() == 3 && v["a"][2]["e"].is_null());
+        assert!(v["a"][4].as_i64().unwrap() == 4 && v["a"][5].as_str().unwrap() == "5");
+        assert!(
+            v["b"]["x"][1].as_i64().unwrap() == 2 && v["b"]["y"].size() == 0 && v["c"].size() == 0
+        );
+        assert_eq!(v.get("b").unwrap()["x"].size(), 2);
+        assert_eq!(y("a: {! x: 1}\n", false)["a"]["x"].as_i64().unwrap(), 1);
+        for bad in [
+            "a: [1, 2] x\n",
+            "a: \"s\" x\n",
+            "a: {k: 1 x: 2}\n",
+            "a: [1, {k: 2]\n",
+            "a: {k: 1\n",
+            "a: 1\nplain text\n",
+            "a:\n  b: 1\n c: 2\n",
+        ] {
+            assert!(throws(bad), "{bad:?}");
+        }
+        // too deep: nested blocks and flow collections past max_depth
+        let shallow = JsonReadOptions {
+            max_depth: 4,
+            ..Default::default()
+        };
+        assert!(parse("a:\n b:\n  c:\n   d:\n    e:\n     f: 1\n", &shallow).is_err());
+        assert!(parse("a: [[[[[[1]]]]]]\n", &shallow).is_err());
+        // numbers past int64 read as doubles; odd forms stay strings
+        let v = y(
+            "a: 99999999999999999999\nb: 0x\nc: 0o9\nd: +\ne: -9223372036854775808\n",
+            false,
+        );
+        assert!(
+            v["a"].is_float() && v["b"].is_string() && v["c"].is_string() && v["d"].is_string()
+        );
+        assert_eq!(v["e"].as_i64().unwrap(), i64::MIN);
+        // bytes that are not UTF-8 read as replacement characters
+        let v = parse_bytes(b"a: \xff\xfe\n", &JsonReadOptions::default()).unwrap();
+        assert!(v["a"].as_str().unwrap().contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn writer_corners() {
+        let mut v = Value::object();
+        v.set("s", "q\"b\\t\tr\rb\u{8}f\u{c}z\u{1}e\0");
+        v.set("e", Value::object());
+        v.set("l", Value::list(vec![]));
+        v.set("n", Value::Null);
+        v.set("b", false);
+        v.set("typed", "2001-12-14");
+        v.set("merge", "<<");
+        let t = dump(&v, &YamlWriteOptions::default()).unwrap();
+        let w = y(&t, false);
+        assert_eq!(w["s"], v["s"], "{t}");
+        assert!(
+            w["e"].size() == 0
+                && w["l"].size() == 0
+                && w["n"].is_null()
+                && w["b"].as_bool().is_ok()
+        );
+        assert!(s_of(&w, "typed") == "2001-12-14" && s_of(&w, "merge") == "<<");
+        // lists of empty containers and of byte arrays inline; a 3-D array as blocks of rows
+        let mut b = NdArray::make(DType::UInt8, &[3], Order::RowMajor, false).unwrap();
+        b.bytes_mut().copy_from_slice(b"abc");
+        let mut c = NdArray::make(DType::Int32, &[2, 2, 2], Order::RowMajor, false).unwrap();
+        for (k, x) in c.bytes_mut().chunks_mut(4).enumerate() {
+            x.copy_from_slice(&(k as i32).to_le_bytes());
+        }
+        let l = Value::list(vec![
+            Value::object(),
+            Value::list(vec![]),
+            Value::nd(b),
+            Value::nd(c),
+            Value::integer(-3, DType::Int64),
+        ]);
+        let lt = dump(&l, &YamlWriteOptions::default()).unwrap();
+        let lw = y(&lt, true);
+        assert!(
+            lw.size() == 5 && lw[0].size() == 0 && lw[4].as_i64().unwrap() == -3,
+            "{lt}"
+        );
+        // files
+        let path =
+            std::env::temp_dir().join(format!("jdai_yaml_corners_{}.yaml", std::process::id()));
+        let p = path.to_str().unwrap();
+        save(p, &v, &YamlWriteOptions::default()).unwrap();
+        assert!(load(p, &JsonReadOptions::default()).unwrap()["n"].is_null());
+        std::fs::remove_file(&path).unwrap();
+        assert!(load("/no/such/file.yaml", &JsonReadOptions::default()).is_err());
+    }
 }
