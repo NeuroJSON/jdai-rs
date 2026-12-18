@@ -949,10 +949,20 @@ impl JsonSaver {
 
     /// Compressed, base64: the bytes of `nbytes` of `es`-byte elements (the
     /// gateway's `zipped`).
-    fn zipped(&self, p: &[u8], _es: usize, _nx: u64, _ny: u64) -> Result<String, Unsupported> {
-        let z =
+    fn zipped(&self, p: &[u8], es: usize, nx: u64, ny: u64) -> Result<String, Unsupported> {
+        // labelac and slabelac label whole elements of the array's shape (zmat::compress
+        // labels bytes: a double array's 8 bytes each, which no other encoder reads back as
+        // its elements; and it took arrays of more than 65536 distinct values)
+        let z = if self.zip == "labelac" {
+            jdai_codecs::labelac::labelac_compress(p, es, nx, ny)
+                .map_err(|e| Unsupported(e.to_string()))?
+        } else if self.zip == "slabelac" {
+            jdai_codecs::labelac::slabelac_compress(p, es, nx, ny)
+                .map_err(|e| Unsupported(e.to_string()))?
+        } else {
             jdai_codecs::zmat::compress(&self.zip, p, 0, &jdai_codecs::zmat::Options::default())
-                .map_err(|e| Unsupported(e.to_string()))?;
+                .map_err(|e| Unsupported(e.to_string()))?
+        };
 
         if self.zip == "base64" {
             return Ok(String::from_utf8_lossy(&z).into_owned());
