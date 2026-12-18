@@ -1405,3 +1405,23 @@ def test_region_errors(tmp_path):
     # a file saved without a table has none to read; a scan finds its members
     assert jdai.mmap(str(p)) is None
     assert isinstance(jdai.mmap(str(p), scan=True), list)
+
+
+def test_mmap_tables_from_sidecar_files(tmp_path):
+    # a table in a file next to the data (data.json.jmmap as JSON, data.bjd.bmmap as BJData)
+    # is the table of a file that has none of its own
+    for ext, side, fmt in ((".json", ".jmmap", "json"), (".bjd", ".bmmap", "bjdata")):
+        p = tmp_path / ("data" + ext)
+        jdai.save({"a": [1, 2, 3], "b": {"c": "x"}}, str(p))
+        assert jdai.mmap(str(p)) is None
+        table = jdai.mmap(str(p), scan=True)
+        assert isinstance(table, list) and len(table) > 0
+        sidecar = tmp_path / ("data" + ext + side)
+        if fmt == "json":
+            sidecar.write_text(jdai.dumps(table, format="json"))
+        else:
+            sidecar.write_bytes(jdai.dumps(table, format="bjdata"))
+        assert jdai.mmap(str(p)) == table
+        # a sidecar that is not a table is no table
+        sidecar.write_bytes(b"not a table")
+        assert jdai.mmap(str(p)) is None
