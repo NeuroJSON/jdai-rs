@@ -105,6 +105,21 @@ where
     }
 }
 
+/// Whether the MEX runs in Octave (chars are bytes there; MATLAB's are UTF-16 code
+/// units, so text is decoded from UTF-8 for it), set by the shim on every call.
+static HOST_OCTAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The shim's `is_octave()`, at the start of every call of the MEX.
+#[no_mangle]
+pub extern "C" fn jdai_mex_set_host(octave: c_int) {
+    HOST_OCTAVE.store(octave != 0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the MEX runs in Octave (see [`jdai_mex_set_host`]).
+pub(crate) fn host_octave() -> bool {
+    HOST_OCTAVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Free memory one of the save/zip entry points allocated and handed back through
 /// `out`. The shim calls this instead of `free()`, so the allocator that produced
 /// the block (Rust's global allocator, not necessarily the C library's) is the one

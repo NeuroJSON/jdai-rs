@@ -76,6 +76,8 @@ extern int jdai_mex_zip(const uint8_t *input, int64_t input_len, const char *met
 /* Free a block one of the save/zip entry points allocated (Rust's allocator, not
  * the C library's), so the shim never frees Rust memory with free(). */
 extern void jdai_mex_free(uint8_t *p, int64_t len);
+/* whether the MEX runs in Octave (chars are bytes there, UTF-16 in MATLAB) */
+extern void jdai_mex_set_host(int octave);
 
 #define JDAI_ERR_ID_LEN 64
 #define JDAI_ERR_MSG_LEN 1024
@@ -2669,6 +2671,7 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[])
     int st;
 
     err_id[0] = err_msg[0] = '\0';
+    jdai_mex_set_host(is_octave());
 
     if (nrhs < 1 || !mxIsChar(prhs[0])) {
         mexErrMsgIdAndTxt("jdai:usage",

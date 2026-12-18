@@ -42,6 +42,10 @@ pub struct Ctx {
     /// entry point checks it after converting and returns the error, so the
     /// fallback never panics (and never prints to the console).
     pub unsupported: Option<String>,
+    /// MATLAB (not Octave): a string that is valid UTF-8 becomes its UTF-16 code units,
+    /// as loadbj.m, loadmsgpack.m and loadyaml.m leave text there (the gateway's `utf8_`);
+    /// other strings, and every string in Octave, stay their bytes.
+    pub utf8: bool,
 }
 
 impl Ctx {
@@ -52,8 +56,22 @@ impl Ctx {
             msgpack: false,
             yaml: false,
             unsupported: None,
+            utf8: !crate::ffi::host_octave(),
         }
     }
+}
+
+/// A string's char node: its UTF-16 code units in MATLAB when it is valid UTF-8 (a
+/// non-ASCII one was handed over as its bytes, each a char), else the bytes (the
+/// gateway's `text` for loadbj: "each string that is valid UTF-8, else its bytes").
+fn text_node(s: &[u8], a: &mut Arena, ctx: &Ctx) -> i32 {
+    if ctx.utf8 && !s.is_ascii() {
+        if let Ok(t) = std::str::from_utf8(s) {
+            let units: Vec<u32> = t.encode_utf16().map(u32::from).collect();
+            return a.text_codes(&units);
+        }
+    }
+    a.chars(s)
 }
 
 /// The tree position the conversion is at, and the paths the JData decoder decoded:
@@ -125,7 +143,7 @@ pub fn convert(v: &Value, a: &mut Arena, ctx: &mut Ctx, pos: &mut Pos) -> i32 {
         Value::Null => a.null(),
         Value::Bool(b) => a.scalar(JD_CL_LOGICAL, *b as i64, 0.0),
         Value::Number(n) => number_node(n, a),
-        Value::String(bytes) => a.chars(bytes),
+        Value::String(bytes) => text_node(bytes, a, ctx),
         // a BigNum is a JData byte stream: loadbj reads it as the bytes (a char row
         // here; the _ByteStream_ field case is handled by the object conversion)
         Value::BigNum(bytes) => a.chars(bytes),
@@ -1346,7 +1364,7 @@ fn cell_of(col: &Value, e: usize, count: usize, nrec: usize, a: &mut Arena, ctx:
                 if s.is_empty() {
                     return a.chars_of_size(0);
                 }
-                return a.chars(s);
+                return text_node(s, a, ctx);
             }
         }
 
