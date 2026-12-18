@@ -167,11 +167,15 @@ function nbad = test_mex_extra(jsonlabdir)
     end
 
     % ---- strict: cases once wrong in jdai-rs's MEX, which must stay right (run_mex_tests.sh
-    % fails on any): half arrays (their 2-byte elements were copied as 4-byte singles)
+    % fails on any): half arrays (their 2-byte elements were copied as 4-byte singles),
+    % lists of integers above 2^53 with small ones (the small ones read as 0, nested rows
+    % left as a cell)
     nstrict = 0;
     strict = {{uint8(['[$h#U' 3 0 60 0 64 0 66]), single([1 2 3])}, ...
               {'{"_ArrayType_":"half","_ArraySize_":[2,2],"_ArrayIsComplex_":true,"_ArrayData_":[[1,2,3,4],[5,6,7,8]]}', ...
-               single([1 + 5i, 2 + 6i; 3 + 7i, 4 + 8i])}};
+               single([1 + 5i, 2 + 6i; 3 + 7i, 4 + 8i])}, ...
+              {'[9223372036854775807,1]', [uint64(intmax('int64')), uint64(1)]}, ...
+              {'[[9007199254740993,1],[2,3]]', [typecast(uint8([1 0 0 0 0 0 32 0]), 'uint64'), 1; 2, 3]}};
 
     for t = 1:numel(strict)
         try

@@ -717,9 +717,9 @@ fn node_cast(a: &mut Arena, idx: i32, to: i32) -> i32 {
     if node_is_char(&nd) || node_is_logical(&nd) || to == JD_CL_DOUBLE {
         return node_to_double(a, idx);
     }
-    let tes = class_elem_size(to);
+    let n = node_numel(a, &nd);
     let src = node_data(a, &nd);
-    let data = scaled(&src, from, to, tes);
+    let data = cast_elems(&src, from, to, n);
     let (off, len) = a.add_bytes(&data);
     let dims = node_size(a, &nd);
     let dims_off = a.add_u32s(&dims);
@@ -732,6 +732,53 @@ fn node_cast(a: &mut Arena, idx: i32, to: i32) -> i32 {
         ndims: dims.len() as i32,
         ..Default::default()
     })
+}
+
+/// `n` numbers of class `from` as class `to` (int64 or uint64), as MATLAB's cast:
+/// fractions round half away from zero, out-of-range values saturate.
+fn cast_elems(src: &[u8], from: i32, to: i32, n: usize) -> Vec<u8> {
+    let es = class_elem_size(from);
+    let mut out = Vec::with_capacity(n * 8);
+    for k in 0..n {
+        let w = &src[k * es..k * es + es];
+        let signed = to == crate::node::JD_CL_INT64;
+        let bits: u64 = match from {
+            JD_CL_DOUBLE | JD_CL_SINGLE => {
+                let d = if from == JD_CL_DOUBLE {
+                    f64::from_le_bytes(w.try_into().unwrap())
+                } else {
+                    f64::from(f32::from_le_bytes(w.try_into().unwrap()))
+                };
+                // `as` saturates and maps NaN to 0, as cast does
+                if signed {
+                    d.round() as i64 as u64
+                } else {
+                    d.round() as u64
+                }
+            }
+            crate::node::JD_CL_UINT64 => {
+                let u = u64::from_le_bytes(w.try_into().unwrap());
+                if signed {
+                    u.min(i64::MAX as u64)
+                } else {
+                    u
+                }
+            }
+            _ => {
+                // int64, the only other class loadjson's numbers take
+                let mut b = [0u8; 8];
+                b[..es].copy_from_slice(w);
+                let q = i64::from_le_bytes(b);
+                if signed {
+                    q as u64
+                } else {
+                    q.max(0) as u64
+                }
+            }
+        };
+        out.extend_from_slice(&bits.to_le_bytes());
+    }
+    out
 }
 
 /// Row-major to column-major over `dims` (the gateway's `nd::rowmajor_to_colmajor`),
@@ -1416,7 +1463,7 @@ fn object_join(
 /// negative values and the uint64 ones fit it), all numbers: doubles again when a value
 /// has a fraction or no class holds them all. `None` when there is no big integer or the
 /// items are not all scalars.
-fn unify_ints(a: &mut Arena, roots: &[i32]) -> Option<i32> {
+fn unify_ints(a: &mut Arena, roots: &mut [i32]) -> Option<i32> {
     let mut anybig = false;
     let mut allnum = true;
     let mut hasu = false;
@@ -1424,9 +1471,10 @@ fn unify_ints(a: &mut Arena, roots: &[i32]) -> Option<i32> {
     let mut ufits = true;
     let mut whole = true;
 
-    for &r in roots {
+    for &r in roots.iter() {
         let nd = &a.nodes[r as usize];
-        let big = nd.kind == JD_SCALAR
+        // an int64/uint64 item of any shape (a nested list's row counts too)
+        let big = (nd.kind == JD_SCALAR || nd.kind == JD_NDARRAY)
             && (nd.cls == crate::node::JD_CL_INT64 || nd.cls == crate::node::JD_CL_UINT64);
         anybig |= big;
         let num = node_is_num(nd) && node_numel(a, nd) > 0;
@@ -1484,10 +1532,10 @@ fn unify_ints(a: &mut Arena, roots: &[i32]) -> Option<i32> {
         cls = JD_CL_DOUBLE;
     }
 
-    // cast every item to `cls`, then a row when they all are scalars
-    let mut cast: Vec<i32> = Vec::with_capacity(roots.len());
-    for &r in roots {
-        cast.push(node_cast(a, r, cls));
+    // cast every item to `cls` in place (the join after this sees the cast items), then
+    // a row when they all are scalars
+    for r in roots.iter_mut() {
+        *r = node_cast(a, *r, cls);
     }
 
     if !scalars {
@@ -1497,8 +1545,9 @@ fn unify_ints(a: &mut Arena, roots: &[i32]) -> Option<i32> {
     // a 1 x n row of the scalars
     let es = class_elem_size(cls);
     let mut data: Vec<u8> = Vec::with_capacity(roots.len() * es);
-    for &c in &cast {
-        data.extend_from_slice(&scalar_elem(&a.nodes[c as usize], cls, es));
+    for &c in roots.iter() {
+        let d = node_data(a, &a.nodes[c as usize]);
+        data.extend_from_slice(&d[..es]);
     }
     let (off, len) = a.add_bytes(&data);
     let dims_off = a.add_u32s(&[1, roots.len() as u32]);
@@ -1667,7 +1716,7 @@ fn json_list(v: &Value, a: &mut Arena, ctx: &mut Ctx, pos: &mut Pos, m: &Mode, d
     let anyobj = items.iter().any(|x| x.is_object());
 
     if m.simplify && big {
-        if let Some(row) = unify_ints(a, &roots) {
+        if let Some(row) = unify_ints(a, &mut roots) {
             return row;
         }
     }
