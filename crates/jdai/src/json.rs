@@ -29,6 +29,10 @@ pub struct JsonReadOptions {
     /// Accept the `NaN`, `Infinity` and `-Infinity` literals, which are not
     /// JSON but many tools write them.
     pub allow_nan: bool,
+    /// Also accept jq's spellings of not-a-number: `nan`, and `NaN`/`nan`
+    /// after a `-`, each with an optional digit payload (`nan1234`), as jq
+    /// 1.7 reads them. Needs `allow_nan`; off by default.
+    pub nan_literals: bool,
     /// Whole numbers beyond 2^53 as int64/uint64 rather than doubles that lose
     /// precision.
     pub big_integers: bool,
@@ -43,6 +47,7 @@ impl Default for JsonReadOptions {
             max_depth: 1024,
             numeric_arrays: false,
             allow_nan: true,
+            nan_literals: false,
             big_integers: true,
             integers: false,
         }
@@ -277,6 +282,23 @@ impl<'a> Reader<'a> {
     }
 
     /// The number at `p`: a double, or an exact integer when the options ask.
+    /// The end of a jq not-a-number literal at `p` (`nan`, `NaN`, with an
+    /// optional digit payload), when `nan_literals` is on.
+    fn nan_literal(&self, p: usize) -> Option<usize> {
+        if !(self.o.allow_nan && self.o.nan_literals) {
+            return None;
+        }
+        let rest = &self.s[p..];
+        if !(rest.starts_with(b"nan") || rest.starts_with(b"NaN")) {
+            return None;
+        }
+        let mut e = p + 3;
+        while e < self.s.len() && is_digit(self.s[e]) {
+            e += 1;
+        }
+        Some(e)
+    }
+
     fn number(&self, pos: &mut usize) -> Result<Value> {
         let mut p = *pos;
         let start = p;
@@ -288,6 +310,14 @@ impl<'a> Reader<'a> {
         }
 
         if p >= self.s.len() || !is_digit(self.s[p]) {
+            // -NaN, -nan (jq)
+            if let Some(n) = self.nan_literal(p) {
+                *pos = n;
+                return Ok(Value::Number(crate::value::Number::float(
+                    f64::NAN,
+                    DType::Double,
+                )));
+            }
             // -Infinity, which is not JSON but tools write it
             if self.o.allow_nan && neg && self.s.len() - p >= 8 && &self.s[p..p + 8] == b"Infinity"
             {
@@ -495,6 +525,9 @@ impl<'a> Reader<'a> {
                 } else if rest.starts_with(b"null") {
                     p += 4;
                     Value::Null
+                } else if let Some(n) = self.nan_literal(p) {
+                    p = n;
+                    Value::Number(crate::value::Number::float(f64::NAN, DType::Double))
                 } else if self.o.allow_nan && rest.starts_with(b"NaN") {
                     p += 3;
                     Value::Number(crate::value::Number::float(f64::NAN, DType::Double))
@@ -1441,6 +1474,31 @@ fn needs_escape8(w: &[u8], slash: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jq_nan_literals() {
+        let jq = JsonReadOptions {
+            nan_literals: true,
+            ..Default::default()
+        };
+        let v = parse_bytes(b"[nan,-nan,NaN,-NaN,nan1234,Infinity,-Infinity,null]", &jq).unwrap();
+        let items = v.as_array().unwrap();
+        for x in &items[..5] {
+            assert!(x.as_double().unwrap().is_nan(), "{x:?}");
+        }
+        assert_eq!(items[6].as_double().unwrap(), f64::NEG_INFINITY);
+        assert!(items[7].is_null());
+        // off by default: only NaN/Infinity, as before
+        let d = JsonReadOptions::default();
+        assert!(parse_bytes(b"nan", &d).is_err());
+        assert!(parse_bytes(b"-NaN", &d).is_err());
+        assert!(parse_bytes(b"NaN", &d)
+            .unwrap()
+            .as_double()
+            .unwrap()
+            .is_nan());
+        assert!(parse_bytes(b"nul", &jq).is_err());
+    }
 
     #[test]
     fn strings_are_escaped_at_every_offset() {
