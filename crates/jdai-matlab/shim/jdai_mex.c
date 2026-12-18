@@ -1360,7 +1360,9 @@ static void do_load_yaml(int nlhs, mxArray *plhs[], const mxArray *input, const 
     jdata_decode = (int)opt_num(opt, "JDataDecode", 1);
     simplify = (int)opt_num(opt, "SimplifyCell", 1);
 
-    bytes = input_bytes(input, &len, &owned);
+    /* text as loadjson takes it: MATLAB's UTF-16 chars as UTF-8 (input_bytes kept the
+     * low byte of each, so non-ASCII text read as junk) */
+    bytes = json_input(input, &len, &owned);
     st = jdai_mex_load_yaml(bytes, len, jdata_decode, simplify, &res,
                             err_id, (int)sizeof(err_id), err_msg, (int)sizeof(err_msg));
     if (owned) {
