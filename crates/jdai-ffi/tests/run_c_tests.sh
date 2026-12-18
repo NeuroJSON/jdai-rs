@@ -57,12 +57,43 @@ $CC -O1 -o "$bin" "$here/test_dlpack.c" \
 echo "== running =="
 "$bin"
 
+# ---- the C++ repository's C interface tests (test_capi.c; test_capi_jdata.c as
+# C99 and C11), against the debug library: the same header and the same checks
+# as the C++ library passes, so a difference in behavior shows here
+JDI=${JDI:-$root/../jdi}
+
+if [ ! -f "$JDI/tests/test_capi.c" ] || [ ! -f "$JDI/include/jdai/jdai.h" ]; then
+    echo "== no C++ C interface tests at $JDI/tests: skipping =="
+else
+    cdir=$(mktemp -d)
+    for t in test_capi:99 test_capi_jdata:99 test_capi_jdata:11; do
+        src=${t%%:*}
+        std=${t##*:}
+        echo "== building C++'s $src.c (C$std) against target/debug/libjdai.a =="
+        # shellcheck disable=SC2086
+        $CC -std=c$std -O1 -I"$JDI/include" -o "$cdir/$src" "$JDI/tests/$src.c" \
+            "$root/target/debug/libjdai.a" -llzma -lpthread -ldl -lm
+        out=$(cd "$cdir" && "./$src") || {
+            echo "$out"
+            echo "$src (C$std) failed" >&2
+            exit 1
+        }
+        echo "$out"
+        case "$out" in
+            *" 0 failed checks"*) ;;
+            *)
+                echo "$src (C$std) did not report 0 failed checks" >&2
+                exit 1
+                ;;
+        esac
+    done
+    rm -rf "${cdir:?}"
+fi
+
 # ---- the C++ repository's Fortran binding test, against the release library.
 # It round trips complex matrices through jdai_save_with (whose keep_order
 # default keeps the column-major memory), which is how jdai_new_ndarray's
 # complex copy bug was caught: 94 of 97 before the fix, 97 of 97 after.
-JDI=${JDI:-$root/../jdi}
-
 echo "== building the release static library (for the Fortran test) =="
 (cd "$root" && cargo build --release -p jdai-ffi)
 
