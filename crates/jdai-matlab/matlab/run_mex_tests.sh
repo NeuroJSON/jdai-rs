@@ -9,6 +9,11 @@
 #
 #   make matlab-test JSONLAB=/path/to/jsonlab JDAI_CPP=/path/to/jdi [OCTAVE=octave]
 #
+# With MATLAB=/path/to/matlab the modes and test_mex_extra.m run in MATLAB
+# instead (matlab -batch; the .mexa64 make matlab builds), where chars are
+# UTF-16 and text takes other paths than in Octave; the UBJSON cross-check is
+# Octave's and is skipped then.
+#
 # With JDAI_CPP_MEX=/path/to/jdai_mex (the C++ gateway's MEX), the UBJSON
 # cross-check also runs the C++ MEX over the same files and requires it to
 # agree with the Rust MEX on every one.
@@ -27,6 +32,7 @@ set -u
 jsonlab=${JSONLAB:-../jsonlab}
 jdi_cpp=${JDAI_CPP:-../jdi}
 octave=${OCTAVE:-octave}
+matlab=${MATLAB:-}
 here=$(cd "$(dirname "$0")" && pwd)
 
 # the MEX under test: the one make matlab built in this folder
@@ -57,6 +63,15 @@ cp "$jdi_cpp/bindings/matlab/test_jdai.m" "$tmp/bindings/matlab/" || exit 1
 cp "$jdi_cpp/bindings/matlab/jdai.m" "$tmp/bindings/matlab/" || exit 1
 cp -r "$jdi_cpp/tests/reference" "$tmp/tests/reference" || exit 1
 
+# one expression in a fresh Octave, or MATLAB, process
+run_m() {
+    if [ -n "$matlab" ]; then
+        "$matlab" -batch "$1"
+    else
+        "$octave" -q --eval "$1"
+    fi
+}
+
 modes="loadbj loadjson mmap loadmsgpack loadyaml savebj savejson savemsgpack saveyaml"
 failed=""
 for mode in $modes; do
@@ -72,7 +87,7 @@ addpath('$tmp/bindings/matlab');
 cd('$tmp/bindings/matlab');
 test_jdai('$mode');
 EOF
-    out=$("$octave" -q --eval "run('$tmp/run_$mode.m')" 2>&1)
+    out=$(run_m "run('$tmp/run_$mode.m')" 2>&1)
     echo "$out" | grep -E "^jdai |^FAIL" || true
     # a mode fails when its summary reports a difference, a case failed, or
     # the run never reached its summary at all
@@ -89,13 +104,15 @@ fi
 echo "make matlab-test: all nine modes report no difference"
 
 # the UBJSON cross-check, in its own script (one Octave process per MEX)
-JDAI_CPP_MEX=${JDAI_CPP_MEX:-} sh "$here/ubjson_check.sh" || exit 1
+if [ -z "$matlab" ]; then
+    JDAI_CPP_MEX=${JDAI_CPP_MEX:-} sh "$here/ubjson_check.sh" || exit 1
+fi
 # the MEX against jsonlab's own .m code over the options test_jdai.m does not
 # reach (test_mex_extra.m): a report of the differences, each printed; it fails
 # when the run does not reach its summary (a crash in the MEX) or one of its
 # strict cases (bugs fixed) is wrong
 echo "== matlab-test: options against jsonlab's .m code =="
-out=$("$octave" -q --eval "addpath('$here'); test_mex_extra('$jsonlab');" 2>&1)
+out=$(run_m "addpath('$here'); test_mex_extra('$jsonlab');" 2>&1)
 echo "$out" | grep -E "^test_mex_extra" || true
 if ! echo "$out" | grep -qE "^test_mex_extra: same [0-9]+"; then
     echo "make matlab-test: test_mex_extra did not finish" >&2
