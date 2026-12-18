@@ -33,7 +33,8 @@ function nbad = test_mex_extra(jsonlabdir)
              {'ParseLogical', 1}, {'ForceRootName', 1}, {'Endian', 'B'}, {'PackedArray', 1}, ...
              {'MessagePack', 1}, {'UBJSON', 1}, {'Debug', 1}, {'JSONP', 'cb'}, {'Indent', 4}, ...
              {'Compression', 'labelac'}, {'Compression', 'slabelac'}, {'PreEncode', 0}, ...
-             {'Compression', 'zlib', 'CompressArraySize', 0}};
+             {'Compression', 'zlib', 'CompressArraySize', 0}, {'FloatFormat', '%.3e'}, ...
+             {'FloatFormat', '%E'}, {'FloatFormat', '%g'}, {'FlowStyle', 1}, {'IntFormat', '%5d'}};
 
     for s = 1:numel(savers)
         for k = 1:numel(names)
@@ -222,6 +223,10 @@ function v = values()
     v.bigarr = 1:70000;
     v.labels = uint8(mod(reshape(0:399, 20, 20), 7));
     v.manycells = num2cell(1:20);
+    v.infmat = [1 Inf; -Inf NaN];
+    v.empties = {[], {}, '', struct([]), zeros(0, 3)};
+    v.structchars = struct('s', {['ab'; 'cd'], 'x'});
+    v.int64mat = int64([1 -2; 3 4]);
     for k = 1:20
         v.manyfields.(sprintf('f%02d', k)) = k;
     end
