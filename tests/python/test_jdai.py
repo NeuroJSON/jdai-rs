@@ -1033,8 +1033,14 @@ def test_update_region_rewrite_writes_only_the_region(tmp_path):
             a = (np.sin(g[0]) * np.cos(g[1]) * 100).astype(np.float32)
             a[:16, :16, :16] = 0
             f = str(tmp_path / "w.pmat")
-            jdai.save({"img": a, "note": "x"}, f, compression="zstd", shuffle=-1, compress_min=0,
-                      chunks=ch)
+            jdai.save(
+                {"img": a, "note": "x"},
+                f,
+                compression="zstd",
+                shuffle=-1,
+                compress_min=0,
+                chunks=ch,
+            )
             b = (slice(0, 16),) * 3
             a[b] = value
             if value is noise:
@@ -1046,8 +1052,14 @@ def test_update_region_rewrite_writes_only_the_region(tmp_path):
     a = (np.sin(g[0]) * np.cos(g[1]) * 100).astype(np.float32)
     a[:16, :16, :16] = 0
     f = str(tmp_path / "r.pmat")
-    jdai.save({"img": a}, f, compression="zstd", shuffle=-1, compress_min=0,
-              chunks={"shape": [16, 16, 16]})
+    jdai.save(
+        {"img": a},
+        f,
+        compression="zstd",
+        shuffle=-1,
+        compress_min=0,
+        chunks={"shape": [16, 16, 16]},
+    )
     assert not jdai.update_region(f, "img", (slice(0, 16),) * 3, noise, repack=1e-6)
     assert jdai.moved_fraction(f) == 0  # moved, then repacked
 
@@ -1280,3 +1292,18 @@ def test_values_with_dlpack_only():
 
     assert np.array_equal(jdai.loads(jdai.dumps({"t": OnlyDLPack()}))["t"], x)
     assert np.array_equal(jdai.loads(jdai.dumps({"t": OnDevice()}))["t"], np.arange(3.0))
+
+
+def test_half_complex_arrays_own_their_data():
+    # half-precision complex arrays come back as complex64, in an array that owns its memory
+    # (they wrapped a buffer freed on return: the first values were garbage)
+    for order in ("c", "r"):
+        doc = (
+            '{"_ArrayType_":"%s","_ArraySize_":[2,3],"_ArrayOrder_":"%s","_ArrayIsComplex_":true,'
+            '"_ArrayData_":[[1,2,3,4,5,6],[7,8,9,10,11,12]]}'
+        )
+        a = jdai.loads(doc % ("half", order), format="json")
+        junk = [bytearray(b"\xaa" * 32) for _ in range(2000)]  # reuse freed memory, if any
+        assert a.dtype == np.complex64 and a.flags["OWNDATA"]
+        assert a.tolist() == jdai.loads(doc % ("double", order), format="json").tolist()
+        del junk

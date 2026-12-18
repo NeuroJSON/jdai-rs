@@ -482,8 +482,11 @@ fn half_complex_to_numpy<'py>(a: &NdArray, py: Python<'py>) -> PyResult<Bound<'p
         }
     }
 
-    // SAFETY: ENSURECOPY makes numpy copy the widened pairs in (so `widened`
-    // need not outlive the array); the descr, dims and strides are live.
+    // SAFETY: a null data pointer makes numpy allocate (and own) the array's
+    // memory; the widened pairs are copied into it below. (Passing `widened`
+    // itself wrapped a buffer freed on return: PyArray_NewFromDescr neither
+    // copies for ENSURECOPY nor keeps OWNDATA for memory it is given.) The
+    // descr, dims and strides are live.
     let obj = unsafe {
         let arr_type = PY_ARRAY_API.get_type_object(py, NpyTypes::PyArray_Type);
         PY_ARRAY_API.PyArray_NewFromDescr(
@@ -493,8 +496,8 @@ fn half_complex_to_numpy<'py>(a: &NdArray, py: Python<'py>) -> PyResult<Bound<'p
             nd as c_int,
             dims.as_mut_ptr(),
             strides.as_mut_ptr(),
-            widened.as_mut_ptr() as *mut c_void,
-            NPY_ARRAY_WRITEABLE | NPY_ARRAY_OWNDATA | numpy::npyffi::NPY_ARRAY_ENSURECOPY,
+            ptr::null_mut(),
+            NPY_ARRAY_WRITEABLE,
             ptr::null_mut(),
         )
     };
@@ -502,6 +505,12 @@ fn half_complex_to_numpy<'py>(a: &NdArray, py: Python<'py>) -> PyResult<Bound<'p
         return Err(pyo3::exceptions::PyValueError::new_err(
             "jdai: could not create the numpy array",
         ));
+    }
+    // SAFETY: the new array holds n complex64 values (2n f32) in the layout of
+    // the strides given, the same layout `widened` has.
+    unsafe {
+        let data = (*(obj as *mut numpy::npyffi::PyArrayObject)).data as *mut f32;
+        ptr::copy_nonoverlapping(widened.as_ptr(), data, n * 2);
     }
 
     // as in ndarray_to_py: hold the dtype past the `descr` bound's drop
