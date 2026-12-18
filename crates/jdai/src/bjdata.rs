@@ -1613,4 +1613,48 @@ mod tests {
         let e = parse(&d, &ReadOptions::default()).unwrap_err();
         assert!(e.to_string().contains("nested too deeply"), "{e}");
     }
+
+    #[test]
+    fn structure_of_arrays_with_nested_fields() {
+        let o = ReadOptions::default();
+        let rd = |b: &[u8]| parse(b, &o);
+        // a field of two uniform uint8 pairs: each record's field is a 2 x 2 array
+        let mut b = b"[${U\x01a[[UU][UU]]}#U\x02".to_vec();
+        b.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let v = rd(&b).unwrap();
+        assert_eq!(v.size(), 2);
+        let f = v.at_index(1).unwrap().get("a").unwrap();
+        let a = f.as_ndarray().unwrap();
+        assert_eq!(
+            (a.dims.clone(), a.bytes().to_vec()),
+            (vec![2, 2], vec![5, 6, 7, 8])
+        );
+        // a field of a uint8 and a pair (not uniform): a list per record
+        let mut b = b"[${U\x01a[U[UU]]}#U\x02".to_vec();
+        b.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
+        let v = rd(&b).unwrap();
+        assert_eq!(v.at_index(0).unwrap().get("a").unwrap().size(), 2);
+        // the same tables column-major (an object of columns)
+        let mut b = b"{${U\x01a[UU]U\x01bT}#U\x02".to_vec();
+        b.extend_from_slice(&[1, 2, 3, 4, b'T', b'F']);
+        assert!(rd(&b).is_ok());
+        let mut b = b"{${U\x01a[[UU][UU]]}#U\x02".to_vec();
+        b.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(rd(&b).is_ok());
+        // an N-D count of records
+        let mut b = b"[${U\x01aU}#[$U#U\x02\x02\x02".to_vec();
+        b.extend_from_slice(&[1, 2, 3, 4]);
+        assert!(rd(&b).is_ok());
+        // errors: a schema with no fields, no schema, a negative dimension, a typed array of
+        // an unknown type, a count larger than the data
+        for bad in [
+            &b"[${}#U\x01"[..],
+            b"[$#U\x01",
+            b"[$U#[$i#U\x01\xff",
+            b"[$q#U\x02\x01\x02",
+            b"[$U#l\x00\x00\x10\x00\x01",
+        ] {
+            assert!(rd(bad).is_err(), "{bad:?}");
+        }
+    }
 }
