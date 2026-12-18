@@ -2426,6 +2426,23 @@ struct ms_ctx {
     int kept_cap;
 };
 
+/* mexCallMATLAB for the callbacks the Rust code makes: an error in the called
+ * function comes back as a nonzero return instead of being raised. Raised, it
+ * would unwind through the Rust frames below the callback (a C++ exception in
+ * Octave 7 and later and in MATLAB), and Rust aborts the process on a foreign
+ * exception; a missing zstdencode (no ZMat) took Octave down that way. */
+static int call_trapped(int nout, mxArray **out, int nin, mxArray **in, const char *fn)
+{
+    mxArray *ex = mexCallMATLABWithTrap(nout, out, nin, in, fn);
+
+    if (ex) {
+        mxDestroyArray(ex);
+        *out = NULL;
+        return 1;
+    }
+    return 0;
+}
+
 /* jdataencode of a value MessagePack has no form for (the gateway's encoded): the
  * options with the compression in effect, Base64 0 and UseArrayZipSize 0. */
 static int do_jdataencode_cb(void *ctx, const jd_sval *v, jd_sval **out)
@@ -2466,7 +2483,7 @@ static int do_jdataencode_cb(void *ctx, const jd_sval *v, jd_sval **out)
     args[nargs++] = mxCreateDoubleScalar(0);
     args[nargs++] = mc->jdopt;
 
-    err = mexCallMATLAB(1, &y, nargs, args, "jdataencode");
+    err = call_trapped(1, &y, nargs, args, "jdataencode");
     mxDestroyArray(args[0]);
     mxDestroyArray(args[1]);
     mxDestroyArray(args[2]);
@@ -2521,7 +2538,7 @@ static int do_compress_cb(void *ctx, const char *method, const jd_sval *v,
     fname = (char *)mxCalloc((size_t)strlen(method) + 8, 1);
     sprintf(fname, "%sencode", method);
 
-    err = mexCallMATLAB(1, &z, 1, &raw_mx, fname);
+    err = call_trapped(1, &z, 1, &raw_mx, fname);
     mxFree(fname);
     mxDestroyArray(raw_mx);
 
