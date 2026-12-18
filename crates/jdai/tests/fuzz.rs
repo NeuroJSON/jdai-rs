@@ -12,6 +12,30 @@ use jdai::api::{load_bytes, save_bytes, Format, LoadOptions, SaveOptions};
 use jdai::value::{NdArray, Order};
 use jdai::{DType, Value};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Mutex;
+
+/// The first panic's place and message, from whichever thread it happened on (a panic in
+/// one of the decoder's worker threads reaches the test as "a scoped thread panicked").
+static FIRST: Mutex<String> = Mutex::new(String::new());
+
+fn record_panics() {
+    std::panic::set_hook(Box::new(|info| {
+        let mut f = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+        if f.is_empty() {
+            let msg = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            *f = format!(
+                "{} at {}",
+                msg,
+                info.location().map(|l| l.to_string()).unwrap_or_default()
+            );
+        }
+    }));
+}
 
 struct Rng(u64);
 
@@ -319,7 +343,7 @@ fn readers_and_writers_never_panic() {
     let runs = env_u64("JDAI_FUZZ_RUNS", 4000);
     let mut r = Rng(env_u64("JDAI_FUZZ_SEED", 0x9E37_79B9_7F4A_7C15) | 1);
     let quiet = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    record_panics();
     let mut failed: Option<(String, Vec<u8>)> = None;
 
     for run in 0..runs {
@@ -339,12 +363,8 @@ fn readers_and_writers_never_panic() {
             Format::Yaml,
         ][r.below(6)];
         let decode = r.below(4) != 0;
-        if let Err(e) = catch_unwind(AssertUnwindSafe(|| round(&d, f, decode))) {
-            let msg = e
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| e.downcast_ref::<String>().cloned())
-                .unwrap_or_default();
+        if catch_unwind(AssertUnwindSafe(|| round(&d, f, decode))).is_err() {
+            let msg = FIRST.lock().unwrap_or_else(|e| e.into_inner()).clone();
             failed = Some((format!("{f:?} decode={decode}: {msg}"), d));
             break;
         }
@@ -352,11 +372,14 @@ fn readers_and_writers_never_panic() {
     std::panic::set_hook(quiet);
 
     if let Some((what, d)) = failed {
-        panic!(
+        // (printed as well: the two tests share the panic hook, and one may hide the other's)
+        let report = format!(
             "a panic reading {what}\ninput ({} bytes): {}",
             d.len(),
             hex(&d)
         );
+        eprintln!("{report}");
+        panic!("{report}");
     }
 }
 
@@ -381,7 +404,7 @@ fn decompressors_never_panic() {
         .collect();
     assert!(streams.len() >= 6, "{} codecs", streams.len());
     let quiet = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    record_panics();
     let mut failed: Option<(String, Vec<u8>)> = None;
 
     for _ in 0..runs {
@@ -392,7 +415,8 @@ fn decompressors_never_panic() {
             ..Default::default()
         };
         if catch_unwind(AssertUnwindSafe(|| decompress(m, &d, &o))).is_err() {
-            failed = Some((m.to_string(), d));
+            let msg = FIRST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            failed = Some((format!("{m}: {msg}"), d));
             break;
         }
     }
