@@ -3009,4 +3009,86 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(load("/no/such/file.yaml", &JsonReadOptions::default()).is_err());
     }
+
+    #[test]
+    fn strings_that_look_typed_round_trip_as_strings() {
+        // the writer quotes text that YAML 1.1 would read as another type; every one reads
+        // back as the same string, alone and as a mapping value and a list item
+        let texts = [
+            "0b1010",
+            "0b1_0",
+            "0x1F",
+            "0x_1F",
+            "0o17",
+            "017",
+            "1_000",
+            "+12",
+            "-.5",
+            ".5",
+            "1.",
+            "1e3",
+            "1E+3",
+            "-1e-3",
+            ".inf",
+            "-.INF",
+            ".NaN",
+            "1:30",
+            "1:30:00",
+            "190:20:30.15",
+            "-1:30",
+            "2001-12-14",
+            "2001-12-14t21:59:43.10-05:00",
+            "2001-12-14 21:59:43.10 +5",
+            "~",
+            "null",
+            "Null",
+            "Yes",
+            "on",
+            "OFF",
+            "y",
+            "<<",
+            "=",
+            "12e",
+            "0x",
+            "1:",
+            ":1",
+            "- a",
+            "a: b",
+            "#c",
+            "x #y",
+            "'q'",
+            "\"d\"",
+            "[1]",
+            "{a}",
+            "&a",
+            "*a",
+            "!t",
+            "|",
+            ">",
+            "%d",
+            "@x",
+            "`b",
+            " lead",
+            "trail ",
+            "",
+            "multi\nline",
+            "tab\there",
+        ];
+        for t in texts {
+            let v = Value::string(t);
+            let back = parse(
+                &dump(&v, &YamlWriteOptions::default()).unwrap(),
+                &JsonReadOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(back.as_str().unwrap(), t, "{t:?} alone");
+            let mut o = Value::object();
+            o.set("k", t);
+            o.set("l", Value::list(vec![Value::string(t)]));
+            let y = dump(&o, &YamlWriteOptions::default()).unwrap();
+            let back = parse(&y, &JsonReadOptions::default()).unwrap();
+            assert_eq!(back["k"].as_str().unwrap(), t, "{t:?} in {y}");
+            assert_eq!(back["l"][0].as_str().unwrap(), t, "{t:?} in {y}");
+        }
+    }
 }
