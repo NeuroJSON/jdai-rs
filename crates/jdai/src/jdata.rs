@@ -520,7 +520,8 @@ fn payload_of(z: &Value) -> Result<Payload<'_>> {
 
     if z.is_string() {
         return Ok(Payload {
-            p: Cow::Owned(base64::decode(z.as_str().unwrap().as_bytes())?),
+            // (its bytes: a JSON string need not be UTF-8)
+            p: Cow::Owned(base64::decode(z.as_bytes()?)?),
             text: true,
         });
     }
@@ -4710,6 +4711,18 @@ mod tests {
         .unwrap();
         let v = crate::api::load_bytes(&z, &Default::default()).unwrap();
         assert_eq!(v.as_ndarray().unwrap().numel(), 4 << 20);
+    }
+
+    #[test]
+    fn a_payload_string_that_is_not_utf8_is_an_error_not_a_panic() {
+        // a raw 0xFF byte in the JSON string: its bytes are not UTF-8; the payload is Base64
+        // text, read from the bytes (as_str().unwrap() panicked)
+        let doc = json::parse_bytes(
+            b"{\"_ArrayType_\":\"uint8\",\"_ArraySize_\":[4],\"_ArrayZipType_\":\"zlib\",\"_ArrayZipSize_\":[1,4],\"_ArrayZipData_\":\"eJx\xff\"}",
+            &JsonReadOptions::default(),
+        )
+        .unwrap();
+        assert!(decode(&doc, &DecodeOptions::default()).is_err());
     }
 
     #[test]
