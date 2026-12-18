@@ -115,7 +115,8 @@ echo "== matlab-test: options against jsonlab's .m code =="
 out=$(run_m "addpath('$here'); test_mex_extra('$jsonlab');" 2>&1)
 echo "$out" | grep -E "^test_mex_extra" || true
 if ! echo "$out" | grep -qE "^test_mex_extra: same [0-9]+"; then
-    echo "make matlab-test: test_mex_extra did not finish" >&2
+    echo "make matlab-test: test_mex_extra did not finish; the end of its output:" >&2
+    echo "$out" | grep -vE "^test_mex_extra" | tail -20 >&2
     exit 1
 fi
 if ! echo "$out" | grep -qE "strict failures 0$"; then
