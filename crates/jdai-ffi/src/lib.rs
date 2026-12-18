@@ -1443,6 +1443,100 @@ pub static JData: jdai_api = jdai_api {
 mod tests {
     use super::*;
 
+    fn last() -> String {
+        unsafe { CStr::from_ptr(jdai_last_error()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Null values, values of the wrong kind and out-of-range indices are error
+    /// returns with a message, from every accessor.
+    #[test]
+    fn null_and_wrong_kind_arguments_are_errors() {
+        let null: *const jdai_value = ptr::null();
+        let mut n = 0usize;
+        unsafe {
+            assert_eq!(jdai_kind_of(null), -1);
+            assert_eq!(jdai_size(null), 0);
+            assert_eq!(jdai_get_bool(null), 0);
+            assert_eq!(jdai_get_double(null), 0.0);
+            assert_eq!(jdai_get_int64(null), 0);
+            assert_eq!(jdai_get_uint64(null), 0);
+            assert_eq!(jdai_number_dtype(null), -1);
+            assert!(jdai_get_string(null, &mut n).is_null());
+            assert!(jdai_array_get(null, 0).is_null());
+            assert!(jdai_object_key(null, 0, &mut n).is_null());
+            assert!(jdai_object_value(null, 0).is_null());
+            assert!(jdai_copy(null).is_null());
+            assert_eq!(jdai_equal(null, null), 0);
+            assert_eq!(jdai_nd_dtype(null), -1);
+            assert_eq!(jdai_nd_ndim(null), 0);
+            assert_eq!(jdai_nd_order(null), -1);
+            assert_eq!(jdai_nd_is_complex(null), 0);
+            assert!(jdai_nd_data(null, &mut n).is_null());
+            assert!(jdai_nd_mutable_data(ptr::null_mut()).is_null());
+            assert_eq!(jdai_ext_type(null), 0);
+            assert!(jdai_ext_data(null, &mut n).is_null());
+            assert!(jdai_load_buffer(ptr::null(), 5, 0, 0).is_null());
+            assert!(last().contains("null buffer"));
+            assert!(jdai_from_bjdata(ptr::null(), 3).is_null());
+            assert!(jdai_save_buffer(null, ptr::null(), &mut n).is_null());
+            assert!(jdai_to_bjdata(null, &mut n).is_null());
+
+            // a string where a number, an array, an object or an N-D array is asked for
+            let s = jdai_new_text(c"text".as_ptr());
+            assert_eq!(jdai_get_double(s), 0.0);
+            assert!(last().contains("not a number"));
+            assert_eq!(jdai_get_int64(s), 0);
+            assert_eq!(jdai_get_uint64(s), 0);
+            assert_eq!(jdai_number_dtype(s), -1);
+            assert!(jdai_array_get(s, 0).is_null());
+            assert!(jdai_object_key(s, 0, &mut n).is_null());
+            assert!(jdai_object_value(s, 0).is_null());
+            assert_eq!(jdai_nd_dtype(s), -1);
+            let mut dims = [0u64; 4];
+            jdai_nd_dims(s, dims.as_mut_ptr());
+            jdai_nd_dims(s, ptr::null_mut());
+            assert!(last().contains("null dims"));
+            assert!(jdai_nd_mutable_data(s).is_null());
+            assert_eq!(jdai_ext_type(s), 0);
+            assert_eq!(jdai_array_append(s, jdai_new_null()), -1);
+            assert_eq!(jdai_object_set(s, c"k".as_ptr(), jdai_new_null()), -1);
+            assert_eq!(jdai_kind_of(s), 3); // JDAI_STRING
+
+            // indices past the end; a numeric N-D array's dtype from jdai_number_dtype
+            let a = jdai_new_array();
+            assert!(jdai_array_get(a, 3).is_null());
+            assert!(last().contains("out of range"));
+            let o = jdai_new_object();
+            assert!(jdai_object_key(o, 3, &mut n).is_null());
+            assert!(jdai_object_value(o, 3).is_null());
+            let v8: [u8; 3] = [1, 2, 3];
+            let nd = jdai_new_vector(0, 3, v8.as_ptr());
+            assert_eq!(jdai_number_dtype(nd), 0);
+            assert_eq!(jdai_kind_of(jdai_array_get(a, 0)), -1);
+            assert!(jdai_new_ndarray(10, 2, ptr::null(), 0, 0, ptr::null()).is_null());
+            assert!(last().contains("null dims"));
+
+            // every dtype code and kind code round trips
+            for t in 0..14 {
+                let one = jdai_new_number(t, 1.0);
+                let back = jdai_number_dtype(one);
+                assert!(back >= 0, "dtype {t}");
+                jdai_free(one);
+                let m = jdai_new_matrix(t, 1, 1, [0u8; 16].as_ptr());
+                if !m.is_null() {
+                    assert_eq!(jdai_nd_dtype(m), t, "matrix dtype {t}");
+                    jdai_free(m);
+                }
+            }
+            assert_eq!(jdai_kind_of(jdai_new_null()), 0);
+            for p in [s, a, o, nd] {
+                jdai_free(p);
+            }
+        }
+    }
+
     /// A failed save_buffer, dumps or to_bjdata returns NULL, as documented (an
     /// empty result was copied out as a 1-byte buffer).
     #[test]
