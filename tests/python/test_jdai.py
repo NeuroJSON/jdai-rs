@@ -1307,3 +1307,101 @@ def test_half_complex_arrays_own_their_data():
         assert a.dtype == np.complex64 and a.flags["OWNDATA"]
         assert a.tolist() == jdai.loads(doc % ("double", order), format="json").tolist()
         del junk
+
+
+def test_option_and_argument_errors(tmp_path):
+    # options the module refuses, and arguments of the wrong type
+    v = {"a": np.arange(6.0).reshape(2, 3), "s": "x"}
+    for bad in (
+        dict(order="Z"),
+        dict(soa="sideways"),
+    ):
+        with pytest.raises(ValueError):
+            jdai.loads(jdai.dumps(v), **bad)
+    for bad in (
+        dict(compression=[]),
+        dict(compression=["zlib", "nosuch"]),
+        dict(soa="diagonal"),
+        dict(nonfinite="maybe"),
+    ):
+        with pytest.raises(ValueError):
+            jdai.dumps(v, **bad)
+    with pytest.raises(TypeError):
+        jdai.loads(12345)
+    with pytest.raises(TypeError):
+        jdai.load(3.5)
+
+    class BadPath:
+        def __fspath__(self):
+            return 7
+
+    with pytest.raises(TypeError):
+        jdai.load(BadPath())
+
+    class BadReader:
+        def read(self):
+            return 12
+
+    with pytest.raises(TypeError):
+        jdai.load(BadReader())
+
+
+def test_paths_options_and_extensions(tmp_path):
+    v = {
+        "a": np.arange(24, dtype=np.int16).reshape(2, 3, 4),
+        "t": [1.5, float("nan"), float("inf")],
+    }
+    # a path as bytes, through __fspath__ returning bytes, and a file object of str
+    p = tmp_path / "x.json"
+    jdai.save(v, str(p))
+
+    class BytesPath:
+        def __fspath__(self):
+            return os.fsencode(str(p))
+
+    a = jdai.load(BytesPath())
+    assert np.array_equal(a["a"], v["a"])
+    assert np.array_equal(jdai.load(io.StringIO(p.read_text()))["a"], v["a"])
+    # compression as a list of codecs (applied in turn), chunks as one number, soa as a bool,
+    # indent as a string and as 0, nonfinite as null and literal, msgpack by its short name
+    b = jdai.dumps(v, compression=["zlib", "base64"], compress_min=0)
+    assert np.array_equal(jdai.loads(b)["a"], v["a"])
+    b = jdai.dumps(v, compression="zlib", compress_min=0, chunks=2)
+    assert np.array_equal(jdai.loads(b)["a"], v["a"])
+    recs = [{"x": i, "y": float(i)} for i in range(5)]
+    for soa in (True, False):
+        assert jdai.loads(jdai.dumps(recs, soa=soa)) == recs
+    t = jdai.dumps(v, format="json", indent="\t")
+    assert "\t" in t
+    t0 = jdai.dumps(v, format="json", indent=0)
+    assert "\n" in t0 and "\n " not in t0
+    assert "null" in jdai.dumps({"t": [float("nan")]}, format="json", nonfinite="null")
+    assert "NaN" in jdai.dumps({"t": [float("nan")]}, format="json", nonfinite="literal")
+    m = jdai.dumps(v, format="msgpack")
+    assert np.array_equal(jdai.loads(m, format="msgpack")["a"], v["a"])
+    # an extension value: its type and data are read and written as attributes
+    e = jdai.Extension(3, b"ab")
+    e.type = 9
+    e.data = b"xyz"
+    assert e.type == 9 and e.data == b"xyz" and "9" in repr(e)
+    back = jdai.loads(jdai.dumps({"e": e}))
+    assert back["e"] == e
+
+
+def test_region_errors(tmp_path):
+    p = tmp_path / "r.jdb"
+    a = np.arange(100, dtype=np.float32).reshape(10, 10)
+    jdai.save({"a": a, "s": "text"}, str(p), compression="zlib", compress_min=0, chunks=[5, 5])
+    assert np.array_equal(jdai.load_region(str(p), "a", (slice(2, 7), slice(1, 9))), a[2:7, 1:9])
+    # an integer index drops its axis, as numpy's does
+    r = jdai.load_region(str(p), "a", (3, slice(None)))
+    assert r.shape == (10,) and np.array_equal(r, a[3])
+    with pytest.raises(KeyError):
+        jdai.load_region(str(p), "missing", (slice(0, 1), slice(0, 1)))
+    with pytest.raises((IndexError, ValueError)):
+        jdai.load_region(str(p), "a", (slice(0, 1), slice(0, 1), slice(0, 1)))
+    with pytest.raises((IndexError, ValueError)):
+        jdai.load_region(str(p), "a", (12, slice(0, 1)))
+    # a file saved without a table has none to read; a scan finds its members
+    assert jdai.mmap(str(p)) is None
+    assert isinstance(jdai.mmap(str(p), scan=True), list)
