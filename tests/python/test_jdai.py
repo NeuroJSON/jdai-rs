@@ -1425,3 +1425,54 @@ def test_mmap_tables_from_sidecar_files(tmp_path):
         # a sidecar that is not a table is no table
         sidecar.write_bytes(b"not a table")
         assert jdai.mmap(str(p)) is None
+
+
+def test_numpy_scalars_big_ints_and_region_updates(tmp_path):
+    # numpy scalars of every type, as values and in lists
+    for x in (
+        np.int8(-3),
+        np.uint8(200),
+        np.int16(-300),
+        np.uint16(60000),
+        np.int32(-7),
+        np.uint32(4000000000),
+        np.int64(-5),
+        np.uint64(2**63 + 1),
+        np.float16(1.5),
+        np.float32(2.5),
+        np.float64(3.25),
+        np.bool_(True),
+    ):
+        for fmt in ("bjdata", "json", "msgpack"):
+            back = jdai.loads(jdai.dumps({"x": x, "l": [x, x]}, format=fmt), format=fmt)
+            assert back["x"] == x and list(back["l"]) == [x, x], (x, fmt)
+    # integers of every BJData width
+    ints = [
+        0,
+        255,
+        256,
+        -129,
+        65535,
+        65536,
+        4294967295,
+        4294967296,
+        -(2**40),
+        2**63 - 1,
+        2**64 - 1,
+    ]
+    assert jdai.loads(jdai.dumps(ints)) == ints
+    # region updates: a stepped slice is refused, an empty region writes nothing, an array
+    # that is not stored in tiles is refused (jdai.update rewrites it)
+    p = tmp_path / "u.pmat"  # (a JSON-Mmap table: regions are updated in place)
+    a = np.arange(100, dtype=np.float32).reshape(10, 10)
+    jdai.save({"a": a}, str(p), compression="zlib", compress_min=0, chunks=[5, 5])
+    with pytest.raises((IndexError, ValueError)):
+        jdai.update_region(
+            str(p), "a", (slice(0, 10, 2), slice(0, 2)), np.zeros((5, 2), np.float32)
+        )
+    jdai.update_region(str(p), "a", (slice(3, 3), slice(0, 2)), np.zeros((0, 2), np.float32))
+    assert np.array_equal(jdai.load(str(p))["a"], a)
+    q = tmp_path / "plain.pmat"
+    jdai.save({"a": a}, str(q))
+    with pytest.raises(ValueError, match="not an array stored in N-D tiles"):
+        jdai.update_region(str(q), "a", (slice(1, 3), slice(2, 4)), np.full((2, 2), -1, np.float32))
