@@ -1204,6 +1204,69 @@ mod tests {
         assert_eq!(got, a);
     }
 
+    /// A document streamed through a DecodingBuilder (emit's events) reads as
+    /// jdata::decode reads it, in each order mode: annotations holding nulls,
+    /// booleans, unsigned and real numbers and big numbers among their members,
+    /// annotations nested in lists and objects, a whole annotation given at once.
+    #[test]
+    fn streamed_documents_decode_as_decode_does() {
+        let o = crate::json::JsonReadOptions {
+            integers: true,
+            ..Default::default()
+        };
+        let texts = [
+            r#"{"a":{"_ArrayType_":"uint8","_ArraySize_":[2,2],"_ArrayData_":[1,2,3,4]},"b":[null,true,false,1.5,18446744073709551615]}"#,
+            r#"[{"_ArrayType_":"double","_ArraySize_":[3],"_ArrayData_":[1,null,3]},{"x":{"_ArrayType_":"logical","_ArraySize_":[2],"_ArrayData_":[true,false]}}]"#,
+            r#"{"m":{"_ArrayType_":"single","_ArraySize_":[2,3],"_ArrayOrder_":"c","_ArrayData_":[1,2,3,4,5,6]},"s":"t","n":null,"f":false}"#,
+            r#"{"c":{"_ArrayType_":"double","_ArraySize_":[2],"_ArrayIsComplex_":true,"_ArrayData_":[[1,2],[3,4]]},"e":{"_ArrayType_":"int8","_ArraySize_":[0],"_ArrayData_":[]}}"#,
+            r#"{"keep":{"_ArrayType_":"double","_ArraySize_":[2],"_ArrayData_":[1,2],"_ArrayLabel_":"extra"},"big":1e400,"neg":-1e400}"#,
+            r#"{"_DataInfo_":{"author":"x","n":1},"v":{"_ArrayType_":"uint16","_ArraySize_":[2],"_ArrayData_":[7,8]}}"#,
+        ];
+        for t in texts {
+            let doc = crate::json::parse_bytes(t.as_bytes(), &o).unwrap();
+            for order in [OrderMode::Keep, OrderMode::RowMajor, OrderMode::ColMajor] {
+                let d = DecodeOptions {
+                    order,
+                    ..DecodeOptions::default()
+                };
+                // (a document decode refuses must fail streamed as well)
+                let want = jdata::decode(&doc, &d);
+                let mut target = ValueBuilder::default();
+                let got = {
+                    let mut b = DecodingBuilder::new(&mut target, &d);
+                    assert_eq!(b.options().order, order);
+                    emit(&doc, &mut b)
+                };
+                match want {
+                    Ok(w) => {
+                        assert!(got.is_ok(), "{t} {order:?}: {got:?}");
+                        assert_eq!(target.roots()[0], w, "{t} {order:?}");
+                    }
+                    Err(_) => assert!(got.is_err(), "{t} {order:?}"),
+                }
+            }
+        }
+        // a big number and a whole annotation, as a reader hands them over
+        let mut target = ValueBuilder::default();
+        {
+            let mut b = DecodingBuilder::new(&mut target, &DecodeOptions::default());
+            b.begin_array(3).unwrap();
+            b.bignum(b"123456789012345678901234567890").unwrap();
+            let ann = crate::json::parse_bytes(
+                br#"{"_ArrayType_":"int32","_ArraySize_":[2],"_ArrayData_":[5,6]}"#,
+                &o,
+            )
+            .unwrap();
+            b.value(ann).unwrap();
+            b.uinteger(7, DType::UInt8).unwrap();
+            b.end_array().unwrap();
+        }
+        let root = &target.roots()[0];
+        assert!(root.at_index(0).unwrap().is_bignum());
+        assert!(root.at_index(1).unwrap().is_ndarray());
+        assert_eq!(root.at_index(2).unwrap().as_u64().unwrap(), 7);
+    }
+
     #[test]
     fn a_broken_annotation_is_reported() {
         // _ArrayType_ names no element type: the decode fails, and the error
