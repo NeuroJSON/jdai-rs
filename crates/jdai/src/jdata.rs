@@ -4713,6 +4713,164 @@ mod tests {
         assert_eq!(v.as_ndarray().unwrap().numel(), 4 << 20);
     }
 
+    /// Base64 text of method's stream of bytes (for documents made in the tests).
+    fn zb64(method: &str, bytes: &[u8]) -> String {
+        let z = zmat::compress(method, bytes, 0, &zmat::Options::default()).unwrap();
+        String::from_utf8(jdai_codecs::base64::encode(&z, 0)).unwrap()
+    }
+
+    fn le_i16(v: &[i16]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    fn be_i16(v: &[i16]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_be_bytes()).collect()
+    }
+
+    /// A JSON document decoded as load does it: numeric lists as N-D arrays, integers kept.
+    fn dec(doc: &str) -> Result<Value> {
+        let o = JsonReadOptions {
+            integers: true,
+            numeric_arrays: true,
+            ..Default::default()
+        };
+        decode(
+            &json::parse_bytes(doc.as_bytes(), &o)?,
+            &DecodeOptions::default(),
+        )
+    }
+
+    #[test]
+    fn decoding_corners() {
+        // a big-endian payload, real and complex (the elements are swapped)
+        let doc = format!(
+            "{{\"_ArrayType_\":\"int16\",\"_ArraySize_\":[3],\"_ArrayZipType_\":\"zlib\",\"_ArrayZipEndian_\":\"big\",\"_ArrayZipSize_\":[1,3],\"_ArrayZipData_\":\"{}\"}}",
+            zb64("zlib", &be_i16(&[1, -2, 300]))
+        );
+        let v = dec(&doc).unwrap();
+        assert_eq!(djson(&v), "[1,-2,300]");
+        let doc = format!(
+            "{{\"_ArrayType_\":\"int16\",\"_ArraySize_\":[2],\"_ArrayIsComplex_\":true,\"_ArrayZipType_\":\"zlib\",\"_ArrayZipEndian_\":\"big\",\"_ArrayZipSize_\":[2,2],\"_ArrayZipData_\":\"{}\"}}",
+            zb64("zlib", &be_i16(&[1, 2, 3, 4]))
+        );
+        let c = dec(&doc).unwrap();
+        let a = c.as_ndarray().unwrap();
+        // real parts 1, 2 and imaginary parts 3, 4: element 0 is 1 + 3i
+        assert!(a.complex && a.get(0) == 1.0 && a.get(1) == 2.0);
+        assert_eq!(a.bytes()[2..4], 3i16.to_le_bytes());
+        // a big-endian payload in a column-major 2x2 (through the transposing buffer)
+        let doc = format!(
+            "{{\"_ArrayType_\":\"int16\",\"_ArraySize_\":[2,2],\"_ArrayOrder_\":\"c\",\"_ArrayZipType_\":\"zlib\",\"_ArrayZipEndian_\":\"big\",\"_ArrayZipSize_\":[1,4],\"_ArrayZipData_\":\"{}\"}}",
+            zb64("zlib", &be_i16(&[1, 2, 3, 4]))
+        );
+        let v = dec(&doc).unwrap();
+        assert_eq!(v.as_ndarray().unwrap().get(1), 2.0);
+        // a compressed logical array: any nonzero byte is true
+        let doc = format!(
+            "{{\"_ArrayType_\":\"logical\",\"_ArraySize_\":[4],\"_ArrayZipType_\":\"zlib\",\"_ArrayZipSize_\":[1,4],\"_ArrayZipData_\":\"{}\"}}",
+            zb64("zlib", &[0, 7, 1, 255])
+        );
+        let v = dec(&doc).unwrap();
+        assert_eq!(v.as_ndarray().unwrap().bytes(), &[0, 1, 1, 1]);
+        let doc = "{\"_ArrayType_\":\"logical\",\"_ArraySize_\":[2,2],\"_ArrayOrder_\":\"c\",\"_ArrayData_\":[0,3,1,0]}";
+        assert_eq!(
+            dec(doc)
+                .unwrap()
+                .as_ndarray()
+                .unwrap()
+                .bytes()
+                .iter()
+                .filter(|&&b| b == 1)
+                .count(),
+            2
+        );
+        // chunks: one stored as a typed array (an uncompressed chunk, as BJData can hold one:
+        // any type but uint8, which is a byte stream), one compressed; the error for a typed
+        // chunk of the wrong size
+        let chunked = |first: &[i16]| {
+            let mut t =
+                NdArray::make(DType::Int16, &[first.len() as u64], Order::RowMajor, false).unwrap();
+            t.bytes_mut().copy_from_slice(&le_i16(first));
+            let mut a = Value::object();
+            a.set("_ArrayType_", "int16");
+            a.set("_ArraySize_", Value::list(vec![Value::from(4)]));
+            a.set("_ArrayChunks_", Value::list(vec![Value::from(2)]));
+            a.set("_ArrayZipType_", "zlib");
+            a.set(
+                "_ArrayZipSize_",
+                Value::list(vec![Value::from(1), Value::from(4)]),
+            );
+            a.set(
+                "_ArrayZipData_",
+                Value::list(vec![
+                    Value::nd(t),
+                    Value::string(zb64("zlib", &le_i16(&[7, 8]))),
+                ]),
+            );
+            decode(&a, &DecodeOptions::default())
+        };
+        assert_eq!(djson(&chunked(&[500, 600]).unwrap()), "[500,600,7,8]");
+        assert!(chunked(&[500, 600, 900]).is_err());
+        // a constant chunk (a number for a whole tile), of a number type and of logical
+        let doc = format!(
+            "{{\"_ArrayType_\":\"int16\",\"_ArraySize_\":[4],\"_ArrayChunks_\":[2],\"_ArrayZipType_\":\"zlib\",\"_ArrayZipSize_\":[1,4],\"_ArrayZipData_\":[9,\"{}\"]}}",
+            zb64("zlib", &le_i16(&[7, 8]))
+        );
+        let v = dec(&doc).unwrap();
+        assert_eq!(djson(&v), "[9,9,7,8]");
+        let doc = format!(
+            "{{\"_ArrayType_\":\"logical\",\"_ArraySize_\":[4],\"_ArrayChunks_\":[2],\"_ArrayZipType_\":\"zlib\",\"_ArrayZipSize_\":[1,4],\"_ArrayZipData_\":[true,\"{}\"]}}",
+            zb64("zlib", &[0, 1])
+        );
+        assert_eq!(
+            dec(&doc).unwrap().as_ndarray().unwrap().bytes(),
+            &[1, 1, 0, 1]
+        );
+        // a fill value for tiles that are null
+        let doc = format!(
+            "{{\"_ArrayType_\":\"int16\",\"_ArraySize_\":[4],\"_ArrayChunks_\":[2],\"_ArrayFillValue_\":-1,\"_ArrayZipType_\":\"zlib\",\"_ArrayZipSize_\":[1,4],\"_ArrayZipData_\":[null,\"{}\"]}}",
+            zb64("zlib", &le_i16(&[7, 8]))
+        );
+        assert_eq!(djson(&dec(&doc).unwrap()), "[-1,-1,7,8]");
+        // errors: more chunk dimensions than the size, a chunk count that does not match, a
+        // negative (bit) shuffle, too few numbers, a payload that is not the size declared, a
+        // zlib payload given as lz4
+        let z = zb64("zlib", &le_i16(&[7, 8]));
+        for bad in [
+            format!("{{\"_ArrayType_\":\"int16\",\"_ArraySize_\":[4],\"_ArrayChunks_\":[2,1,1],\"_ArrayZipType_\":\"zlib\",\"_ArrayZipSize_\":[1,4],\"_ArrayZipData_\":[\"{z}\",\"{z}\"]}}"),
+            format!("{{\"_ArrayType_\":\"int16\",\"_ArraySize_\":[4],\"_ArrayChunks_\":[2],\"_ArrayZipType_\":\"zlib\",\"_ArrayZipSize_\":[1,4],\"_ArrayZipData_\":[\"{z}\"]}}"),
+            format!("{{\"_ArrayType_\":\"int16\",\"_ArraySize_\":[4],\"_ArrayShuffle_\":-1,\"_ArrayZipType_\":\"zlib\",\"_ArrayZipSize_\":[1,4],\"_ArrayZipData_\":\"{z}\"}}"),
+            "{\"_ArrayType_\":\"int64\",\"_ArraySize_\":[3],\"_ArrayData_\":[1,2]}".to_string(),
+            "{\"_ArrayType_\":\"uint64\",\"_ArraySize_\":[2,2],\"_ArrayOrder_\":\"c\",\"_ArrayData_\":[1,2,3]}".to_string(),
+            format!("{{\"_ArrayType_\":\"int16\",\"_ArraySize_\":[3],\"_ArrayZipType_\":\"zlib\",\"_ArrayZipSize_\":[1,3],\"_ArrayZipData_\":\"{z}\"}}"),
+            format!("{{\"_ArrayType_\":\"int16\",\"_ArraySize_\":[3],\"_ArrayZipType_\":\"lz4\",\"_ArrayZipSize_\":[1,3],\"_ArrayZipData_\":\"{z}\"}}"),
+        ] {
+            assert!(dec(&bad).is_err(), "{bad}");
+        }
+        // a shuffled payload (_ArrayShuffle_: the element size, 2 bytes) and 64-bit integers exactly
+        let mut sh = vec![0u8; 6];
+        let raw = le_i16(&[1, 2, 3]);
+        for k in 0..3 {
+            sh[k] = raw[2 * k];
+            sh[3 + k] = raw[2 * k + 1];
+        }
+        let doc = format!(
+            "{{\"_ArrayType_\":\"int16\",\"_ArraySize_\":[3],\"_ArrayShuffle_\":2,\"_ArrayZipType_\":\"zlib\",\"_ArrayZipSize_\":[1,3],\"_ArrayZipData_\":\"{}\"}}",
+            zb64("zlib", &sh)
+        );
+        assert_eq!(djson(&dec(&doc).unwrap()), "[1,2,3]");
+        let doc = "{\"_ArrayType_\":\"uint64\",\"_ArraySize_\":[2,2],\"_ArrayOrder_\":\"c\",\"_ArrayData_\":[18446744073709551615,1,2,3]}";
+        let v = dec(doc).unwrap();
+        assert_eq!(v.as_ndarray().unwrap().bytes()[..8], u64::MAX.to_le_bytes());
+        let doc = "{\"_ArrayType_\":\"int64\",\"_ArraySize_\":[2],\"_ArrayIsComplex_\":true,\"_ArrayData_\":[[-9223372036854775808,1],[2,3]]}";
+        assert!(dec(doc).unwrap().as_ndarray().unwrap().complex);
+        // a payload that is not Base64 text: a list of the bytes, and null for no elements
+        let doc = "{\"_ArrayType_\":\"uint8\",\"_ArraySize_\":[2],\"_ArrayZipType_\":\"base64\",\"_ArrayZipSize_\":[1,2],\"_ArrayZipData_\":[1,2]}";
+        assert_eq!(djson(&dec(doc).unwrap()), "[1,2]"); // the bytes as listed
+        let doc = "{\"_ArrayType_\":\"uint8\",\"_ArraySize_\":[0],\"_ArrayZipType_\":\"zlib\",\"_ArrayZipSize_\":[1,0],\"_ArrayZipData_\":null}";
+        assert_eq!(djson(&dec(doc).unwrap()), "[]"); // nothing for nothing
+    }
+
     #[test]
     fn a_payload_string_that_is_not_utf8_is_an_error_not_a_panic() {
         // a raw 0xFF byte in the JSON string: its bytes are not UTF-8; the payload is Base64
