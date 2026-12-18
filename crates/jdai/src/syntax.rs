@@ -1024,4 +1024,41 @@ mod tests {
         let missing = jdata!({"x": 1.0, "y": 2.0});
         assert!(missing.get_as::<Point>().is_err());
     }
+
+    #[test]
+    fn the_remaining_conversions_and_views() {
+        let name = String::from("x");
+        assert_eq!(Value::from(&name).as_str().unwrap(), "x");
+        assert_eq!(Value::from(-3isize).as_i64().unwrap(), -3);
+        let a = NdArray::make(DType::Int16, &[2, 3], Order::RowMajor, false).unwrap();
+        assert!(Value::from(a).is_ndarray());
+        assert_eq!(Value::from(vec![Value::Null, Value::from(1)]).size(), 2);
+        assert_eq!(
+            Value::from(vec![String::from("a"), String::from("b")])[1]
+                .as_str()
+                .unwrap(),
+            "b"
+        );
+        assert!(Value::from(vec![true, false])[0].as_bool().unwrap());
+        // IndexMut with a &String key creates the member
+        let mut o = Value::object();
+        o[&name] = Value::from(5);
+        assert_eq!(o["x"].as_i64().unwrap(), 5);
+        // views: of the wrong kind an error; len and is_empty
+        assert!(Value::from("text").view::<f64>().is_err());
+        assert!(Value::from("text").view_mut::<f64>().is_err());
+        let z = zeros::<f32>(&[2, 2]).unwrap();
+        let v = z.view::<f32>().unwrap();
+        assert_eq!(v.len(), 4);
+        assert!(!v.is_empty());
+        let e = zeros::<f32>(&[0]).unwrap();
+        assert!(e.view::<f32>().unwrap().is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "only a list has items")]
+    fn indexing_a_string_by_number_panics() {
+        let mut s = Value::from("text");
+        s[0] = Value::Null;
+    }
 }
