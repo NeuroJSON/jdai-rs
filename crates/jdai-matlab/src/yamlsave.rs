@@ -458,7 +458,8 @@ impl YamlSaver {
     /// A char value's text: the shim passed it as UTF-8 (the gateway's `chars`,
     /// which is utf8_of of the mxArray's chars).
     fn chars(&self, v: &Sval) -> String {
-        let n = v.numel.max(0) as usize;
+        // nbytes, not numel: a MATLAB char of 1 element is up to 4 UTF-8 bytes
+        let n = v.nbytes.max(0) as usize;
         let data = v.data;
         if data.is_null() || n == 0 {
             return String::new();

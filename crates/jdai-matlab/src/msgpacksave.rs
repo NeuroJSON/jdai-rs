@@ -1224,7 +1224,8 @@ fn data_slice(v: &Sval, n: usize) -> &[u8] {
 /// A char value's text: the shim converted it to UTF-8 (the gateway's `text`,
 /// utf8_of of the mxArray's chars).
 fn text_of(v: &Sval) -> String {
-    let n = v.numel.max(0) as usize;
+    // nbytes, not numel: a MATLAB char of 1 element is up to 4 UTF-8 bytes
+    let n = v.nbytes.max(0) as usize;
     if v.data.is_null() || n == 0 {
         return String::new();
     }
