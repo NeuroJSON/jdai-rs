@@ -31,7 +31,9 @@ function nbad = test_mex_extra(jsonlabdir)
              {'Compression', 'zlib', 'CompressArraySize', 4}, {'UseArrayZipSize', 0}, ...
              {'SoAFormat', 'row'}, {'SoAFormat', 'col', 'SoAThreshold', 0.1}, {'KeepType', 1}, ...
              {'ParseLogical', 1}, {'ForceRootName', 1}, {'Endian', 'B'}, {'PackedArray', 1}, ...
-             {'MessagePack', 1}, {'UBJSON', 1}, {'Debug', 1}, {'JSONP', 'cb'}, {'Indent', 4}};
+             {'MessagePack', 1}, {'UBJSON', 1}, {'Debug', 1}, {'JSONP', 'cb'}, {'Indent', 4}, ...
+             {'Compression', 'labelac'}, {'Compression', 'slabelac'}, {'PreEncode', 0}, ...
+             {'Compression', 'zlib', 'CompressArraySize', 0}};
 
     for s = 1:numel(savers)
         for k = 1:numel(names)
@@ -196,6 +198,15 @@ function v = values()
     v.cplxd = 3 - 4i;
     v.cellnum = {1, single(2), int8(3), 4 + 5i, true};
     v.unicode = char([233 26085 8364]);
+    v.longstr = repmat('a', 1, 300);
+    v.hugestr = repmat('b', 1, 70000);
+    v.negint = int8(-100);
+    v.bigarr = 1:70000;
+    v.labels = uint8(mod(reshape(0:399, 20, 20), 7));
+    v.manycells = num2cell(1:20);
+    for k = 1:20
+        v.manyfields.(sprintf('f%02d', k)) = k;
+    end
     v.big = rand(20, 30) > 0.5;
     if exist('containers.Map')
         v.map = containers.Map({'k1', 'k2'}, {1, 'v'});
