@@ -411,11 +411,15 @@ pub unsafe extern "C" fn jdai_save_buffer(
     n: *mut usize,
 ) -> *mut u8 {
     let so = save_options(o);
-    let r = guard(Vec::new(), || match borrow(v) {
-        Some(v) => api::save_bytes(v, &so),
+    // NULL on failure, as documented (an empty Vec was copied out as a 1-byte buffer)
+    let r = guard(None, || match borrow(v) {
+        Some(v) => api::save_bytes(v, &so).map(Some),
         None => Err(Error::bad("no value")),
     });
-    copy_out(&r, n)
+    match r {
+        Some(b) => copy_out(&b, n),
+        None => ptr::null_mut(),
+    }
 }
 
 /// A copied buffer as C owns it (malloc'd, as the C++ `copy_out` does, so
@@ -1041,7 +1045,7 @@ pub unsafe extern "C" fn jdai_parse(text: *const c_char) -> *mut jdai_value {
 /// compact, else spaces per level.
 #[no_mangle]
 pub unsafe extern "C" fn jdai_dumps(v: *const jdai_value, indent: c_int) -> *mut c_char {
-    let r = guard(String::new(), || match borrow(v) {
+    let r = guard(None, || match borrow(v) {
         Some(v) => {
             let o = JsonWriteOptions {
                 indent: if indent < 0 {
@@ -1052,13 +1056,13 @@ pub unsafe extern "C" fn jdai_dumps(v: *const jdai_value, indent: c_int) -> *mut
                 float_point: true, // 1.0, not 1: a double reads back as a double
                 ..Default::default()
             };
-            json::dump(v, &o)
+            json::dump(v, &o).map(Some)
         }
         None => Err(Error::bad("no value")),
     });
-    if r.is_empty() && borrow(v).is_none() {
+    let Some(r) = r else {
         return ptr::null_mut();
-    }
+    };
     let mut bytes = r.into_bytes();
     bytes.push(0);
     copy_out(&bytes, ptr::null_mut()) as *mut c_char
@@ -1068,7 +1072,7 @@ pub unsafe extern "C" fn jdai_dumps(v: *const jdai_value, indent: c_int) -> *mut
 /// lists.
 #[no_mangle]
 pub unsafe extern "C" fn jdai_to_bjdata(v: *const jdai_value, n: *mut usize) -> *mut u8 {
-    let r = guard(Vec::new(), || match borrow(v) {
+    let r = guard(None, || match borrow(v) {
         Some(v) => {
             let so = SaveOptions {
                 format: Format::Bjdata,
@@ -1077,11 +1081,14 @@ pub unsafe extern "C" fn jdai_to_bjdata(v: *const jdai_value, n: *mut usize) -> 
             // lists stay lists, as the JData class's to_bjdata does
             let mut so = so;
             so.binary.typed_list_min = 0;
-            api::save_bytes(v, &so)
+            api::save_bytes(v, &so).map(Some)
         }
         None => Err(Error::bad("no value")),
     });
-    copy_out(&r, n)
+    match r {
+        Some(b) => copy_out(&b, n),
+        None => ptr::null_mut(),
+    }
 }
 
 /// Read BJData bytes; lists stay lists.
@@ -1435,6 +1442,23 @@ pub static JData: jdai_api = jdai_api {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed save_buffer, dumps or to_bjdata returns NULL, as documented (an
+    /// empty result was copied out as a 1-byte buffer).
+    #[test]
+    fn a_failed_buffer_call_returns_null() {
+        let mut n = 7usize;
+        unsafe {
+            assert!(jdai_save_buffer(ptr::null(), ptr::null(), &mut n).is_null());
+            assert!(jdai_to_bjdata(ptr::null(), &mut n).is_null());
+            assert!(jdai_dumps(ptr::null(), 0).is_null());
+            let v = jdai_new_int64(5);
+            let b = jdai_save_buffer(v, ptr::null(), &mut n);
+            assert!(!b.is_null() && n > 0);
+            jdai_free_buffer(b);
+            jdai_free(v);
+        }
+    }
 
     /// A panic inside a call is an error return with a message, not an abort of
     /// the calling program.
