@@ -2406,7 +2406,7 @@ static int do_jdataencode_cb(void *ctx, const jd_sval *v, jd_sval **out)
             if (strcmp(low, "compression") == 0 || strcmp(low, "compressarraysize") == 0) {
                 mxRemoveField(o, f);
             }
-            mxFree(low);
+            free(low); /* dup_cstr's malloc: MATLAB's mxFree of it aborts in free() */
         }
 
         mxSetFieldByNumber(o, 0, mxAddField(o, "Compression"), mxCreateString(mc->zip));
