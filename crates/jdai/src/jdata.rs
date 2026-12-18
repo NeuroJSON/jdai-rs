@@ -299,12 +299,21 @@ fn number_count(v: &Value) -> u64 {
     }
 }
 
-/// An upper bound on the bytes of a `_ArrayZipData_` payload.
+/// An upper bound on the bytes of a `_ArrayZipData_` payload: a string's text
+/// (Base64 text is longer than its bytes), an NdArray's bytes, 8 per number,
+/// and for a chunked payload (a list) the sum of its chunks.
 fn payload_bound(z: &Value) -> u64 {
     match z {
         Value::Nd(a) => a.nbytes() as u64,
         Value::String(t) | Value::BigNum(t) => t.len() as u64,
-        _ => number_count(z).saturating_mul(8),
+        // the chunks of a chunked payload, together
+        Value::Array(a) => crate::stack::guard(|| {
+            a.items
+                .iter()
+                .fold(0u64, |n, x| n.saturating_add(payload_bound(x)))
+        }),
+        Value::Null | Value::Object(_) => 0,
+        _ => 8,
     }
 }
 
@@ -4701,5 +4710,29 @@ mod tests {
         .unwrap();
         let v = crate::api::load_bytes(&z, &Default::default()).unwrap();
         assert_eq!(v.as_ndarray().unwrap().numel(), 4 << 20);
+    }
+
+    #[test]
+    fn a_chunked_payload_is_bounded_by_the_sum_of_its_chunks() {
+        // 32 MiB of zeros in four zlib chunks of a few KB each: the bound is the
+        // chunks' bytes together, not 8 per chunk
+        let z = crate::api::save_bytes(
+            &crate::value::Value::nd(
+                NdArray::make(DType::UInt8, &[32 << 20], Order::RowMajor, false).unwrap(),
+            ),
+            &crate::api::SaveOptions {
+                format: crate::api::Format::Json,
+                jdata: EncodeOptions {
+                    compression: "zlib".into(),
+                    chunks: vec![8 << 20],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&z).contains("_ArrayChunks_"));
+        let v = crate::api::load_bytes(&z, &Default::default()).unwrap();
+        assert_eq!(v.as_ndarray().unwrap().numel(), 32 << 20);
     }
 }
