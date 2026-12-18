@@ -43,5 +43,6 @@ mod jsonsave;
 mod mmap;
 mod msgpacksave;
 mod node;
+mod printf;
 mod save;
 mod yamlsave;

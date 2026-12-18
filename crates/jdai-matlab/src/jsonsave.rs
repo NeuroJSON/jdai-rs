@@ -4,10 +4,10 @@
 //! savejson: the mxArray tree the shim describes into JSON text, as savejson.m
 //! writes it (after jdataencode.m pre-encodes complex, sparse and N-D arrays).
 //! The port of the gateway's `JsonSaver`; the number formats follow C's printf
-//! (`jdai::ryu::printf_g` for `%g`, Rust's rounding for `%f`/`%d`).
+//! (`printf::sprintf1` for `%f`/`%e`/`%g`, Rust's rounding for `%d`).
 
+use crate::printf::sprintf1;
 use crate::save::{cstr, Sval, Unsupported};
-use jdai::ryu::printf_g;
 use std::collections::HashMap;
 
 // The jd_sval kinds (save.rs).
@@ -61,16 +61,14 @@ pub struct JSo {
     pub has_encoding: i32,
 }
 
-/// A number format: the whole printf format, its conversion and precision, and
-/// the text around it (the gateway's `NumFormat`).
+/// A number format: the whole printf format, its conversion, and the text
+/// around it (the gateway's `NumFormat`).
 pub struct NumFormat {
     fmt: String,
     pre: String,
     post: String,
     flags: String,
     conv: char,
-    /// The explicit precision after a '.', or None when the format has none.
-    prec: Option<usize>,
 }
 
 impl NumFormat {
@@ -112,27 +110,6 @@ impl NumFormat {
 
         let conv = b[e] as char;
 
-        // the precision: the digits after a '.' in the run before the conversion
-        let mut prec = None;
-        let mut j = at + 1;
-        while j < e {
-            if b[j] == b'.' {
-                let mut p = 0usize;
-                let mut any = false;
-                let mut m = j + 1;
-                while m < b.len() && b[m].is_ascii_digit() {
-                    p = p * 10 + (b[m] - b'0') as usize;
-                    any = true;
-                    m += 1;
-                }
-                if any {
-                    prec = Some(p);
-                }
-                break;
-            }
-            j += 1;
-        }
-
         let pre = f[..at].to_string();
         let post = f[e + 1..].to_string();
         let mut flags = String::new();
@@ -153,7 +130,6 @@ impl NumFormat {
             post,
             flags,
             conv,
-            prec,
         })
     }
 
@@ -167,7 +143,7 @@ impl NumFormat {
 
             let mut w = String::from("%");
             for c in self.flags.chars() {
-                if c == '-' || c.is_ascii_digit() || (c == '0' && w.len() > 1) {
+                if c == '-' || ('1'..='9').contains(&c) || (c == '0' && w.len() > 1) {
                     w.push(c);
                 }
             }
@@ -185,31 +161,22 @@ impl NumFormat {
             return Ok(());
         }
 
-        out.push_str(&self.pre);
-
-        match self.conv {
+        let t = match self.conv {
             'd' | 'i' => {
                 if v != v.floor() || v.abs() >= 9007199254740992.0 {
                     return Err(Unsupported("%d formats of fractions".into()));
                 }
-                out.push_str(&self.int_text(v as i64));
+                format!("{}{}{}", self.pre, self.int_text(v as i64), self.post)
             }
-            'f' | 'F' => {
-                let p = self.prec.unwrap_or(6);
-                out.push_str(&format!("{:.*}", p, v));
-            }
-            'e' | 'E' => {
-                let p = self.prec.unwrap_or(6);
-                out.push_str(&sci(v, p, self.conv == 'E'));
-            }
-            _ => {
-                // %g / %G: jdai's printf_g, the precision C defaults to 6
-                let p = self.prec.unwrap_or(6).max(1);
-                out.push_str(&printf_g(v, p));
-            }
+            // the whole format, as the gateway's snprintf(fmt, v)
+            _ => sprintf1(&self.fmt, v),
+        };
+
+        if t.len() >= 512 {
+            return Err(Unsupported("very wide number formats".into()));
         }
 
-        out.push_str(&self.post);
+        out.push_str(&t);
         Ok(())
     }
 
@@ -293,28 +260,6 @@ fn sprintf_s(w: &str, word: &str) -> String {
         format!("{word}{}", " ".repeat(pad))
     } else {
         format!("{}{}", " ".repeat(pad), word)
-    }
-}
-
-/// C's `%e`: d.ddde+XX with at least two exponent digits.
-fn sci(v: f64, prec: usize, upper: bool) -> String {
-    let s = format!("{:.*e}", prec, v);
-    match s.split_once(['e', 'E']) {
-        Some((m, e)) => {
-            let (sign, digits) = match e.split_once(['+', '-']) {
-                Some((sg, d)) => (sg.to_string(), d.parse::<i32>().unwrap_or(0)),
-                None => ("+".to_string(), e.parse::<i32>().unwrap_or(0)),
-            };
-            let a = digits.abs();
-            let es = if a < 10 {
-                format!("e{sign}0{a}")
-            } else {
-                format!("e{sign}{a}")
-            };
-            let es = if upper { es.to_uppercase() } else { es };
-            format!("{m}{es}")
-        }
-        None => s,
     }
 }
 

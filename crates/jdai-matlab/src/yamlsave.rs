@@ -6,10 +6,10 @@
 //! obj2yaml, cell2yaml, struct2yaml, mat2yaml, str2yaml and their helpers, line by
 //! line, with their layout and quoting). The tree is read during the call only.
 
+use crate::printf::sprintf1;
 use crate::save::{
     cstr, Sval, Unsupported, JDV_CELL, JDV_CHAR, JDV_NUMERIC, JDV_SPARSE, JDV_STRUCT,
 };
-use jdai::ryu::printf_g;
 
 /// The options of a saveyaml (the `jd_ysopt` of jdai_node.h): the gateway's
 /// YamlSaver reads them off the opt struct. The strings are null when the option
@@ -216,52 +216,16 @@ impl YamlSaver {
             return if v > 0.0 { "Inf" } else { "-Inf" }.to_string();
         }
 
-        // the format's conversion and precision (printf_number saw exactly one)
-        let b = fmt.as_bytes();
-        let mut at = usize::MAX;
-        for k in 0..b.len() {
-            if b[k] == b'%' && (k + 1 >= b.len() || b[k + 1] != b'%') {
-                at = k;
-                break;
+        // the whole format, as the gateway's snprintf into a 128-byte buffer
+        let mut t = sprintf1(fmt, v);
+        if t.len() > 127 {
+            let mut n = 127;
+            while !t.is_char_boundary(n) {
+                n -= 1;
             }
+            t.truncate(n);
         }
-        let at = at.min(b.len().saturating_sub(1));
-        let mut e = at + 1;
-        while e < b.len() && b"-+ #0123456789.".contains(&b[e]) {
-            e += 1;
-        }
-        let conv = b[e.min(b.len() - 1)] as char;
-        let prec = {
-            let mut p: Option<usize> = None;
-            let mut j = at + 1;
-            while j < e {
-                if b[j] == b'.' {
-                    let mut d = 0usize;
-                    let mut any = false;
-                    let mut m = j + 1;
-                    while m < e && b[m].is_ascii_digit() {
-                        d = d * 10 + (b[m] - b'0') as usize;
-                        any = true;
-                        m += 1;
-                    }
-                    if any {
-                        p = Some(d);
-                    }
-                    break;
-                }
-                j += 1;
-            }
-            p
-        };
-
-        match conv {
-            'f' | 'F' => format!("{:.*}", prec.unwrap_or(6), v),
-            'e' | 'E' => sci(v, prec.unwrap_or(6), conv == 'E'),
-            _ => {
-                // %g / %G: C treats a precision of 0 as 1
-                printf_g(v, prec.unwrap_or(6).max(1))
-            }
-        }
+        t
     }
 
     /// The scalar branch of mat2yaml (the gateway's `scalar`).
@@ -947,29 +911,6 @@ fn escape(s: &str) -> String {
         }
     }
     r
-}
-
-/// C's `%e`: d.ddde+XX with at least two exponent digits (the gateway's number
-/// goes through snprintf; jsonsave's sci does the same).
-fn sci(v: f64, prec: usize, upper: bool) -> String {
-    let s = format!("{:.*e}", prec, v);
-    match s.split_once(['e', 'E']) {
-        Some((m, e)) => {
-            let (sign, digits) = match e.split_once(['+', '-']) {
-                Some((sg, d)) => (sg.to_string(), d.parse::<i32>().unwrap_or(0)),
-                None => ("+".to_string(), e.parse::<i32>().unwrap_or(0)),
-            };
-            let a = digits.abs();
-            let es = if a < 10 {
-                format!("e{sign}0{a}")
-            } else {
-                format!("e{sign}{a}")
-            };
-            let es = if upper { es.to_uppercase() } else { es };
-            format!("{m}{es}")
-        }
-        None => s,
-    }
 }
 
 /// saveyaml: the YAML text of the value `obj` (the tree the shim described) under
