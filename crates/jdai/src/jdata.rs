@@ -4872,6 +4872,68 @@ mod tests {
     }
 
     #[test]
+    fn decoding_corners_char_and_sparse() {
+        // a compressed char array: a row is text, a matrix a list of its rows
+        let doc = format!(
+            "{{\"_ArrayType_\":\"char\",\"_ArraySize_\":[1,5],\"_ArrayZipType_\":\"zlib\",\"_ArrayZipSize_\":[1,5],\"_ArrayZipData_\":\"{}\"}}",
+            zb64("zlib", b"hello")
+        );
+        assert_eq!(dec(&doc).unwrap().as_str().unwrap(), "hello");
+        let doc = format!(
+            "{{\"_ArrayType_\":\"char\",\"_ArraySize_\":[2,2],\"_ArrayZipType_\":\"zlib\",\"_ArrayZipSize_\":[1,4],\"_ArrayZipData_\":\"{}\"}}",
+            zb64("zlib", b"abcd")
+        );
+        assert_eq!(dec(&doc).unwrap().size(), 2);
+        // char errors: the wrong number of elements, more than two dimensions
+        assert!(
+            dec("{\"_ArrayType_\":\"char\",\"_ArraySize_\":[1,5],\"_ArrayData_\":[104,105]}")
+                .is_err()
+        );
+        assert!(dec(
+            "{\"_ArrayType_\":\"char\",\"_ArraySize_\":[1,2,2],\"_ArrayData_\":[97,98,99,100]}"
+        )
+        .is_err());
+        let doc = format!(
+            "{{\"_ArrayType_\":\"char\",\"_ArraySize_\":[1,6],\"_ArrayZipType_\":\"zlib\",\"_ArrayZipSize_\":[1,6],\"_ArrayZipData_\":\"{}\"}}",
+            zb64("zlib", b"hello")
+        );
+        assert!(dec(&doc).is_err());
+        // sparse arrays: compressed (rows, columns and values as one double payload), the
+        // same big-endian, transposed data (N x 3) and the errors
+        let mut pay = Vec::new();
+        for x in [1.0f64, 2.0, 1.0, 3.0, 5.0, 6.0] {
+            pay.extend_from_slice(&x.to_le_bytes());
+        }
+        let sp = |zs: &str, z: &str, endian: &str| {
+            format!(
+                "{{\"_ArrayType_\":\"double\",\"_ArraySize_\":[3,3],\"_ArrayIsSparse_\":true,\"_ArrayZipType_\":\"zlib\",{endian}\"_ArrayZipSize_\":{zs},\"_ArrayZipData_\":\"{z}\"}}"
+            )
+        };
+        let ok = dec(&sp("[3,2]", &zb64("zlib", &pay), ""));
+        let be: Vec<u8> = pay
+            .chunks(8)
+            .flat_map(|c| c.iter().rev().copied())
+            .collect();
+        let okbe = dec(&sp(
+            "[3,2]",
+            &zb64("zlib", &be),
+            "\"_ArrayZipEndian_\":\"big\",",
+        ));
+        // (sparse arrays stay their annotated objects; big-endian reads the same values)
+        assert_eq!(ok.unwrap(), okbe.unwrap());
+        assert!(dec(&sp("[6]", &zb64("zlib", &pay), "")).is_err());
+        let t = dec("{\"_ArrayType_\":\"double\",\"_ArraySize_\":[3,3],\"_ArrayIsSparse_\":true,\"_ArrayData_\":[[1,1,5],[2,3,6]]}");
+        let n = dec("{\"_ArrayType_\":\"double\",\"_ArraySize_\":[3,3],\"_ArrayIsSparse_\":true,\"_ArrayData_\":[[1,2],[1,3],[5,6]]}");
+        // N x 3 data is read as the 3 x N it transposes
+        assert_eq!(t.unwrap(), n.unwrap());
+        assert!(dec("{\"_ArrayType_\":\"double\",\"_ArraySize_\":[3,3],\"_ArrayIsSparse_\":true,\"_ArrayData_\":[[1,2],[1,3]]}").is_err());
+        // exact 64-bit integers from N-D data, in either order
+        let nd = "{\"_ArrayType_\":\"int64\",\"_ArraySize_\":[2,2],\"_ArrayOrder_\":\"c\",\"_ArrayData_\":[[9007199254740993,2],[3,4]]}";
+        let v = dec(nd).unwrap();
+        assert!(v.is_ndarray());
+    }
+
+    #[test]
     fn a_payload_string_that_is_not_utf8_is_an_error_not_a_panic() {
         // a raw 0xFF byte in the JSON string: its bytes are not UTF-8; the payload is Base64
         // text, read from the bytes (as_str().unwrap() panicked)
