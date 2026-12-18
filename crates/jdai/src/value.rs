@@ -2177,6 +2177,51 @@ mod tests {
         assert!(v.remove_index(99).is_none());
     }
 
+    /// Constructors given a dtype of another kind, keys compared with every string
+    /// type, the formatting impls, and JSON Pointer errors.
+    #[test]
+    #[allow(clippy::op_ref)] // (Key == &String is one of the impls checked)
+    fn small_api_corners() {
+        // integer() and uinteger() of a float or signed dtype
+        assert!(Value::integer(3, DType::Double).is_float());
+        assert_eq!(Value::uinteger(5, DType::Int32).as_i64().unwrap(), 5);
+        assert!(Value::uinteger(5, DType::Single).is_float());
+        assert!(Value::integer(-1, DType::UInt8).as_u64().is_ok());
+        // a key equals str, &str, String and &String, both ways
+        let mut o = Value::object();
+        o.set("k", 1);
+        let (k, _) = &o.as_object().unwrap()[0];
+        let s = String::from("k");
+        assert!(*k == *"k" && *k == "k" && *k == s && *k == &s);
+        assert!(*"k" == *k && "k" == *k && s == *k);
+        assert_eq!(format!("{k}"), "k");
+        let mut set = std::collections::HashSet::new();
+        set.insert(k.clone());
+        assert!(set.contains(k));
+        let from: Key = Key::from(std::sync::Arc::<[u8]>::from(&b"k"[..]));
+        assert_eq!(from, *k);
+        // Debug of a number and of a buffer's owner
+        if let Value::Number(n) = Value::from(2.5) {
+            assert_eq!(format!("{n:?}"), "Number(2.5, double)");
+        }
+        let b = Buffer::from(vec![1u8, 2, 3]);
+        assert!(!format!("{b:?}").is_empty());
+        // JSON Pointer errors: no leading '/', a bad '~'
+        assert!(o.at_pointer("k").is_err());
+        assert!(o.at_pointer("/~2").is_err());
+        assert!(o.at_pointer("/~").is_err());
+        assert_eq!(o.at_pointer("/k").unwrap().as_i64().unwrap(), 1);
+        assert!(o.at_pointer("").is_ok());
+        // a vector of values and an option through ToValue
+        let v: Vec<Value> = vec![Value::from(1), Value::Null];
+        assert_eq!(v.to_value().size(), 2);
+        let none: Option<i32> = None;
+        assert!(Option::<i32>::from_value(&none.to_value())
+            .unwrap()
+            .is_none());
+        assert!(<String as FromValue>::from_value(&Value::from(1)).is_err());
+    }
+
     #[test]
     fn paths_walk_members_items_and_pointers() {
         let sites = vec![
