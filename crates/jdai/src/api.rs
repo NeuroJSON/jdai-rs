@@ -2845,6 +2845,61 @@ mod tests {
     }
 
     #[test]
+    fn update_repack_and_table_errors() {
+        let dir = std::env::temp_dir().join(format!("jdai-apierr-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = Value::map(vec![("a".to_string(), Value::from(1))]);
+        // a table asked for a format that has none
+        let mut so = SaveOptions {
+            format: Format::MessagePack,
+            mmap: MmapMode::On,
+            ..Default::default()
+        };
+        assert!(save_bytes(&v, &so).is_err());
+        so.format = Format::Yaml;
+        assert!(save_bytes(&v, &so).is_err());
+        // update, repack and moved_fraction of a MessagePack file
+        let mp = dir.join("x.msgpack");
+        let mp = mp.to_str().unwrap();
+        save(mp, &v, &SaveOptions::default()).unwrap();
+        assert!(update(mp, "a", &Value::from(2), &SaveOptions::default()).is_err());
+        assert!(repack(mp, "", 16).is_err());
+        assert_eq!(moved_fraction(mp).unwrap(), 0.0);
+        // a file with a table: a path not in the document, a target that is no path
+        let pm = dir.join("x.pmat");
+        let pm = pm.to_str().unwrap();
+        save(pm, &v, &SaveOptions::default()).unwrap();
+        assert_eq!(moved_fraction(pm).unwrap(), 0.0);
+        assert!(update(
+            pm,
+            "$.nope.deeper",
+            &Value::from(2),
+            &SaveOptions::default()
+        )
+        .is_err());
+        // (a new top-level key is added as a member)
+        update(pm, "nope", &Value::from(2), &SaveOptions::default()).unwrap();
+        assert_eq!(
+            load(pm, &LoadOptions::default()).unwrap()["nope"]
+                .as_i64()
+                .unwrap(),
+            2
+        );
+        let (before, after) = repack(pm, "", 16).unwrap();
+        assert!(before > 0 && after > 0);
+        // a JSON file without a table: no moved values; update_bytes of YAML refused
+        let js = dir.join("x.json");
+        let js = js.to_str().unwrap();
+        save(js, &v, &SaveOptions::default()).unwrap();
+        assert_eq!(moved_fraction(js).unwrap(), 0.0);
+        assert!(update_bytes(b"a: 1\n", "a", &Value::from(2), &SaveOptions::default()).is_err());
+        // the format of short and ambiguous bytes
+        assert_eq!(format_of_bytes(b"[]"), Format::Json);
+        assert_eq!(format_of_bytes(b"  {}"), Format::Json);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_chunked_array_without_an_index_reads_regions() {
         // tiles without an _ArrayChunkIndex_: open finds _ArrayZipData_ by scanning the
         // record's members (after others, with no-op bytes among them) and a region read
