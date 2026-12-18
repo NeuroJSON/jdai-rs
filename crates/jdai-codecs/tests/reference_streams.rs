@@ -228,3 +228,42 @@ fn the_xz_utils_reference_streams_inflate() {
     let want = if lzip { 15 } else { 10 };
     assert_eq!(checked, want, "the xz-utils reference streams checked");
 }
+
+/// Streams with flush points inflate the same in parallel as one after another: with sync
+/// flushes the later parts refer back across them, so a candidate segment cannot be inflated
+/// alone and the inflater goes on from the previous part with its history; with full flushes
+/// each segment stands alone. Both also with a size limit, and into a buffer.
+#[test]
+fn streams_with_flush_points_inflate_in_parallel() {
+    // (this binary's other tests are not affected beyond their speed)
+    let old = streams::set_parallel_inflate_min(1);
+
+    for name in ["syncflush", "fullflush"] {
+        let data = input(name);
+        let z = read_file(&py(&format!("{}.zlib-6", name)));
+        let back = streams::zlib_decompress(&z, 0).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(back, data, "{name} inflates differently in parallel");
+        let pieces = streams::inflate_pieces(&z[2..], 0, 0).unwrap();
+        assert_eq!(pieces.total(), data.len(), "{name}");
+        assert_eq!(pieces.parts().concat(), data, "{name}");
+        assert_eq!(pieces.sums().len(), pieces.parts().len());
+        assert!(pieces.consumed() > 0 && pieces.consumed() <= z.len() - 2);
+        assert!(
+            streams::zlib_decompress(&z, data.len() - 1).is_err(),
+            "{name}"
+        );
+        let mut dst = vec![0u8; data.len()];
+        assert!(
+            streams::zlib_decompress_into(&z, &mut dst, 0).unwrap(),
+            "{name}"
+        );
+        assert_eq!(dst, data);
+        // a damaged trailer is caught
+        let mut bad = z.clone();
+        let n = bad.len();
+        bad[n - 1] ^= 1;
+        assert!(streams::zlib_decompress(&bad, 0).is_err(), "{name}");
+    }
+
+    streams::set_parallel_inflate_min(old);
+}
