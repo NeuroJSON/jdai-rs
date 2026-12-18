@@ -1461,16 +1461,9 @@ impl Parser<'_> {
                 for _ in 0..hex {
                     let h = b[at];
                     at += 1;
-                    let d = if h.is_ascii_digit() {
-                        u32::from(h - b'0')
-                    } else if h.is_ascii_hexdigit() && h <= b'F' {
-                        u32::from(h - b'A' + 10)
-                    } else {
-                        u32::from(h - b'a' + 10)
-                    };
-                    if d > 15 {
+                    let Some(d) = char::from(h).to_digit(16) else {
                         return Err(self.bad(line, "a bad hex digit in an escape"));
-                    }
+                    };
                     cp = cp * 16 + d;
                 }
 
@@ -1481,7 +1474,10 @@ impl Parser<'_> {
                     && b[at] == b'\\'
                     && b[at + 1] == b'u'
                 {
-                    let lo = u32::from_str_radix(&t[at + 2..at + 6].to_ascii_lowercase(), 16)
+                    // (from the bytes: the 4 after "\\u" may end inside a multi-byte character)
+                    let lo = std::str::from_utf8(&b[at + 2..at + 6])
+                        .ok()
+                        .and_then(|h| u32::from_str_radix(h, 16).ok())
                         .unwrap_or(0);
                     if (0xDC00..=0xDFFF).contains(&lo) {
                         cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
@@ -2836,5 +2832,15 @@ mod tests {
             back.get("pi").unwrap().as_double().unwrap(),
             3.141592653589793
         );
+    }
+    #[test]
+    fn a_bad_escape_is_an_error_not_a_panic() {
+        // a non-hex digit after \\x or \\u (it underflowed the digit's value)
+        assert!(throws("a: \"\\x4\"\n") && throws("a: \"\\u12g4\"\n"));
+        // a high surrogate then "\\u" whose 4 bytes end inside a multi-byte character (the
+        // text was sliced there: a panic, in release builds too)
+        assert!(throws("a: \"\\uD800\\u12\u{20AC}\"\n"));
+        // a well-formed pair still joins
+        assert_eq!(s_of(&y("a: \"\\uD83D\\uDE00\"\n", false), "a"), "\u{1F600}");
     }
 }
