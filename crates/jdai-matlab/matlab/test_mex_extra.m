@@ -95,6 +95,21 @@ function nbad = test_mex_extra(jsonlabdir)
         end
     end
 
+    % ---- MessagePack the savers do not write: complex scalars as extensions 8 (two
+    % float32) and 9 (two float64), another extension type, a map of mixed values, a list of
+    % mixed numbers, a long string and a bin
+    f32 = typecast(single([1.5 -2]), 'uint8');
+    f64 = typecast([3.25 4], 'uint8');
+    mp = {uint8([215 8 f32]), uint8([216 9 f64]), uint8([212 5 1]), ...
+          uint8([131 161 'a' 1 161 'b' 203 typecast(2.5, 'uint8') 161 'c' 147 1 2 3]), ...
+          uint8([149 1 204 200 209 255 0 203 typecast(1.5, 'uint8') 195]), ...
+          uint8([217 40 repmat('x', 1, 40)]), uint8([196 3 1 2 3]), uint8([146 215 8 f32 216 9 f64])};
+
+    for t = 1:numel(mp)
+        [st, msg] = compare_load('loadmsgpack', mp{t}, {});
+        [nsame, nskip, nbad] = tally(st, sprintf('loadmsgpack raw %d: %s', t, msg), nsame, nskip, nbad);
+    end
+
     try
         [~, ~, mm] = jdai.loadjson('{"a":[1,2,3],"b":"x"}');
         table = jdai.loadjson('{"a":[1,2,3],"b":"x"}', 'MmapOnly', 1);
