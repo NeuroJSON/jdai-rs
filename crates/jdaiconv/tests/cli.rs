@@ -547,3 +547,31 @@ fn soa_memory_order_and_raw() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn print_shows_doubles_as_printf_g17_does() {
+    // NaN and the infinities (JData's special strings), a negative zero, and values whose
+    // decimal point falls outside 10^-4 .. 10^17 (the exponent form)
+    let dir = scratch("g17");
+    let path = dir.join("nums.json");
+    std::fs::write(
+        &path,
+        r#"{"n":"_NaN_","p":"_Inf_","m":"-_Inf_","z":-0.0,"t":0.00001234,"h":1e20,"q":0.0001,"w":123.5}"#,
+    )
+    .unwrap();
+    let (code, out) = jd(&["-p", path.to_str().unwrap()], b"");
+    assert_eq!(code, 0, "{out}");
+    for re in [
+        "n: double nan",
+        "p: double inf",
+        "m: double -inf",
+        "z: double -0",
+        "t: double 1.234e-05",
+        "h: double 1e+20",
+        "q: double 0.0001",
+        "w: double 123.5",
+    ] {
+        assert!(out.contains(re), "--print has no '{re}':\n{out}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
