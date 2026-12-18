@@ -1731,160 +1731,232 @@ impl Parser<'_> {
 
 /// Whether YAML 1.1 readers (PyYAML, libyaml's resolvers) take plain `s` as
 /// something other than a string: booleans, nulls, ints (0b, 0o, 017, 1_000,
-/// base 60), floats, timestamps, `<<` and `=`. The C++ matches this with one
-/// regex; here each alternative is a small hand-rolled matcher, tried in order,
-/// and the whole text must match one of them.
+/// base 60), floats, timestamps, `<<` and `=` — the resolvers' regular
+/// expression, matched by hand one group of alternatives at a time, as C++
+/// jdai's `yaml11_typed`:
+///
+/// ```text
+/// [-+]?0b[0-1_]+ | [-+]?0[0-7_]+ | [-+]?(?:0|[1-9][0-9_]*) | [-+]?0x[0-9a-fA-F_]+
+/// | [-+]?[1-9][0-9_]*(?::[0-5]?[0-9])+ | [-+]?(?:[0-9][0-9_]*)\.[0-9_]*(?:[eE][-+][0-9]+)?
+/// | \.[0-9][0-9_]*(?:[eE][-+][0-9]+)? | [-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*
+/// | [-+]?\.(?:inf|Inf|INF) | \.(?:nan|NaN|NAN)
+/// | [0-9]{4}-[0-9][0-9]?-[0-9][0-9]?(?:(?:[Tt]|[ \t]+)[0-9][0-9]?:[0-9][0-9]:[0-9][0-9]
+///   (?:\.[0-9]*)?(?:[ \t]*(?:Z|[-+][0-9][0-9]?(?::[0-9][0-9])?))?)? | << | =
+/// ```
 fn yaml11_typed(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.is_empty() {
-        return false;
-    }
-    let c = b[0];
+    let c = match s.as_bytes().first() {
+        Some(&c) => c,
+        None => return false,
+    };
     if !(c.is_ascii_digit() || c == b'+' || c == b'-' || c == b'.' || c == b'<' || c == b'=') {
         return false;
     }
-    if s == "<<" || s == "=" {
-        return true;
-    }
-
-    let mut k = 0usize;
-    let neg = b[0] == b'+' || b[0] == b'-';
-    if neg {
-        k = 1;
-    }
-
-    // 0b[0-1_]+ | 0x[0-9a-fA-F_]+ | 0[0-7_]+
-    if k + 1 < b.len() + 1 && b[k] == b'0' && k + 1 < b.len() {
-        let p = b[k + 1];
-        if p == b'b' || p == b'B' {
-            return tail(b, k + 2, |x| x == b'0' || x == b'1' || x == b'_');
-        }
-        if p == b'x' || p == b'X' {
-            return tail(b, k + 2, |x| x.is_ascii_hexdigit() || x == b'_');
-        }
-        if (b'0'..=b'7').contains(&p) {
-            return tail(b, k + 2, |x| (b'0'..=b'7').contains(&x) || x == b'_');
-        }
-    }
-
-    // [-+]?(?:0|[1-9][0-9_]*)  (a plain decimal integer)
-    if k == b.len() {
-        return false;
-    }
-    if b[k] == b'0' {
-        if k + 1 == b.len() {
-            return true;
-        }
-    } else if (b'1'..=b'9').contains(&b[k]) {
-        let mut j = k + 1;
-        while j < b.len() && (b[j].is_ascii_digit() || b[j] == b'_') {
-            j += 1;
-        }
-        if j == b.len() {
-            return true;
-        }
-        // base 60: [1-9][0-9_]*(:[0-5]?[0-9])+
-        if let Some(end) = base60(b, j) {
-            return end == b.len();
-        }
-    }
-
-    // a decimal or base-60 float, then .inf / .nan
-    float_or_special(s, b)
+    s == "<<"
+        || s == "="
+        || yaml11_int(s.as_bytes())
+        || yaml11_base60(s.as_bytes())
+        || yaml11_float(s)
+        || yaml11_timestamp(s.as_bytes())
 }
 
-/// Whether `b[at..]` is all in the predicate and non-empty.
-fn tail(b: &[u8], at: usize, pred: impl Fn(u8) -> bool) -> bool {
-    if at >= b.len() {
-        return false;
-    }
-    b[at..].iter().all(|&x| pred(x))
+/// The yaml11_typed matchers' cursor over one string.
+struct Scan11<'a> {
+    b: &'a [u8],
+    k: usize,
 }
 
-/// If `b[at..]` is `(:[0-5]?[0-9])+`, its end, else `None`.
-fn base60(b: &[u8], mut at: usize) -> Option<usize> {
-    let mut any = false;
-    while at < b.len() && b[at] == b':' {
-        at += 1;
-        if at < b.len() && (b'1'..=b'5').contains(&b[at]) {
-            at += 1;
-        }
-        let d0 = at;
-        while at < b.len() && b[at].is_ascii_digit() {
-            at += 1;
-        }
-        if at == d0 {
-            return None;
-        }
-        any = true;
-    }
-    if any {
-        Some(at)
-    } else {
-        None
-    }
-}
-
-/// A decimal float (`[0-9_]*.[0-9_]*([eE][-+][0-9]+)?`, `.5`, `5.`, with an
-/// optional sign and an optional base-60 integer part) or `.inf` / `.nan`.
-fn float_or_special(s: &str, b: &[u8]) -> bool {
-    let mut k = 0usize;
-    let neg = !b.is_empty() && (b[0] == b'+' || b[0] == b'-');
-    if neg {
-        k = 1;
+impl Scan11<'_> {
+    fn end(&self) -> bool {
+        self.k == self.b.len()
     }
 
-    // .inf / .nan (the sign was consumed above)
-    if k < b.len() && b[k] == b'.' {
-        let rest = &s[k + 1..];
-        if rest == "inf"
-            || rest == "Inf"
-            || rest == "INF"
-            || rest == "nan"
-            || rest == "NaN"
-            || rest == "NAN"
-        {
-            return true;
+    fn is(&self, c: u8) -> bool {
+        self.b.get(self.k) == Some(&c)
+    }
+
+    fn digit(&self) -> bool {
+        self.b.get(self.k).is_some_and(|c| c.is_ascii_digit())
+    }
+
+    fn eat(&mut self, c: u8) -> bool {
+        let hit = self.is(c);
+        if hit {
+            self.k += 1;
+        }
+        hit
+    }
+
+    fn sign(&mut self) -> bool {
+        self.eat(b'+') || self.eat(b'-')
+    }
+
+    /// `[0-9_]*`
+    fn digits_(&mut self) {
+        while self.digit() || self.is(b'_') {
+            self.k += 1;
         }
     }
 
-    // an optional base-60 integer part, then ".<digits>" and an optional exponent
-    let mut j = k;
-    if let Some(end) = base60(b, k) {
-        j = end;
-    }
-    // digits and underscores up to a '.'
-    let mut int_digits = false;
-    while j < b.len() && (b[j].is_ascii_digit() || b[j] == b'_') {
-        int_digits = true;
-        j += 1;
-    }
-    if j >= b.len() || b[j] != b'.' {
-        // maybe a base-60 float ended at ".": [-+]?[0-9][0-9_]*(:[0-5]?[0-9])+\.[0-9_]*
-        return false;
-    }
-    let _ = int_digits;
-    j += 1; // the '.'
-    let mut frac = false;
-    while j < b.len() && (b[j].is_ascii_digit() || b[j] == b'_') {
-        frac = true;
-        j += 1;
-    }
-    // an exponent [eE][-+][0-9]+
-    if j < b.len() && (b[j] == b'e' || b[j] == b'E') {
-        j += 1;
-        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
-            j += 1;
+    /// A run of digits: its length.
+    fn run(&mut self) -> usize {
+        let k0 = self.k;
+        while self.digit() {
+            self.k += 1;
         }
-        let d0 = j;
-        while j < b.len() && b[j].is_ascii_digit() {
-            j += 1;
+        self.k - k0
+    }
+
+    /// `(:[0-5]?[0-9])+`
+    fn base60(&mut self) -> bool {
+        let mut any = false;
+        while self.eat(b':') {
+            let k0 = self.k;
+            let n = self.run();
+            if !(n == 1 || (n == 2 && self.b[k0] <= b'5')) {
+                return false;
+            }
+            any = true;
         }
-        if j == d0 {
+        any
+    }
+
+    /// `([eE][-+][0-9]+)?` then the end.
+    fn exponent_end(&mut self) -> bool {
+        // (the sign and digits are read only after an e)
+        if (self.eat(b'e') || self.eat(b'E')) && (!self.sign() || self.run() == 0) {
             return false;
         }
+        self.end()
     }
-    j < b.len() && frac || (int_digits && j == b.len())
+}
+
+/// `[-+]?0b[0-1_]+`, `[-+]?0[0-7_]+`, `[-+]?(?:0|[1-9][0-9_]*)` or `[-+]?0x[0-9a-fA-F_]+`.
+fn yaml11_int(b: &[u8]) -> bool {
+    let mut c = Scan11 { b, k: 0 };
+    c.sign();
+    if c.eat(b'0') {
+        if c.end() {
+            return true;
+        }
+        let ok: fn(u8) -> bool = match b[c.k] {
+            b'b' => {
+                c.k += 1;
+                |x| x == b'0' || x == b'1' || x == b'_'
+            }
+            b'x' => {
+                c.k += 1;
+                |x| x.is_ascii_hexdigit() || x == b'_'
+            }
+            _ => |x| (b'0'..=b'7').contains(&x) || x == b'_',
+        };
+        return !c.end() && b[c.k..].iter().all(|&x| ok(x));
+    }
+    if !c.digit() {
+        return false;
+    }
+    c.digits_();
+    c.end()
+}
+
+/// The base-60 integer `[-+]?[1-9][0-9_]*(?::[0-5]?[0-9])+` or float
+/// `[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*`.
+fn yaml11_base60(b: &[u8]) -> bool {
+    let mut c = Scan11 { b, k: 0 };
+    c.sign();
+    if !c.digit() {
+        return false;
+    }
+    let lead0 = b[c.k] == b'0';
+    c.digits_();
+    if !c.base60() {
+        return false;
+    }
+    if c.end() {
+        return !lead0;
+    }
+    if !c.eat(b'.') {
+        return false;
+    }
+    c.digits_();
+    c.end()
+}
+
+/// `[-+]?(?:[0-9][0-9_]*)\.[0-9_]*(?:[eE][-+][0-9]+)?`, `\.[0-9][0-9_]*(?:[eE][-+][0-9]+)?`,
+/// `[-+]?\.(?:inf|Inf|INF)` or `\.(?:nan|NaN|NAN)`.
+fn yaml11_float(s: &str) -> bool {
+    let mut c = Scan11 {
+        b: s.as_bytes(),
+        k: 0,
+    };
+    let signed = c.sign();
+    if c.eat(b'.') {
+        let rest = &s[c.k..];
+        if matches!(rest, "inf" | "Inf" | "INF") {
+            return true;
+        }
+        if matches!(rest, "nan" | "NaN" | "NAN") {
+            return !signed;
+        }
+        if signed || !c.digit() {
+            return false;
+        }
+        c.digits_();
+        return c.exponent_end();
+    }
+    if !c.digit() {
+        return false;
+    }
+    c.digits_();
+    if !c.eat(b'.') {
+        return false;
+    }
+    c.digits_();
+    c.exponent_end()
+}
+
+/// `[0-9]{4}-[0-9][0-9]?-[0-9][0-9]?` and an optional time:
+/// `(?:[Tt]|[ \t]+)[0-9][0-9]?:[0-9][0-9]:[0-9][0-9](?:\.[0-9]*)?(?:[ \t]*(?:Z|[-+][0-9][0-9]?(?::[0-9][0-9])?))?`
+fn yaml11_timestamp(b: &[u8]) -> bool {
+    let mut c = Scan11 { b, k: 0 };
+    let one_or_two = |n: usize| n == 1 || n == 2;
+    if c.run() != 4 || !c.eat(b'-') || !one_or_two(c.run()) || !c.eat(b'-') || !one_or_two(c.run())
+    {
+        return false;
+    }
+    if c.end() {
+        return true;
+    }
+    if !c.eat(b'T') && !c.eat(b't') {
+        if !c.is(b' ') && !c.is(b'\t') {
+            return false;
+        }
+        while c.is(b' ') || c.is(b'\t') {
+            c.k += 1;
+        }
+    }
+    if !one_or_two(c.run()) || !c.eat(b':') || c.run() != 2 || !c.eat(b':') || c.run() != 2 {
+        return false;
+    }
+    if c.eat(b'.') {
+        c.run();
+    }
+    if c.end() {
+        return true;
+    }
+    // (spaces only before a zone)
+    while c.is(b' ') || c.is(b'\t') {
+        c.k += 1;
+    }
+    if c.eat(b'Z') {
+        return c.end();
+    }
+    if !c.sign() || !one_or_two(c.run()) {
+        return false;
+    }
+    if c.eat(b':') && c.run() != 2 {
+        return false;
+    }
+    c.end()
 }
 
 /// Whether `s` can be written as a plain scalar: it reads back as the same string
@@ -3089,6 +3161,58 @@ mod tests {
             let back = parse(&y, &JsonReadOptions::default()).unwrap();
             assert_eq!(back["k"].as_str().unwrap(), t, "{t:?} in {y}");
             assert_eq!(back["l"][0].as_str().unwrap(), t, "{t:?} in {y}");
+        }
+    }
+
+    #[test]
+    fn yaml11_typed_as_the_resolvers() {
+        // (each checked against the resolvers' regular expression, as C++ jdai's)
+        for s in [
+            "0",
+            "-0",
+            "1_000",
+            "0b101",
+            "-0x1F",
+            "0777",
+            "0_",
+            "190:20:30",
+            "+1.5E+10",
+            "1.",
+            ".5e+3",
+            "+.inf",
+            ".nan",
+            "12:30:45.5",
+            "0:30.",
+            "2001-12-14",
+            "2001-1-1T1:02:03Z",
+            "2001-12-14t21:59:43.10-05:00",
+            "2001-12-14 21:59:43.10 -5",
+            "2001-12-14  1:02:03 Z",
+            "<<",
+            "=",
+        ] {
+            assert!(yaml11_typed(s), "{s}");
+        }
+        for s in [
+            "0B1",
+            "0X1",
+            "1:99",
+            "0:30",
+            "1e5",
+            "1.5e5",
+            "-.nan",
+            "+.5",
+            "2001-12-14 ",
+            "2001-12-14 21:59:43.10 ",
+            "201-12-14",
+            "2001-123-14",
+            "1-2",
+            "abc",
+            "",
+            "<",
+            "==",
+        ] {
+            assert!(!yaml11_typed(s), "{s}");
         }
     }
 }
