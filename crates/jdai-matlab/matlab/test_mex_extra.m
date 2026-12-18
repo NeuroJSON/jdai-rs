@@ -65,12 +65,31 @@ function nbad = test_mex_extra(jsonlabdir)
     % ---- documents the savers do not write: several JSON documents, a JSON-Mmap table
     texts = {'{"a":1}{"b":[1,2]}', '[1,2,[3,4]]', '{"_ArrayType_":"double","_ArraySize_":[2,2],"_ArrayData_":[1,2,3,4]}', ...
              '{"a":{"_DataReplace_":"$.b"},"b":5}', '{"x":[{"k":1},{"k":2}]}', '[[1,2],[3,4,5]]', '"\u00e9\ud83d\ude00"', ...
-             '{"a":[true,false,null]}', '[]', '{}', '1e400'};
+             '{"a":[true,false,null]}', '[]', '{}', '1e400', ['{"s":"' char([240 159 152 128 195 169]) '"}'], ...
+             ['{"' repmat('n', 1, 70) '":1}'], ...
+             '{"_ArrayType_":"double","_ArraySize_":[2,2],"_ArrayIsSparse_":true,"_ArrayData_":[[1,1,2],[1,1,2],[2,3,4]]}', ...
+             '{"_ArrayType_":"double","_ArraySize_":[2,2],"_ArrayIsSparse_":true,"_ArrayIsComplex_":true,"_ArrayData_":[[1,1],[1,2],[1,2],[3,4]]}', ...
+             '{"_ArrayType_":"logical","_ArraySize_":[2,2],"_ArrayIsSparse_":true,"_ArrayData_":[[1,1],[1,1],[1,1]]}', ...
+             '[[1,2],[3,4],[5,6]]', '[[[1,2],[3,4]],[[5,6],[7,8]]]', '[{"a":1},{"a":2,"b":3}]', '[1,"a",[2,3],{"b":4}]', ...
+             '[[1.5,2],[true,false]]', '{"c":["ab","cd"]}', '[[],[]]', '{"x":[[1,2,3]]}'};
 
     for t = 1:numel(texts)
         for o = 1:numel(lopts)
             [st, msg] = compare_load('loadjson', texts{t}, lopts{o});
             [nsame, nskip, nbad] = tally(st, ['loadjson ' texts{t} ': ' msg], nsame, nskip, nbad);
+        end
+    end
+
+    % ---- BJData the savers do not write: half and char typed arrays, an N-D char array, a
+    % string that is not UTF-8, a high-plane character, a long member name, bytes
+    bj = {uint8(['[$h#U' 3 0 60 0 64 0 66]), uint8(['[$C#U' 3 'abc']), uint8(['[$C#[$U#U' 2 2 2 'abcd']), ...
+          uint8(['SU' 2 255 254]), uint8(['SU' 4 240 159 152 128]), uint8(['{U' 70 repmat('k', 1, 70) 'U' 1 '}']), ...
+          uint8(['[$B#U' 3 1 2 3]), uint8(['[$d#[$U#U' 2 2 1 0 0 128 63 0 0 0 64 0 0 64 64 0 0 128 64])};
+
+    for t = 1:numel(bj)
+        for o = 1:3
+            [st, msg] = compare_load('loadbj', bj{t}, lopts{o});
+            [nsame, nskip, nbad] = tally(st, sprintf('loadbj raw %d: %s', t, msg), nsame, nskip, nbad);
         end
     end
 
@@ -126,7 +145,32 @@ function nbad = test_mex_extra(jsonlabdir)
         nsame = nsame + 1;
     end
 
-    fprintf('test_mex_extra: same %d, skipped %d (jdai:unsupported), differ or fail %d\n', nsame, nskip, nbad);
+    % ---- strict: cases once wrong in jdai-rs's MEX, which must stay right (run_mex_tests.sh
+    % fails on any): half arrays (their 2-byte elements were copied as 4-byte singles)
+    nstrict = 0;
+    strict = {{uint8(['[$h#U' 3 0 60 0 64 0 66]), single([1 2 3])}, ...
+              {'{"_ArrayType_":"half","_ArraySize_":[2,2],"_ArrayIsComplex_":true,"_ArrayData_":[[1,2,3,4],[5,6,7,8]]}', ...
+               single([1 + 5i, 2 + 6i; 3 + 7i, 4 + 8i])}};
+
+    for t = 1:numel(strict)
+        try
+            if ischar(strict{t}{1})
+                got = jdai.loadjson(strict{t}{1});
+            else
+                got = jdai.loadbj(strict{t}{1});
+            end
+            ok = isequal(got, strict{t}{2}) && strcmp(class(got), class(strict{t}{2}));
+        catch e
+            ok = false;
+        end
+        if ~ok
+            nstrict = nstrict + 1;
+            fprintf('test_mex_extra: STRICT case %d is wrong\n', t);
+        end
+    end
+
+    fprintf('test_mex_extra: same %d, skipped %d (jdai:unsupported), differ or fail %d, strict failures %d\n', ...
+            nsame, nskip, nbad, nstrict);
 end
 
 function v = values()
@@ -148,6 +192,10 @@ function v = values()
     v.emptycell = {};
     v.emptystr = '';
     v.nested = struct('inner', struct('deep', struct('x', 1)));
+    v.cplxs = single(1 + 2i);
+    v.cplxd = 3 - 4i;
+    v.cellnum = {1, single(2), int8(3), 4 + 5i, true};
+    v.unicode = char([233 26085 8364]);
     v.big = rand(20, 30) > 0.5;
     if exist('containers.Map')
         v.map = containers.Map({'k1', 'k2'}, {1, 'v'});

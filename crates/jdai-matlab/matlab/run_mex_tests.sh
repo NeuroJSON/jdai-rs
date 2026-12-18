@@ -92,11 +92,16 @@ echo "make matlab-test: all nine modes report no difference"
 JDAI_CPP_MEX=${JDAI_CPP_MEX:-} sh "$here/ubjson_check.sh" || exit 1
 # the MEX against jsonlab's own .m code over the options test_jdai.m does not
 # reach (test_mex_extra.m): a report of the differences, each printed; it fails
-# only when the run does not reach its summary (a crash in the MEX)
+# when the run does not reach its summary (a crash in the MEX) or one of its
+# strict cases (bugs fixed) is wrong
 echo "== matlab-test: options against jsonlab's .m code =="
 out=$("$octave" -q --eval "addpath('$here'); test_mex_extra('$jsonlab');" 2>&1)
 echo "$out" | grep -E "^test_mex_extra" || true
 if ! echo "$out" | grep -qE "^test_mex_extra: same [0-9]+"; then
     echo "make matlab-test: test_mex_extra did not finish" >&2
+    exit 1
+fi
+if ! echo "$out" | grep -qE "strict failures 0$"; then
+    echo "make matlab-test: test_mex_extra's strict cases failed" >&2
     exit 1
 fi
