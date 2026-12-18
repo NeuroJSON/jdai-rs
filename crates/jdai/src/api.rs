@@ -2845,6 +2845,63 @@ mod tests {
     }
 
     #[test]
+    fn a_chunked_array_without_an_index_reads_regions() {
+        // tiles without an _ArrayChunkIndex_: open finds _ArrayZipData_ by scanning the
+        // record's members (after others, with no-op bytes among them) and a region read
+        // skips the tiles before it; every region equals the same part of the whole array
+        let dir = std::env::temp_dir().join(format!("jdai-noindex-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("tiles.pmat");
+        let p = p.to_str().unwrap();
+        let mut a = NdArray::make(DType::Int32, &[12, 10], Order::RowMajor, false).unwrap();
+        for k in 0..120usize {
+            a.bytes_mut()[k * 4..k * 4 + 4].copy_from_slice(&(k as i32 * 3 - 7).to_le_bytes());
+        }
+        for (zip, idx) in [("zlib", false), ("lz4", false), ("zstd", true)] {
+            let mut so = SaveOptions::default();
+            so.jdata.compression = zip.to_string();
+            so.jdata.compress_min = 0;
+            so.jdata.chunks = vec![5, 4];
+            so.jdata.chunk_index = idx;
+            let v = Value::map(vec![
+                ("first".to_string(), Value::string("before")),
+                ("vol".to_string(), Value::nd(a.clone())),
+            ]);
+            save(p, &v, &so).unwrap();
+            let mut ca = ChunkedArray::default();
+            assert!(ca.open(p, "vol", &LoadOptions::default()).unwrap(), "{zip}");
+            assert_eq!(ca.indexed(), idx, "{zip}");
+            assert_eq!(ca.size(), &[12, 10]);
+            for (lo, hi) in [
+                ([0u64, 0u64], [12u64, 10u64]),
+                ([3, 2], [9, 7]),
+                ([11, 9], [12, 10]),
+                ([5, 4], [10, 8]),
+            ] {
+                let r = ca.read(&lo, &hi).unwrap();
+                let r = r.as_ndarray().unwrap().to_order(Order::RowMajor);
+                let w = (hi[1] - lo[1]) as usize;
+                for i in lo[0]..hi[0] {
+                    for j in lo[1]..hi[1] {
+                        let k = ((i - lo[0]) as usize) * w + (j - lo[1]) as usize;
+                        let want = (i * 10 + j) as i32 * 3 - 7;
+                        assert_eq!(
+                            r.bytes()[k * 4..k * 4 + 4],
+                            want.to_le_bytes(),
+                            "{zip} {lo:?}..{hi:?}"
+                        );
+                    }
+                }
+            }
+            // an empty box reads as an empty array; one past the array is an error
+            let empty = ca.read(&[2, 2], &[2, 5]).unwrap();
+            assert_eq!(empty.as_ndarray().unwrap().dims, vec![0, 3], "{zip}");
+            assert!(ca.read(&[0, 0], &[13, 10]).is_err(), "{zip}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_chunked_array_reads_regions_and_rewrites_tiles() {
         // a 32x32x16 volume in 16x16x8 tiles, with an index and slack: regions
         // read and tiles rewritten in place (C++ test_more.cpp's
