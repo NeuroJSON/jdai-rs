@@ -1554,6 +1554,61 @@ mod tests {
         }
     }
 
+    /// Sparse arrays through jdai_sparse_info/jdai_sparse_get (real and complex),
+    /// and an extension value's type and bytes.
+    #[test]
+    fn sparse_and_extension_values() {
+        unsafe {
+            for (text, cpx) in [
+                (c"{\"_ArrayType_\":\"double\",\"_ArraySize_\":[3,3],\"_ArrayIsSparse_\":true,\"_ArrayData_\":[[1,2],[1,3],[5,6]]}", 0),
+                (c"{\"_ArrayType_\":\"double\",\"_ArraySize_\":[3,3],\"_ArrayIsSparse_\":true,\"_ArrayIsComplex_\":true,\"_ArrayData_\":[[1,2],[1,3],[5,6],[7,8]]}", 1),
+            ] {
+                let b = text.to_bytes();
+                let v = jdai_load_buffer(b.as_ptr(), b.len(), 1, 0);
+                assert!(!v.is_null(), "{}", last());
+                let (mut r, mut c, mut nnz, mut complex) = (0u64, 0u64, 0u64, -1);
+                assert_eq!(jdai_sparse_info(v, &mut r, &mut c, &mut nnz, &mut complex), 1);
+                assert!(r == 3 && c == 3 && nnz == 2 && complex == cpx);
+                let (mut i, mut j) = ([0u64; 2], [0u64; 2]);
+                let (mut re, mut im) = ([0f64; 2], [0f64; 2]);
+                assert_eq!(
+                    jdai_sparse_get(v, i.as_mut_ptr(), j.as_mut_ptr(), re.as_mut_ptr(), im.as_mut_ptr()),
+                    0
+                );
+                assert!(re[0] == 5.0 && re[1] == 6.0 && (cpx == 0 || im[1] == 8.0));
+                jdai_free(v);
+            }
+            // a value that is not sparse
+            let n = jdai_new_int64(1);
+            let (mut r, mut c, mut nnz) = (0u64, 0u64, 0u64);
+            assert_eq!(
+                jdai_sparse_info(n, &mut r, &mut c, &mut nnz, ptr::null_mut()),
+                0
+            );
+            assert_eq!(
+                jdai_sparse_get(
+                    n,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                -1
+            );
+            jdai_free(n);
+            // an extension (MessagePack fixext1 of type 5)
+            let mp: [u8; 3] = [0xd4, 5, 0x2a];
+            let e = jdai_load_buffer(mp.as_ptr(), mp.len(), 4, 0);
+            assert!(!e.is_null(), "{}", last());
+            assert_eq!(jdai_kind_of(e), 7);
+            assert_eq!(jdai_ext_type(e), 5);
+            let mut len = 0usize;
+            let d = jdai_ext_data(e, &mut len);
+            assert!(len == 1 && *d == 0x2a);
+            jdai_free(e);
+        }
+    }
+
     /// A panic inside a call is an error return with a message, not an abort of
     /// the calling program.
     #[test]
