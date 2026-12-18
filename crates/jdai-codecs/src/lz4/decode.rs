@@ -171,9 +171,11 @@ pub(crate) fn decode_block(src: &[u8], dst: &mut [u8]) -> Option<usize> {
     // The "end" pointers for the two-stage shortcut. The C originals are
     // unsigned pointer subtractions that wrap on short blocks; the fast loop
     // then never runs (`oend < 64`) and the safe loop's `ip < shortiend` test
-    // is false, so the wrapped values are equivalent to saturating at zero.
+    // is false, so saturating shortiend at zero is equivalent.
     let shortiend = iend.saturating_sub(16); // iend - 14 (maxLL) - 2 (offset)
-    let shortoend = oend.saturating_sub(32); // oend - 14 (maxLL) - 18 (maxML)
+                                             // oend - 14 (maxLL) - 18 (maxML); below 32 bytes of output the C pointer lies before the
+                                             // buffer and `op <= shortoend` is false, which a saturated 0 is not when op is 0
+    let shortoend = oend.checked_sub(32);
 
     let mut ip = 0usize;
     let mut op = 0usize;
@@ -318,7 +320,7 @@ pub(crate) fn decode_block(src: &[u8], dst: &mut [u8]) -> Option<usize> {
         let mut length = (token >> 4) as usize; // literal length
 
         // Two-stage shortcut for the most common case.
-        if length != 15 && ip < shortiend && op <= shortoend {
+        if length != 15 && ip < shortiend && shortoend.is_some_and(|e| op <= e) {
             let n = length.min(16);
             dst[op..op + n].copy_from_slice(&src[ip..ip + n]);
             op += length;
@@ -512,5 +514,22 @@ mod fast_loop_tests {
         let mut dst = vec![0u8; 100];
         assert_eq!(decode_block(&src, &mut dst), Some(100));
         assert!(dst[..90].iter().all(|&c| c == b'a') && dst[90..].iter().all(|&c| c == b'b'));
+    }
+
+    #[test]
+    fn a_short_output_does_not_take_the_two_stage_shortcut() {
+        // 4 literals for a 2-byte output, in a block long enough for the shortcut's input
+        // test: its 16-byte stripe went past the output (a saturated `oend - 32` let op 0
+        // through) instead of the literals being refused
+        let mut src = vec![0x40, b'a', b'b', b'c', b'd', 0x01, 0x00];
+        src.extend_from_slice(&[0u8; 14]);
+        let mut dst = vec![0u8; 2];
+        assert_eq!(decode_block(&src, &mut dst), None);
+        // a valid 20-byte output from a 21-byte block: literals only
+        let mut src = vec![0xF0, 5];
+        src.extend_from_slice(b"twenty bytes of text");
+        let mut dst = vec![0u8; 20];
+        assert_eq!(decode_block(&src[..22], &mut dst), Some(20));
+        assert_eq!(&dst, b"twenty bytes of text");
     }
 }
