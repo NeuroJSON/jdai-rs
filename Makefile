@@ -7,6 +7,7 @@
 #   make pretty    cargo fmt --all, in place — run it before every commit
 #   make check     the quality gate: fmt --check, clippy -D warnings, tests
 #   make coverage  line coverage of the Rust crates (cargo-llvm-cov), and lcov.info
+#   make fuzz      cargo fuzz (nightly) on each target of fuzz/ for FUZZ_TIME seconds
 #   make matlab    build the jdai_mex MEX (crates/jdai-matlab)
 #   make matlab-test  test_jdai.m's nine modes and the UBJSON cross-check
 #                     against a jsonlab checkout
@@ -38,7 +39,7 @@ ifneq ($(SYSTEM_HAS_FMT),yes)
   endif
 endif
 
-.PHONY: pretty check fmt clippy test coverage wasm-test wasm-e2e matlab matlab-test examples
+.PHONY: fuzz pretty check fmt clippy test coverage wasm-test wasm-e2e matlab matlab-test examples
 
 pretty:
 	cargo fmt --all
@@ -105,3 +106,11 @@ matlab:
 matlab-test: matlab
 	JSONLAB=$(JSONLAB) JDAI_CPP=$(JDAI_CPP) JDAI_CPP_MEX=$(JDAI_CPP_MEX) OCTAVE=$(OCTAVE) \
 		sh crates/jdai-matlab/matlab/run_mex_tests.sh
+
+# cargo fuzz (nightly and cargo-fuzz): each target for FUZZ_TIME seconds; a
+# crash, a leak or a hang is written to fuzz/artifacts/<target>/ and fails
+FUZZ_TIME ?= 60
+fuzz:
+	cd fuzz && for t in $$(cargo +nightly fuzz list); do \
+		cargo +nightly fuzz run $$t -- -max_total_time=$(FUZZ_TIME) -rss_limit_mb=2048 -timeout=10 || exit 1; \
+	done

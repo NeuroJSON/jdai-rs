@@ -1,0 +1,36 @@
+# cargo-fuzz targets (nightly): cargo +nightly fuzz run <target> (see README.md)
+[package]
+name = "jdai-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "BSD-3-Clause OR GPL-3.0-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+jdai = { path = "../crates/jdai" }
+jdai-codecs = { path = "../crates/jdai-codecs" }
+
+# its own workspace: not part of jdai-rs's, and built only by cargo fuzz
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "load"
+path = "fuzz_targets/load.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codecs"
+path = "fuzz_targets/codecs.rs"
+test = false
+doc = false
+bench = false
