@@ -124,6 +124,18 @@ fn sniff(p: &[u8], k: usize, depth: usize) -> Format {
         return Format::Json;
     }
 
+    // NaN and Infinity, which JSON writers emit: the BJData markers N and I
+    // could start them, but no BJData value goes on with those letters
+    for w in [&b"NaN"[..], b"Infinity"] {
+        let e = k + w.len();
+        if p.len() >= e
+            && p[k..e] == *w
+            && (e == p.len() || ws(p[e]) || matches!(p[e], b',' | b']' | b'}'))
+        {
+            return Format::Json;
+        }
+    }
+
     // a plain scalar inside a collection: [a, b] is YAML, not a BJData marker
     // (the marker letters Z N T F i U I u l m L M h d D C S H B are BJData's)
     if depth > 0 && c.is_ascii_alphabetic() && !b"ZNTFiUIulmLMhdDCSHB".contains(&c) {
@@ -3454,5 +3466,27 @@ mod tests {
             assert_eq!(back.get("name").unwrap().as_str().unwrap(), "scan");
             assert_eq!(back.get("count").unwrap().as_i64().unwrap(), 7);
         }
+    }
+
+    #[test]
+    fn nan_and_infinity_text_is_json() {
+        for t in [
+            &b"[NaN, 1]"[..],
+            b"[Infinity]",
+            b"[[NaN]]",
+            b"NaN",
+            b"{\"a\":NaN}",
+            b"[NaN]",
+        ] {
+            assert_eq!(
+                format_of_bytes(t),
+                Format::Json,
+                "{}",
+                String::from_utf8_lossy(t)
+            );
+        }
+        // BJData that starts with the no-op marker and int16 marker stays BJData
+        assert_eq!(format_of_bytes(b"[NU\x01]"), Format::Bjdata);
+        assert_eq!(format_of_bytes(b"[I\x01\x00]"), Format::Bjdata);
     }
 }
