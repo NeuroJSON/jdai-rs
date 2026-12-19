@@ -39,6 +39,11 @@ pub struct JsonReadOptions {
     /// Whole-number literals as integers, and as a big number beyond 64 bits,
     /// as Python's json module reads them.
     pub integers: bool,
+    /// With `big_integers`: a whole-number literal that not even a 64-bit
+    /// integer holds is a big number (its text, exact), not a rounded double;
+    /// every other number reads as before (doubles, and 64-bit integers
+    /// beyond 2^53). jq 1.7 keeps such literals.
+    pub big_literals: bool,
     /// Keep the spelling of a decimal literal that a double would print
     /// differently (`1.000`, `100e-2`, or more digits than a double holds),
     /// as a big number with jq 1.7's canonical text (see `decimal_spelling`).
@@ -55,6 +60,7 @@ impl Default for JsonReadOptions {
             nan_literals: false,
             big_integers: true,
             integers: false,
+            big_literals: false,
             decimal_literals: false,
         }
     }
@@ -484,6 +490,17 @@ impl<'a> Reader<'a> {
             if mant <= 1u64 << 63 {
                 return Ok(Value::integer(0u64.wrapping_sub(mant) as i64, DType::Int64));
             }
+        }
+
+        // beyond 64 bits (the cases above return what fits): its text, exact
+        if integral
+            && self.o.big_integers
+            && self.o.big_literals
+            && (dropped > 0 || mant > 1u64 << 53)
+        {
+            return Ok(Value::bignum(
+                std::str::from_utf8(&self.s[start..p]).unwrap_or_default(),
+            ));
         }
 
         // exact: a mantissa below 2^53 and a power of ten a double holds
@@ -2349,6 +2366,44 @@ mod tests {
         assert_eq!(
             dump(&v, &JsonWriteOptions::default()).unwrap(),
             "123456789012345678901234567890"
+        );
+    }
+
+    #[test]
+    fn big_literals_beyond_64_bits() {
+        let o = JsonReadOptions {
+            big_literals: true,
+            ..Default::default()
+        };
+        let v = parse_bytes(
+            b"[1, -0, 9007199254740993, -9223372036854775808, 18446744073709551615, 18446744073709551616, -9223372036854775809, 123456789012345678901234567890, 1.5, 1e30]",
+            &o,
+        )
+        .unwrap();
+        let Value::Array(a) = &v else { panic!() };
+        let kinds: Vec<String> = a
+            .items
+            .iter()
+            .map(|x| match x {
+                Value::BigNum(b) => String::from_utf8_lossy(b).into_owned(),
+                Value::Number(n) => format!("{:?}", n.dtype()),
+                _ => "?".into(),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "Double",
+                "Double",
+                "UInt64",
+                "Int64",
+                "UInt64",
+                "18446744073709551616",
+                "-9223372036854775809",
+                "123456789012345678901234567890",
+                "Double",
+                "Double"
+            ]
         );
     }
 }
