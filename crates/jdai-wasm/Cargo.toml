@@ -3,6 +3,7 @@ name = "jdai-wasm"
 description = "jdai's WebAssembly module: the wasm-bindgen port of jdi's bindings/wasm, so browsers and Node.js can use jdai"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true

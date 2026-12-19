@@ -10,6 +10,14 @@ fixes against that target.
 
 ## [Unreleased]
 
+## [0.2301.2] (jdai-lzma)
+
+Published by jdai-rs as `jdai-lzma`; encoder output of `encode` is unchanged.
+
+- `encode_with_end_marker`: the LZMA end-of-stream marker (`writeEndMark = 1`).
+- `decode_raw` and the new `decode_raw_consumed` return `Result<_, DecodeError>` and
+  bounds-check every copy, so corrupt or truncated input is an error, not a panic.
+
 ## [0.2301.1]
 
 Repository hygiene only — **no change to encoder or decoder output**; the bytes

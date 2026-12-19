@@ -1,4 +1,11 @@
-# lzma-sdk-rs
+# lzma-sdk-rs (jdai-lzma)
+
+> **jdai-lzma** is lzma-sdk-rs 0.2301.1 with two additions jdai-rs needs: the LZMA
+> end-of-stream marker (`encode_with_end_marker`) and a decoder that returns an error on
+> corrupt input instead of panicking (`decode_raw` returns `Result`). Its library is still
+> named `lzma_sdk_rs`. See
+> [VENDOR.md](https://github.com/NeuroJSON/jdai-rs/blob/main/third_party/lzma-sdk-rs/VENDOR.md)
+> for the changes; the rest of this page is upstream's.
 
 A pure-Rust port of the **7-zip LZMA SDK 23.01** LZMA encoder whose output is
 **byte-identical** to the C `LzmaEnc_MemEncode(...)` for the same input and
@@ -8,9 +15,6 @@ This exists so tools like [`chd-rs`] can *recreate* the exact bytes that 7-zip /
 MAME's CHD codec produce, rather than merely producing a valid LZMA stream. The
 existing Rust crates (`lzma-rs`, `xz2`, `lzma-sys`) wrap liblzma/xz — a different
 encoder that emits different bytes.
-
-> **Name:** `lzma-sdk-rs` is a working name. Verify it's free on crates.io before
-> publishing.
 
 ## Output format
 

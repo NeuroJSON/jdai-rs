@@ -3,6 +3,7 @@ name = "jdai-ffi"
 description = "jdai's C interface: the C ABI over the safe Rust jdai library, so C, Fortran, MATLAB and the other language bindings can share one library"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true

@@ -147,8 +147,12 @@ To use the library in your own Rust project, add it as a dependency:
 
 ```toml
 [dependencies]
-jdai = { git = "https://github.com/NeuroJSON/jdai-rs" }
+jdai = "0.2"
 ```
+
+The library, its codecs (`jdai-codecs`), JSON-Mmap (`jdai-mmap`) and `jdaiconv` are on
+[crates.io](https://crates.io/crates/jdai) and need Rust 1.88 or newer; `cargo install jdaiconv`
+installs the converter.
 
 The `xz` codec links liblzma (built from source by the `xz2` crate when the system has none).
 `default-features = false` leaves `xz` out and makes a build with no C at all; reading or
@@ -581,7 +585,8 @@ crates it is built with:
    - License: BSD 2-Clause License (`crates/jdai-codecs/src/lz4/LICENSE-LZ4`)
    - Used for: the lz4 and lz4hc codecs, ported to Rust so that their blocks match the C library's
 2. **lzma-sdk-rs**: https://github.com/danifunker/lzma-sdk-rs (version 0.2301.1, vendored in
-   `third_party/lzma-sdk-rs` with an end-of-stream marker and a non-panicking decoder added)
+   `third_party/lzma-sdk-rs` with an end-of-stream marker and a non-panicking decoder added, and
+   published as the crate `jdai-lzma` 0.2301.2)
    - Copyright (c) 2026, Dani Sarfati; a port of the LZMA SDK by Igor Pavlov (public domain)
    - License: BSD 3-Clause License (`third_party/lzma-sdk-rs/LICENSE`)
    - Used for: the lzma and lzip codecs

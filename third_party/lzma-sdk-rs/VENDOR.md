@@ -31,6 +31,11 @@ The patch touches five upstream files:
 - `src/roundtrip_tests.rs` — the crate's own round-trip tests call
   `decode_raw(...).expect(...)` now that it returns `Result` (test-only).
 
+Publishing it as `jdai-lzma` also changed `Cargo.toml` (name, version,
+description, links, the jdai-rs workspace lints, no `[profile.dev]`), `README.md`
+(a note at the top), `CHANGELOG.md` (the 0.2301.2 entry) and
+`tests/differential.rs` (`decode_raw(...).expect(...)`).
+
 Everything else is upstream. The encoder output is byte-identical to jdai's C++
 `lzip_compress` (LZMA SDK 26.00) — verified on the reference streams and the
 empty / one-byte edges.

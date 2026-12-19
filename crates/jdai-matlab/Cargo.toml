@@ -3,6 +3,7 @@ name = "jdai-matlab"
 description = "jdai's MATLAB/Octave MEX binding: a Rust staticlib behind a small C shim compiled against the host's own mex.h, the port of jdi's bindings/matlab/jdai_mex.cpp"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true

@@ -3,6 +3,7 @@ name = "jdai-codecs"
 description = "Codecs of jdai-rs: DEFLATE/zlib/gzip, LZ4, Zstandard, LZMA, XZ, base64, byte shuffle, checksums"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true

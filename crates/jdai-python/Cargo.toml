@@ -3,6 +3,7 @@ name = "jdai-python"
 description = "jdai's Python module: the PyO3 port of jdi's bindings/python (jdai_python.cpp), so numpy and Python can use jdai"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true

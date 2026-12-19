@@ -23,7 +23,7 @@
     "third_party/lzma-sdk-rs/*"
    ],
    "license": "BSD-3-Clause",
-   "version": "0.2301.1, patched (see third_party/lzma-sdk-rs/VENDOR.md)",
+   "version": "0.2301.1, patched and published as jdai-lzma 0.2301.2 (see third_party/lzma-sdk-rs/VENDOR.md)",
    "source_url": "https://github.com/danifunker/lzma-sdk-rs",
    "license_file": "third_party/lzma-sdk-rs/LICENSE",
    "authors": "Dani Sarfati; a port of the LZMA SDK by Igor Pavlov (public domain)",

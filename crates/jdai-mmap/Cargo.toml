@@ -3,6 +3,7 @@ name = "jdai-mmap"
 description = "Read-only file mapping for jdai: the workspace's one home of mmap's unsafe"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true

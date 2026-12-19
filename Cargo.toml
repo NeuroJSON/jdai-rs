@@ -17,6 +17,7 @@ members = [
 [workspace.package]
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.88"
 license = "BSD-3-Clause OR GPL-3.0-or-later"
 authors = ["Qianqian Fang <q.fang@neu.edu>"]
 repository = "https://github.com/NeuroJSON/jdai-rs"
