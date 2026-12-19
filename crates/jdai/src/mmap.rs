@@ -282,7 +282,8 @@ pub fn mmap_steps(path: &str) -> Option<(u64, Vec<MmapStep>)> {
     let mut r: u64 = 0;
 
     while k < b.len() && b[k].is_ascii_digit() {
-        r = r * 10 + (b[k] - b'0') as u64;
+        // a number past u64 is not a valid path (a corrupt index), not a wrap
+        r = r.checked_mul(10)?.checked_add((b[k] - b'0') as u64)?;
         k += 1;
     }
 
@@ -338,7 +339,7 @@ pub fn mmap_steps(path: &str) -> Option<(u64, Vec<MmapStep>)> {
                     return None;
                 }
 
-                s.i = s.i * 10 + (c - b'0') as u64;
+                s.i = s.i.checked_mul(10)?.checked_add((c - b'0') as u64)?;
             }
 
             k = e + 1;
@@ -652,7 +653,14 @@ impl<'a> TableScan<'a> {
             let mut v: u64 = 0;
 
             while self.at < self.n && self.p[self.at].is_ascii_digit() && self.at - a < JSON_WIDTH {
-                v = v * 10 + (self.p[self.at] - b'0') as u64;
+                // twenty digits can pass u64: such a number is not an offset
+                match v
+                    .checked_mul(10)
+                    .and_then(|x| x.checked_add((self.p[self.at] - b'0') as u64))
+                {
+                    Some(x) => v = x,
+                    None => return false,
+                }
                 self.at += 1;
             }
 
@@ -1150,6 +1158,16 @@ pub fn mmap_lookup<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
 mod tests {
     use super::*;
     use crate::value::{NdArray, Order};
+
+    #[test]
+    fn numbers_past_u64_are_rejected_not_wrapped() {
+        // (found by cargo fuzz) twenty and more digits in a path or an offset
+        let big = "9".repeat(25);
+        assert!(mmap_steps(&format!("${big}")).is_none());
+        assert!(mmap_steps(&format!("$[{big}]")).is_none());
+        let doc = format!("[[\",\",{big}");
+        let _ = crate::api::load_bytes(doc.as_bytes(), &crate::api::LoadOptions::default());
+    }
 
     /// Pad a string with spaces to at least `w` characters.
     trait PadTo {
