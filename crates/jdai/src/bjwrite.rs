@@ -1168,6 +1168,10 @@ impl<'a, 'v> BjWriter<'a, 'v> {
                 // text: a text field has no form for null, so a column holding
                 // one keeps the records as objects
                 let mut uniq: Vec<Vec<u8>> = Vec::new();
+                let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+                // past this many distinct values a dictionary is ruled out
+                // (the ratio, or the 16-bit index), so counting can stop
+                let dict_max = ((self.o.soa_threshold * col.len() as f64) as usize).min(65535);
                 let mut maxlen = 0u64;
                 let mut total = 0u64;
 
@@ -1185,7 +1189,8 @@ impl<'a, 'v> BjWriter<'a, 'v> {
                     maxlen = maxlen.max(s.len() as u64);
                     total += s.len() as u64;
 
-                    if uniq.len() <= 65536 && !uniq.contains(&s) {
+                    if uniq.len() <= dict_max && !seen.contains(&s) {
+                        seen.insert(s.clone());
                         uniq.push(s);
                     }
                 }
