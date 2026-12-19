@@ -15,3 +15,4 @@ local.mk
 # the agents' working rules for this checkout: local only, so a pull request cannot
 # change what they are told to do
 CLAUDE.md
+lcov.info

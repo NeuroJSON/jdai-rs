@@ -6,6 +6,7 @@
 # the MATLAB/Octave binding:
 #   make pretty    cargo fmt --all, in place — run it before every commit
 #   make check     the quality gate: fmt --check, clippy -D warnings, tests
+#   make coverage  line coverage of the Rust crates (cargo-llvm-cov), and lcov.info
 #   make matlab    build the jdai_mex MEX (crates/jdai-matlab)
 #   make matlab-test  test_jdai.m's nine modes and the UBJSON cross-check
 #                     against a jsonlab checkout
@@ -37,7 +38,7 @@ ifneq ($(SYSTEM_HAS_FMT),yes)
   endif
 endif
 
-.PHONY: pretty check fmt clippy test wasm-test wasm-e2e matlab matlab-test examples
+.PHONY: pretty check fmt clippy test coverage wasm-test wasm-e2e matlab matlab-test examples
 
 pretty:
 	cargo fmt --all
@@ -50,6 +51,14 @@ clippy:
 
 test:
 	cargo test --workspace
+
+# line coverage of the Rust crates (cargo-llvm-cov and the llvm-tools component):
+# a summary, and lcov.info for Codecov; the bindings tested from Python, Node.js
+# and Octave, and the vendored LZMA SDK, are left out
+coverage:
+	cargo llvm-cov --workspace --exclude jdai-bench --exclude jdai-python --exclude jdai-wasm \
+		--exclude jdai-matlab --ignore-filename-regex 'third_party' --lcov --output-path lcov.info
+	@awk -F: '/^LH:/{h+=$$2} /^LF:/{f+=$$2} END{printf "line coverage: %d of %d lines, %.2f%%\n", h, f, 100*h/f}' lcov.info
 
 # the worker pool's tests (crates/jdai-wasm/js/test/pool.mjs): the pool's job
 # dispatch, buffer transfer, error and close paths, against a stand-in module so

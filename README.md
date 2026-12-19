@@ -13,6 +13,14 @@
   grant [U24-NS124027](https://reporter.nih.gov/project-details/10308329)
 
 [![CI](https://github.com/NeuroJSON/jdai-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/NeuroJSON/jdai-rs/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/jdai.svg)](https://crates.io/crates/jdai)
+[![docs.rs](https://docs.rs/jdai/badge.svg)](https://docs.rs/jdai)
+[![MSRV](https://img.shields.io/crates/msrv/jdai.svg)](https://github.com/NeuroJSON/jdai-rs/blob/main/Cargo.toml)
+[![License](https://img.shields.io/badge/license-BSD--3--Clause%20OR%20GPL--3.0--or--later-blue.svg)](https://github.com/NeuroJSON/jdai-rs/blob/main/LICENSE_BSD.txt)
+
+[![codecov](https://codecov.io/gh/NeuroJSON/jdai-rs/graph/badge.svg)](https://codecov.io/gh/NeuroJSON/jdai-rs)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/NeuroJSON/jdai-rs/badge)](https://scorecard.dev/viewer/?uri=github.com/NeuroJSON/jdai-rs)
+[![unsafe forbidden in jdai and jdai-codecs](https://img.shields.io/badge/unsafe-forbidden%20in%20jdai%20and%20jdai--codecs-success.svg)](https://github.com/NeuroJSON/jdai-rs/blob/main/crates/jdai/src/lib.rs)
 
 ## Table of Contents
 
