@@ -575,10 +575,13 @@ fn owned(v: Value) -> Value {
         }
         Value::Array(items) => {
             // the record mark survives the copy (C++ jdata keeps it too)
-            let items = Arc::unwrap_or_clone(items);
+            let mut items = Arc::unwrap_or_clone(items);
             let records = items.records;
             Value::Array(Arc::new(crate::value::Recs {
-                items: items.items.into_iter().map(owned).collect(),
+                items: std::mem::take(&mut items.items)
+                    .into_iter()
+                    .map(owned)
+                    .collect(),
                 records,
             }))
         }

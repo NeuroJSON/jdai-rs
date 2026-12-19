@@ -993,8 +993,8 @@ impl Members {
     }
 
     /// The pairs as a `Vec`, taking them out.
-    pub fn into_vec(self) -> Vec<(Key, Value)> {
-        self.items
+    pub fn into_vec(mut self) -> Vec<(Key, Value)> {
+        std::mem::take(&mut self.items)
     }
 
     fn index(&self) -> &std::collections::HashMap<Key, usize> {
@@ -1100,8 +1100,8 @@ impl FromIterator<(Key, Value)> for Members {
 impl IntoIterator for Members {
     type Item = (Key, Value);
     type IntoIter = std::vec::IntoIter<(Key, Value)>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.items.into_iter()
+    fn into_iter(mut self) -> Self::IntoIter {
+        std::mem::take(&mut self.items).into_iter()
     }
 }
 
@@ -1140,6 +1140,58 @@ pub struct Recs {
     pub items: Vec<Value>,
     /// Whether the list is a struct array's records.
     pub records: bool,
+}
+
+/// Free values without recursing into them: the children of a list or an
+/// object this drop owns alone go on a work list instead of being dropped
+/// inside their parent's drop, so a value nested a million deep (as a jq
+/// `reduce` can build) does not overflow the stack when it is freed.
+fn drop_flat(mut work: Vec<Value>) {
+    while let Some(v) = work.pop() {
+        match v {
+            Value::Array(a) => {
+                if let Ok(mut r) = Arc::try_unwrap(a) {
+                    work.append(&mut r.items);
+                }
+            }
+            Value::Object(m) => {
+                if let Ok(mut m) = Arc::try_unwrap(m) {
+                    work.extend(std::mem::take(&mut m.items).into_iter().map(|(_, x)| x));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Drop for Recs {
+    fn drop(&mut self) {
+        // only containers need the work list; a list of scalars drops as usual
+        if self
+            .items
+            .iter()
+            .any(|x| matches!(x, Value::Array(_) | Value::Object(_)))
+        {
+            drop_flat(std::mem::take(&mut self.items));
+        }
+    }
+}
+
+impl Drop for Members {
+    fn drop(&mut self) {
+        if self
+            .items
+            .iter()
+            .any(|(_, x)| matches!(x, Value::Array(_) | Value::Object(_)))
+        {
+            drop_flat(
+                std::mem::take(&mut self.items)
+                    .into_iter()
+                    .map(|(_, x)| x)
+                    .collect(),
+            );
+        }
+    }
 }
 
 impl Recs {
@@ -3013,5 +3065,20 @@ mod members_tests {
         assert_eq!(v.get("k9"), Some(&Value::from(1.5)));
         assert_eq!(v.remove("k9"), Some(Value::from(1.5)));
         assert_eq!(v.get("k9"), None);
+    }
+
+    #[test]
+    fn deep_values_drop_without_recursion() {
+        let mut v = Value::Null;
+        for i in 0..1_000_000 {
+            v = if i % 2 == 0 {
+                Value::list(vec![v])
+            } else {
+                Value::map(vec![("a", v)])
+            };
+        }
+        let shared = v.clone();
+        drop(v); // still shared: nothing freed
+        drop(shared); // freed here, a million levels, without recursing
     }
 }
