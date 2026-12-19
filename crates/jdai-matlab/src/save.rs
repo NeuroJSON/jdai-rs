@@ -670,7 +670,8 @@ impl Saver {
         let d = self.dims(v);
 
         if len == 0 {
-            return Ok(Value::Null);
+            // an empty struct array: [], as savebj.m (and savejson) write it
+            return Ok(Value::array());
         }
 
         if self.fv >= 4.0 && len > 1 {
