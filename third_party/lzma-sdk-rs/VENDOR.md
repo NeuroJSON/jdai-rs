@@ -1,4 +1,4 @@
-# lzma-sdk-rs (vendored, patched)
+# lzma-sdk-rs (vendored, patched), published as jdai-lzma
 
 This is a vendored copy of [`lzma-sdk-rs`](https://crates.io/crates/lzma-sdk-rs)
 0.2301.1 — a pure-Rust, BSD-3-Clause port of the 7-Zip LZMA SDK 23.01 encoder —
@@ -36,3 +36,10 @@ Everything else is upstream. The encoder output is byte-identical to jdai's C++
 empty / one-byte edges.
 
 Upstream is BSD-3-Clause (c) Dani Sarfati; see `LICENSE`.
+
+jdai-rs publishes this copy on crates.io as **`jdai-lzma`** (its library is still
+named `lzma_sdk_rs`), because a `[patch]` does not travel with published crates:
+`jdai-codecs` depends on it as `lzma-sdk-rs = { package = "jdai-lzma", ... }`.
+Its version, `0.2301.2`, follows upstream's scheme (the patch component counts
+fixes against the SDK 23.01 target). The changes would be better upstream; until
+then this crate carries them.

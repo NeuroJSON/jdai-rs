@@ -86,7 +86,8 @@ fn differential_against_gold() {
         // this with `--features decode` to exercise it.
         #[cfg(feature = "decode")]
         {
-            let decoded = lzma_sdk_rs::decode_raw(&got, &case.props.decoder_props(), input.len());
+            let decoded = lzma_sdk_rs::decode_raw(&got, &case.props.decoder_props(), input.len())
+                .expect("the encoder's own output decodes");
             assert_eq!(
                 decoded, input,
                 "round-trip mismatch for gold case '{}'",

@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+# built and shipped with its own toolchain, not through crates.io
+publish = false
 
 [[bin]]
 name = "jdai-bench"

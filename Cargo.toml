@@ -10,10 +10,9 @@ members = [
     "crates/jdai-python",
     "crates/jdai-wasm",
     "crates/jdai-matlab",
+    # the patched lzma-sdk-rs, published as jdai-lzma (third_party/lzma-sdk-rs/VENDOR.md)
+    "third_party/lzma-sdk-rs",
 ]
-# the vendored LZMA encoder is a patched dependency ([patch.crates-io] below),
-# not a member: kept out of the workspace so its own tests can run on their own
-exclude = ["third_party/lzma-sdk-rs"]
 
 [workspace.package]
 version = "0.2.0"
@@ -42,9 +41,3 @@ chunks_exact_to_as_chunks = "allow"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-
-# The .lzip container needs LZMA's end-of-stream marker, which the published
-# lzma-sdk-rs does not write; the vendored copy adds `encode_with_end_marker`
-# (see third_party/lzma-sdk-rs/VENDOR.md). Everything else is upstream 0.2301.1.
-[patch.crates-io]
-lzma-sdk-rs = { path = "third_party/lzma-sdk-rs" }

@@ -6,11 +6,15 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+keywords = ["compression", "zlib", "zstd", "lz4", "lzma"]
+categories = ["compression"]
 
 [dependencies]
 # the .lzma container's LZMA stream: a pure-Rust, dependency-free port of the
 # 7-Zip LZMA SDK encoder/decoder (no unsafe), so jdai-codecs stays unsafe-free
-lzma-sdk-rs = { version = "0.2301.1", features = ["decode"] }
+# jdai-lzma: lzma-sdk-rs with the end-of-stream marker and a decoder that never
+# panics (third_party/lzma-sdk-rs/VENDOR.md), under lzma-sdk-rs's name
+lzma-sdk-rs = { package = "jdai-lzma", path = "../../third_party/lzma-sdk-rs", version = "0.2301.2", features = ["decode"] }
 # the .xz container (LZMA2 + the xz framing): liblzma's xz format, which the
 # pure-Rust lzma-sdk-rs does not carry (it is LZMA1 only). xz2 wraps liblzma's
 # safe Rust API; the unsafe and the C live in xz2/lzma-sys, not here. It is a

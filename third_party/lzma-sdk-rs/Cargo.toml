@@ -12,20 +12,22 @@
 [package]
 edition = "2024"
 rust-version = "1.85"
-name = "lzma-sdk-rs"
-version = "0.2301.1"
+name = "jdai-lzma"
+version = "0.2301.2"
 build = false
 exclude = [
     "/.github",
     "/CLAUDE.md",
+    "/target",
+    "/Cargo.lock",
 ]
 autolib = false
 autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Bit-exact pure-Rust port of the 7-zip LZMA SDK 23.01 encoder (byte-identical to LzmaEnc_MemEncode)."
-documentation = "https://docs.rs/lzma-sdk-rs"
+description = "lzma-sdk-rs 0.2301.1 (a bit-exact pure-Rust port of the 7-zip LZMA SDK 23.01 encoder) with the LZMA end-of-stream marker and a decoder that never panics, as jdai-rs needs"
+documentation = "https://docs.rs/jdai-lzma"
 readme = "README.md"
 keywords = [
     "lzma",
@@ -36,7 +38,7 @@ keywords = [
 ]
 categories = ["compression"]
 license = "BSD-3-Clause"
-repository = "https://github.com/danifunker/lzma-sdk-rs"
+repository = "https://github.com/NeuroJSON/jdai-rs"
 
 [features]
 decode = []
@@ -50,5 +52,5 @@ path = "src/lib.rs"
 name = "differential"
 path = "tests/differential.rs"
 
-[profile.dev]
-opt-level = 1
+[lints]
+workspace = true
