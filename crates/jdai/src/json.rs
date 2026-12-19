@@ -314,7 +314,10 @@ impl<'a> Reader<'a> {
                 if n.dtype() == DType::Double {
                     let text = &self.s[start..*pos];
                     if let Some(t) = decimal_spelling(text) {
-                        if t != format!("{}", n.as_f64()) {
+                        // below 1e-4, C's %g (and jq) write an exponent where
+                        // Rust writes plain digits: keep those spellings too
+                        let tiny = t.trim_start_matches('-').starts_with("0.0000");
+                        if tiny || t != format!("{}", n.as_f64()) {
                             return Ok(Value::bignum(&t));
                         }
                     }
@@ -1604,7 +1607,11 @@ mod tests {
             decimal_literals: true,
             ..Default::default()
         };
-        let v = parse_bytes(b"[1.000, 1.5, 0.1, 1e2, 3.141592653589793238, 12]", &o).unwrap();
+        let v = parse_bytes(
+            b"[1.000, 1.5, 0.1, 1e2, 3.141592653589793238, 12, 1e-5]",
+            &o,
+        )
+        .unwrap();
         let Value::Array(a) = &v else { panic!() };
         let kinds: Vec<String> = a
             .items
@@ -1623,7 +1630,8 @@ mod tests {
                 "Double",
                 "Double",
                 "3.141592653589793238",
-                "Double"
+                "Double",
+                "0.00001",
             ]
         );
     }
