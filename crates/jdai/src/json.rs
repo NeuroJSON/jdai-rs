@@ -39,6 +39,11 @@ pub struct JsonReadOptions {
     /// Whole-number literals as integers, and as a big number beyond 64 bits,
     /// as Python's json module reads them.
     pub integers: bool,
+    /// Keep the spelling of a decimal literal that a double would print
+    /// differently (`1.000`, `100e-2`, or more digits than a double holds),
+    /// as a big number with jq 1.7's canonical text (see `decimal_spelling`).
+    /// Only plain spellings are kept; exponent forms stay doubles.
+    pub decimal_literals: bool,
 }
 
 impl Default for JsonReadOptions {
@@ -50,6 +55,7 @@ impl Default for JsonReadOptions {
             nan_literals: false,
             big_integers: true,
             integers: false,
+            decimal_literals: false,
         }
     }
 }
@@ -300,6 +306,26 @@ impl<'a> Reader<'a> {
     }
 
     fn number(&self, pos: &mut usize) -> Result<Value> {
+        let start = *pos;
+        let v = self.number_(pos)?;
+
+        if self.o.decimal_literals {
+            if let Value::Number(n) = &v {
+                if n.dtype() == DType::Double {
+                    let text = &self.s[start..*pos];
+                    if let Some(t) = decimal_spelling(text) {
+                        if t != format!("{}", n.as_f64()) {
+                            return Ok(Value::bignum(&t));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(v)
+    }
+
+    fn number_(&self, pos: &mut usize) -> Result<Value> {
         let mut p = *pos;
         let start = p;
         let mut neg = false;
@@ -769,6 +795,86 @@ fn numeric_array(items: &[Value], dims: &[u64]) -> Result<Value> {
     }
 
     Ok(Value::nd(a))
+}
+
+/// The canonical text of a decimal literal with a fraction or an exponent,
+/// as decNumber (jq 1.7) writes it, when that text is plain: the digits with
+/// leading zeros dropped and the point placed by the exponent, so `1.000`
+/// stays `1.000`, `100e-2` is `1.00` and `0.0001e4` is `1`. None for a
+/// whole literal, for text that is not a JSON number, and when decNumber
+/// would use an exponent (a positive exponent, or below 1e-6).
+pub fn decimal_spelling(text: &[u8]) -> Option<String> {
+    let (neg, t) = match text.split_first() {
+        Some((b'-', r)) => (true, r),
+        _ => (false, text),
+    };
+    let (mant, exp) = match t.iter().position(|&c| c == b'e' || c == b'E') {
+        Some(k) => (&t[..k], Some(&t[k + 1..])),
+        None => (t, None),
+    };
+    let (int, frac) = match mant.iter().position(|&c| c == b'.') {
+        Some(k) => (&mant[..k], &mant[k + 1..]),
+        None => (mant, &[][..]),
+    };
+
+    if int.is_empty() || !int.iter().chain(frac).all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let dot = mant.contains(&b'.');
+    if (dot && frac.is_empty()) || (!dot && exp.is_none()) {
+        return None;
+    }
+
+    let mut e: i64 = match exp {
+        Some(x) => {
+            let (en, d) = match x.split_first() {
+                Some((b'-', r)) => (true, r),
+                Some((b'+', r)) => (false, r),
+                _ => (false, x),
+            };
+            if d.is_empty() || d.len() > 9 || !d.iter().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let v: i64 = std::str::from_utf8(d).ok()?.parse().ok()?;
+            if en {
+                -v
+            } else {
+                v
+            }
+        }
+        None => 0,
+    };
+    e -= frac.len() as i64;
+
+    let all: Vec<u8> = int.iter().chain(frac).copied().collect();
+    let first = all.iter().position(|&c| c != b'0').unwrap_or(all.len() - 1);
+    let digits = &all[first..];
+    let adjusted = e + digits.len() as i64 - 1;
+
+    if e > 0 || adjusted < -6 {
+        return None;
+    }
+
+    let mut s = String::with_capacity(digits.len() + 9);
+    if neg {
+        s.push('-');
+    }
+    let point = digits.len() as i64 + e; // digits before the point
+    if point > 0 {
+        let k = point as usize;
+        s.push_str(std::str::from_utf8(&digits[..k]).ok()?);
+        if k < digits.len() {
+            s.push('.');
+            s.push_str(std::str::from_utf8(&digits[k..]).ok()?);
+        }
+    } else {
+        s.push_str("0.");
+        for _ in 0..-point {
+            s.push('0');
+        }
+        s.push_str(std::str::from_utf8(digits).ok()?);
+    }
+    Some(s)
 }
 
 /// JSON text as a value: one value, or a list of them when the text holds
@@ -1474,6 +1580,53 @@ fn needs_escape8(w: &[u8], slash: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decimal_literals() {
+        for (t, want) in [
+            ("1.000", Some("1.000")),
+            ("100e-2", Some("1.00")),
+            ("1e+0", Some("1")),
+            ("0.0001e4", Some("1")),
+            ("-0.0", Some("-0.0")),
+            ("0.000", Some("0.000")),
+            ("0.0000012", Some("0.0000012")),
+            ("0.00000012", None),
+            ("1.5e3", None),
+            ("12", None),
+            ("1.", None),
+            ("1e", None),
+        ] {
+            assert_eq!(decimal_spelling(t.as_bytes()).as_deref(), want, "{t}");
+        }
+
+        let o = JsonReadOptions {
+            decimal_literals: true,
+            ..Default::default()
+        };
+        let v = parse_bytes(b"[1.000, 1.5, 0.1, 1e2, 3.141592653589793238, 12]", &o).unwrap();
+        let Value::Array(a) = &v else { panic!() };
+        let kinds: Vec<String> = a
+            .items
+            .iter()
+            .map(|x| match x {
+                Value::BigNum(b) => String::from_utf8_lossy(b).into_owned(),
+                Value::Number(n) => format!("{:?}", n.dtype()),
+                _ => "?".into(),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "1.000",
+                "Double",
+                "Double",
+                "Double",
+                "3.141592653589793238",
+                "Double"
+            ]
+        );
+    }
 
     #[test]
     fn jq_nan_literals() {
