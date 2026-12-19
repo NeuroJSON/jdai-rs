@@ -24,7 +24,10 @@ The patch touches five upstream files:
   `write_end` is set.
 - `src/decoder.rs` — `decode_raw` and `decode_raw_consumed` return
   `Result<_, DecodeError>`; the range decoder bounds-checks each
-  distance/repeat against the output instead of reading before the buffer.
+  distance/repeat against the output instead of reading before the buffer,
+  and a stream that needs bytes past its end is truncated (an error, as the C
+  decoder's `LZMA_STATUS_NEEDS_MORE_INPUT`), not decoded on from zeros; the
+  output is no longer reserved at the full claimed size up front.
 - `src/lib.rs` — re-exports `encode_with_end_marker`, and adds the two new
   decode exports `decode_raw_consumed` and `DecodeError` (the `decode_raw`
   signature now returns `Result`).

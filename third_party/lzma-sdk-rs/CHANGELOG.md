@@ -17,6 +17,9 @@ Published by jdai-rs as `jdai-lzma`; encoder output of `encode` is unchanged.
 - `encode_with_end_marker`: the LZMA end-of-stream marker (`writeEndMark = 1`).
 - `decode_raw` and the new `decode_raw_consumed` return `Result<_, DecodeError>` and
   bounds-check every copy, so corrupt or truncated input is an error, not a panic.
+- A stream that runs out before its size is an error: the decoder used to read
+  zeros past the end and make up output up to the claimed size (found by
+  `cargo fuzz`: a 15-byte stream claiming 843 MB decoded for minutes).
 
 ## [0.2301.1]
 

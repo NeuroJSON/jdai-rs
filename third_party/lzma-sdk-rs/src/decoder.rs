@@ -235,11 +235,21 @@ pub fn decode_raw_consumed(
     let mut probs = Probs::new(lc, lp);
     let mut rc = RangeDecoder::new(input);
 
-    let mut out: Vec<u8> = Vec::with_capacity(out_len);
+    // the size is the caller's (or a header's) claim: reserve no more than the
+    // input could plausibly expand to, and let the vector grow past that
+    let mut out: Vec<u8> =
+        Vec::with_capacity(out_len.min(input.len().saturating_mul(64).max(4096)));
     let mut state: u32 = 0;
     let mut reps: [u32; 4] = [1, 1, 1, 1]; // 1-based distances
 
     while out.len() < out_len {
+        // the range decoder reads past the input as zero bytes; a stream that
+        // needs them is truncated (the C decoder's LZMA_STATUS_NEEDS_MORE_INPUT),
+        // and decoding on would make up output up to out_len from nothing
+        if rc.pos > input.len() {
+            return Err(DecodeError);
+        }
+
         let pos_state = (out.len() as u32 & pb_mask) as usize;
 
         if rc.decode_bit(&mut probs.is_match[state as usize][pos_state]) == 0 {
@@ -393,6 +403,10 @@ pub fn decode_raw_consumed(
             let b = out[out.len() - rep0];
             out.push(b);
         }
+    }
+
+    if rc.pos > input.len() {
+        return Err(DecodeError);
     }
 
     Ok((out, rc.pos))

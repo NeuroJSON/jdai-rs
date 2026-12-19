@@ -154,6 +154,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_truncated_stream_is_an_error_not_made_up_output() {
+        // (found by cargo fuzz) a header claiming 843 MB over a 2-byte body: the
+        // range decoder used to read zeros past the end and decode on, for
+        // minutes, into output that was never in the stream
+        let p = [
+            1, 0x16, 0x28, 0x08, 0x17, 0x2b, 0x03, 0x43, 0x32, 0, 0, 0, 0, 0, 0,
+        ];
+        let t = std::time::Instant::now();
+        assert!(lzma_decompress(&p, 0).is_err());
+        assert!(t.elapsed().as_secs() < 5);
+    }
+
+    #[test]
     fn a_round_trip_through_the_container() {
         for level in [0, 1, 6, 9] {
             let data = b"the quick brown fox jumps over the lazy dog. ".repeat(40);
