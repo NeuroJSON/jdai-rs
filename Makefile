@@ -112,5 +112,5 @@ matlab-test: matlab
 FUZZ_TIME ?= 60
 fuzz:
 	cd fuzz && for t in $$(cargo +nightly fuzz list); do \
-		cargo +nightly fuzz run $$t -- -max_total_time=$(FUZZ_TIME) -rss_limit_mb=2048 -timeout=10 || exit 1; \
+		cargo +nightly fuzz run --target $$(rustc +nightly -vV | sed -n "s/^host: //p") $$t -- -max_total_time=$(FUZZ_TIME) -rss_limit_mb=2048 -timeout=10 || exit 1; \
 	done
