@@ -90,7 +90,7 @@ jobs:
           files: lcov.info
           disable_search: true
           use_oidc: true
-          fail_ci_if_error: false
+          fail_ci_if_error: true
 
   fuzz:
     name: fuzz (cargo fuzz, 60 s a target)
