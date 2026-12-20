@@ -7,7 +7,8 @@
 //! [jdai](https://github.com/NeuroJSON/jdai): DEFLATE/zlib/gzip with jdai's
 //! block-parallel "zlibmt" layout, LZ4/LZ4HC, Zstandard, LZMA (`.lzma`), lzip
 //! (`.lzip`), XZ (`.xz`), labelac/slabelac for label arrays, base64, the byte
-//! shuffle filters and the checksums (CRC-32, Adler-32) that go with them.
+//! shuffle filters and the checksums (CRC-32, Adler-32, CRC-64, SHA-256) that go
+//! with them.
 //!
 //! Everything here is written in Rust, with no C. The LZMA coding of `.lzma`,
 //! `.lzip` and `.xz` (LZMA2) is jdai-lzma, the vendored pure-Rust `lzma-sdk-rs`

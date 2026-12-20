@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Qianqian Fang. All rights reserved.
 // Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
 
-//! JSON-Mmap tables (https://neurojson.org/jsonmmap/draft1, version 0.5): byte
+//! JSON-Mmap tables (<https://neurojson.org/jsonmmap/draft1>, version 0.5): byte
 //! locators of the values in a JSON or BJData document, for reading and
 //! updating one value in place. Port of `mmap.cpp`.
 //!

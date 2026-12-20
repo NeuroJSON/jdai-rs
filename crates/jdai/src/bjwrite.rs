@@ -1959,7 +1959,7 @@ fn build_deferred<'a, 'v>(v: &'v Value, o: &'a WriteOptions) -> Result<BjWriter<
 /// padding and the header — for a caller that writes the payload straight from
 /// the array's memory to the file (C++ `save_bjdata_prefixed`), so a large
 /// array is copied once, not twice. The value must be a plain top-level array
-/// in the order it is written; see [`build_deferred`].
+/// in the order it is written; see `build_deferred`.
 ///
 /// # Errors
 ///

@@ -4,11 +4,39 @@
 //! # jdai-rs
 //!
 //! A fast, safe Rust port of [jdai](https://github.com/NeuroJSON/jdai): JSON,
-//! BJData, UBJSON and MessagePack with JData annotations, typed N-D arrays, and
-//! JSON-Mmap files with partial reads and in-place updates.
+//! BJData, UBJSON, MessagePack and YAML with JData annotations, typed N-D
+//! arrays, and JSON-Mmap files with partial reads and in-place updates.
 //!
 //! The compression is in [`jdai_codecs`]; this crate is the value model and the
 //! formats built on it.
+//!
+//! ```
+//! use jdai::api::{self, Format, LoadOptions, SaveOptions};
+//! use jdai::syntax::zeros;
+//! use jdai::jdata;
+//!
+//! # fn main() -> jdai::Result<()> {
+//! let mut doc = jdata!({"name": "scan", "n": 7});
+//! doc["image"] = zeros::<f32>(&[64, 64, 8])?; // a typed 64 x 64 x 8 float32 array
+//!
+//! // BJData with the array compressed by zstd (api::save writes a file, the
+//! // format from its name)
+//! let mut o = SaveOptions::default();
+//! o.format = Format::Bjdata;
+//! o.jdata.compression = "zstd".into();
+//! let bytes = api::save_bytes(&doc, &o)?;
+//!
+//! let back = api::load_bytes(&bytes, &LoadOptions::default())?;
+//! let name: String = back["name"].get_as()?;
+//! assert_eq!(name, "scan");
+//! assert_eq!(back, doc);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The [README](https://github.com/NeuroJSON/jdai-rs#readme) covers the rest:
+//! the `jdata!` syntax, JSON-Mmap, chunked arrays and the other languages'
+//! bindings.
 
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]

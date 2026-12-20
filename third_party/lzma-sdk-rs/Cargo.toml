@@ -40,6 +40,10 @@ categories = ["compression"]
 license = "BSD-3-Clause"
 repository = "https://github.com/NeuroJSON/jdai-rs"
 
+[package.metadata.docs.rs]
+# document the decoder and LZMA2 decoding, which are behind the decode feature
+features = ["decode"]
+
 [features]
 decode = []
 default = []

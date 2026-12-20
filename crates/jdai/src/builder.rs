@@ -5,7 +5,7 @@
 //! `builder.cpp`.
 //!
 //! A binding builds its own objects directly (Python dicts, lists, strings,
-//! numpy arrays) with no [`Value`](crate::value::Value) tree in between: the
+//! numpy arrays) with no [`Value`] tree in between: the
 //! parsers call a [`Builder`] for each value as they read it. Strings arrive
 //! as bytes that are valid during the call only (BJData: the input's own
 //! bytes; JSON: the input's bytes, or a scratch buffer for text with escapes).
@@ -21,10 +21,10 @@
 //! `_Enum..._`, with or without jsonlab's prefixes; JData writers put the
 //! keywords first), or whose first member is the `_DataInfo_` metadata node
 //! the specification puts first and whose second is such a keyword, is
-//! gathered as a [`Value`], decoded with [`jdata::decode`](crate::jdata::decode),
+//! gathered as a [`Value`], decoded with [`jdata::decode`],
 //! and given to the target as the value it stands for; everything else goes
 //! straight through. This is the one difference from
-//! [`jdata::decode`](crate::jdata::decode), which also takes keywords after an
+//! [`jdata::decode`], which also takes keywords after an
 //! ordinary first member (`{"name": .., "_ArrayType_": ..}`) as an annotation
 //! (and drops the other members); a builder keeps such an object as it is.
 //!
@@ -44,7 +44,7 @@
 //! ports everything self-contained: the [`Builder`] interface,
 //! [`ValueBuilder`], [`emit`], [`jdata_keyword`] and [`DecodingBuilder`].
 //!
-//! [`BjdataStream`] (`include/jdai/stream.hpp`, the piece-by-piece *writer*)
+//! `BjdataStream` (`include/jdai/stream.hpp`, the piece-by-piece *writer*)
 //! also stays for a later phase: it needs the file layer — `SaveOptions`, the
 //! writer's locator support and the JSON-Mmap table bytes — which the
 //! `api.rs` / `fileio` phase brings.
@@ -66,7 +66,7 @@ use crate::value::{Key, NdArray, Order, Value};
 ///
 /// Every event may fail — a mismatched end, a key where no object is open, a
 /// decoding failure inside a [`DecodingBuilder`] — as the C++ methods throw;
-/// a builder that cannot fail answers [`Ok`](std::result::Result::Ok).
+/// a builder that cannot fail answers [`Ok`].
 pub trait Builder {
     /// `null`.
     fn null(&mut self) -> Result<()>;
@@ -392,7 +392,7 @@ fn wanted_order(o: &DecodeOptions) -> Option<Order> {
 ///
 /// The events go to `target` unchanged, except that an annotation is gathered
 /// as a [`Value`] (with a [`ValueBuilder`]), decoded with
-/// [`jdata::decode`](crate::jdata::decode), and replayed to the target as the
+/// [`jdata::decode`], and replayed to the target as the
 /// value it stands for.
 pub struct DecodingBuilder<'a> {
     t: &'a mut dyn Builder,

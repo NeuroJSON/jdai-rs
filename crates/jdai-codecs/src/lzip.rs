@@ -107,7 +107,7 @@ pub fn lzip_compress(p: &[u8], level: i32) -> Result<Vec<u8>> {
 /// # Errors
 ///
 /// [`BadData`] when the magic, version or trailer does not match, when a member
-/// is truncated, when the dictionary or a size is beyond [`MAX_AUTO`], or when
+/// is truncated, when the dictionary or a size is beyond `MAX_AUTO`, or when
 /// the LZMA data is corrupt.
 pub fn lzip_decompress(p: &[u8], expected: usize) -> Result<Vec<u8>> {
     let mut all: Vec<u8> = Vec::new();

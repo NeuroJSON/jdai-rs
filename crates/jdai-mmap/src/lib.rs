@@ -172,7 +172,7 @@ impl Drop for MappedFile {
 /// memory without copying it, the Rust counterpart of C++ jdai's
 /// `Buffer::owner` (`shared_ptr<void>` with a custom deleter). The bytes are
 /// borrowed: they stay valid only until [`ForeignOwner`] is dropped, at which
-/// point `deleter` runs (once, when the last [`Arc`] to the owner goes away).
+/// point `deleter` runs (once, when the last [`Arc`](std::sync::Arc) to the owner goes away).
 ///
 /// The address is kept as a `usize` rather than a `*const u8` so the type stays
 /// [`Send`] and [`Sync`] (jdai shares an owner across the threads of its
@@ -194,7 +194,7 @@ impl ForeignOwner {
     ///
     /// * `ptr` must point to `len` readable bytes, or be null when `len` is 0.
     /// * Those bytes must stay valid and unmodified until the returned owner
-    ///   (and every clone of its [`Arc`]) is dropped.
+    ///   (and every clone of its [`Arc`](std::sync::Arc)) is dropped.
     /// * `deleter`, when given, is run exactly once at that point and must not
     ///   itself panic.
     pub unsafe fn new(
@@ -282,7 +282,7 @@ const SPARE_MAX: usize = 128 << 20;
 /// a freed block for the next allocation of its size): a load after a save,
 /// or one load after another, then reuses memory that is already faulted in
 /// instead of faulting a fresh mapping page by page. At most one mapping of
-/// at most [`SPARE_MAX`] bytes is held.
+/// at most `SPARE_MAX` bytes is held.
 /// The machine's physical memory in bytes, or `None` where it cannot be told
 /// (Windows, WebAssembly).
 ///
@@ -428,7 +428,7 @@ impl AnonBuf {
 }
 
 impl Drop for AnonBuf {
-    /// A mapping of at most [`SPARE_MAX`] bytes goes to the spare slot
+    /// A mapping of at most `SPARE_MAX` bytes goes to the spare slot
     /// (replacing what was there, which is unmapped); a larger one is unmapped.
     fn drop(&mut self) {
         if let Some(m) = self.map.take() {

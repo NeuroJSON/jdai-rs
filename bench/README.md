@@ -1,7 +1,7 @@
 # jdai-rs benchmarks
 
 Save and load timings of the Rust port, from a harness that is a port of the C++
-[`bench_jdai.cpp`](../../../jdi/bench/bench_jdai.cpp): the same cases, built from
+[`bench_jdai.cpp`](https://github.com/NeuroJSON/jdai/blob/main/bench/bench_jdai.cpp): the same cases, built from
 the same random numbers, the same formats, the same "best of a few warm runs"
 timing and the same CSV (`case,format,save_s,load_s,bytes`). Run over one folder,
 the two harnesses can be compared line for line.

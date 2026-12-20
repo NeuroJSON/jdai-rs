@@ -51,14 +51,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      # --all-targets builds jdai-python, whose pyo3 0.22 takes Python up to
-      # 3.13: pin it, as the runners' own Python moves on (macos-15 has 3.15)
+      # --all-targets builds jdai-python against the runner's Python: pin one
+      # pyo3 supports, as the runners' own Python moves on
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
+      # the published crates' docs as docs.rs builds them, a broken link an error
+      - name: docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --no-deps -p jdai -p jdai-codecs -p jdai-mmap -p jdaiconv
+          cargo doc --no-deps -p jdai-lzma --features jdai-lzma/decode
       - name: test
         run: cargo test --workspace
 

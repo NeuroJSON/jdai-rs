@@ -1,6 +1,6 @@
 [package]
 name = "jdai"
-description = "A fast, safe Rust port of jdai: JSON, BJData, UBJSON and MessagePack with JData annotations"
+description = "A fast, safe Rust port of jdai: JSON, BJData, UBJSON, MessagePack and YAML with JData annotations"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,10 +12,7 @@ keywords = ["json", "bjdata", "msgpack", "jdata", "ubjson"]
 categories = ["encoding", "parser-implementations", "science"]
 
 [dependencies]
-# a direct path dependency, not the workspace one: jdai passes jdai-codecs' xz
-# feature through its own, and a member cannot turn a workspace dependency's
-# default features off
-jdai-codecs = { path = "../jdai-codecs", version = "0.2.0", default-features = false }
+jdai-codecs = { workspace = true }
 jdai-mmap = { workspace = true }
 ryu = "1.0.23"
 # moves a deep recursion onto a new stack segment when the thread's runs low (see

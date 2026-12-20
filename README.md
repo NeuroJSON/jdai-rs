@@ -73,7 +73,7 @@ C++ library's, whose features and file formats it shares.
   `zeros`, typed views of N-D arrays, and `jdai_define_type!` for your own structs (see
   [The jdata syntax](#the-jdata-syntax)).
 - **`jdaiconv`**, the command line converter, with the same options as the C++ one.
-- **Examples and guides**: [examples/](examples/README.md) in Rust, Python, C and Fortran, run on
+- **Examples and guides**: [examples/](https://github.com/NeuroJSON/jdai-rs/blob/main/examples/README.md) in Rust, Python, C and Fortran, run on
   every commit, and a guide for each binding.
 - **As fast as C++**: on the C++ library's own benchmark, jdai-rs saves and loads slightly
   faster overall (see [Performance](#performance)).
@@ -275,7 +275,7 @@ The modules of the `jdai` crate: `api` (load, save, update, repack), `value` (th
 N-D arrays), `json`, `bjdata`/`bjwrite`, `msgpack` and `yaml` (the parsers and writers with all
 their options), `jdata` (the annotations), `mmap` (JSON-Mmap tables), `chunks` (tiled arrays) and
 `builder` (parsing into your own data structures), and `syntax` (the jdata syntax above). The codecs are in the `jdai-codecs` crate.
-`cargo doc --open` documents them all, and [examples/rust](examples/rust) has complete programs
+`cargo doc --open` documents them all, and [examples/rust](https://github.com/NeuroJSON/jdai-rs/tree/main/examples/rust) has complete programs
 (`cargo run --release -p jdai --example arrays`).
 
 ## Using jdai-rs in Python
@@ -326,7 +326,7 @@ v = jdai.load("raw.bjd", view=True)               # ... and read as zero-copy vi
 
 `jdai.set_threads(n)` sets the number of threads. Strings and keys that are not valid UTF-8 are
 kept: they arrive as `surrogateescape`-decoded `str` and are written back as the same bytes.
-[crates/jdai-python/README.md](crates/jdai-python/README.md) describes every function and option,
+[crates/jdai-python/README.md](https://github.com/NeuroJSON/jdai-rs/blob/main/crates/jdai-python/README.md) describes every function and option,
 how Python values are stored, and what differs from the C++ module.
 
 ## Using jdai-rs in MATLAB and GNU Octave
@@ -370,7 +370,7 @@ jdai.version()
 jsonlab's `Backend` option chooses: `'auto'` (the default) uses the MEX when it is there, `'mex'`
 requires it, `'m'` never uses it. `make matlab-test JSONLAB=... JDAI_CPP=...` checks the MEX
 against jsonlab's `.m` code with the C++ jdai's test suite. The MEX is tested in GNU Octave on
-every commit; see [crates/jdai-matlab/README.md](crates/jdai-matlab/README.md) for the details.
+every commit; see [crates/jdai-matlab/README.md](https://github.com/NeuroJSON/jdai-rs/blob/main/crates/jdai-matlab/README.md) for the details.
 
 ## Using jdai-rs in C and Fortran
 
@@ -417,7 +417,7 @@ are exchanged with other libraries as [DLPack](https://dmlc.github.io/dlpack) te
 (`jdai_to_dlpack`, `jdai_from_dlpack`). The C++ jdai's Fortran 2008 module (`bindings/fortran/jdai.f90`
 in the jdai repository) builds against this library unchanged; `crates/jdai-ffi/tests/run_c_tests.sh`
 runs its test suite, with the C tests, on every commit. See
-[crates/jdai-ffi/README.md](crates/jdai-ffi/README.md).
+[crates/jdai-ffi/README.md](https://github.com/NeuroJSON/jdai-rs/blob/main/crates/jdai-ffi/README.md).
 
 ## Using jdai-rs in JavaScript (WebAssembly)
 
@@ -450,7 +450,7 @@ const meta = await f.get('$.meta');              // only that member's bytes are
 
 The module has `load`, `loads`, `save`, `dumps`, `convert`, `encode`, `decode`, `compress`,
 `decompress`, `mmap_table`, `chunk_decode`, `version`, `threads` and `set_threads`. `xz` is left
-out of the WebAssembly build. [crates/jdai-wasm/README.md](crates/jdai-wasm/README.md) describes
+out of the WebAssembly build. [crates/jdai-wasm/README.md](https://github.com/NeuroJSON/jdai-rs/blob/main/crates/jdai-wasm/README.md) describes
 the options, the partial reads, the worker pool and the differences from the C++ build.
 
 ## The jdaiconv command line tool
@@ -529,7 +529,7 @@ row. Summed over the six array cases, in milliseconds:
 
 zlib loads and lz4 saves are still somewhat slower than C++. In MATLAB and Octave, the jdai-rs MEX
 runs within about 15% of the C++ MEX. `sh bench/parity.sh` runs both libraries' benchmarks side by
-side on your machine; [bench/README.md](bench/README.md) has the details.
+side on your machine; [bench/README.md](https://github.com/NeuroJSON/jdai-rs/blob/main/bench/README.md) has the details.
 
 ## Project layout
 
@@ -547,9 +547,9 @@ jdai-rs is a Cargo workspace:
 | `crates/jdai-matlab` | the MATLAB/Octave MEX file and the `jdai` class |
 | `crates/jdai-bench` | the benchmark harness |
 
-Beside them: [examples/](examples/README.md) (Rust, Python, C and Fortran programs),
-[bench/](bench/README.md) (the benchmark against the C++ jdai), `tests/` (the Python suite and the
-C++ library's reference outputs) and [licensing.json](licensing.json).
+Beside them: [examples/](https://github.com/NeuroJSON/jdai-rs/blob/main/examples/README.md) (Rust, Python, C and Fortran programs),
+[bench/](https://github.com/NeuroJSON/jdai-rs/blob/main/bench/README.md) (the benchmark against the C++ jdai), `tests/` (the Python suite and the
+C++ library's reference outputs) and [licensing.json](https://github.com/NeuroJSON/jdai-rs/blob/main/licensing.json).
 
 The CI builds and tests every crate on Linux, macOS and Windows, builds the WebAssembly module,
 runs the C, Python and Octave tests, and checks the formatting.
@@ -583,7 +583,7 @@ Please use the NeuroJSON forum for questions and feedback:
 ## Acknowledgement
 
 jdai-rs's parsers, writers, and its DEFLATE, Zstandard and labelac codecs are its own (ported from
-the C++ jdai). [licensing.json](licensing.json) lists the third-party code in the tree and the
+the C++ jdai). [licensing.json](https://github.com/NeuroJSON/jdai-rs/blob/main/licensing.json) lists the third-party code in the tree and the
 crates it is built with:
 
 1. **LZ4**: https://github.com/lz4/lz4 (version 1.10.0)

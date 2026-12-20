@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Qianqian Fang. All rights reserved.
 // Dual-licensed under BSD-3-Clause or GPL-3.0-or-later; see LICENSE_BSD.txt and LICENSE_GPLv3.txt.
 
-//! The MessagePack reader and writer (https://msgpack.org).
+//! The MessagePack reader and writer (<https://msgpack.org>).
 //!
 //! A document becomes a [`Value`] tree: integers keep the element type their
 //! encoding names (a positive fixint is a uint8, a negative one an int8, as

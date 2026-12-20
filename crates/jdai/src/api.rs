@@ -20,9 +20,9 @@
 //! # Limitations (later increments)
 //!
 //! The JSON-Mmap table that may lead a document, `LoadOptions::keys`,
-//! in-place updates with replacement records, [`ChunkedArray`]
+//! in-place updates with replacement records, [`ChunkedArray`](crate::chunks::ChunkedArray)
 //! (`crate::chunks`), `repack` and the zero-copy file views
-//! ([`load_zero_copy`](crate::api::load_zero_copy)) are ported; the
+//! ([`load_zero_copy`]) are ported; the
 //! multi-root lists are not yet. YAML is read and written as JSON text until
 //! the YAML phase lands.
 
@@ -183,8 +183,8 @@ fn bjdata_int_marker(c: u8) -> bool {
 
 /// The format the bytes look like: a UTF-8 byte order mark makes it text (JSON
 /// or YAML), the first non-white-space byte decides between MessagePack (its map,
-/// array and string type bytes), YAML text (via [`yaml_text`]) and, via
-/// [`sniff`], JSON or BJData.
+/// array and string type bytes), YAML text (via `yaml_text`) and, via
+/// `sniff`, JSON or BJData.
 ///
 /// Port of C++ `jdai::format_of_bytes`.
 pub fn format_of_bytes(p: &[u8]) -> Format {
@@ -389,7 +389,7 @@ pub struct SaveOptions {
     pub jdata: EncodeOptions,
     /// BJData/UBJSON/MessagePack settings.
     pub binary: WriteOptions,
-    /// JSON text settings (`nonfinite` is resolved by [`json_options`] when it
+    /// JSON text settings (`nonfinite` is resolved by `json_options` when it
     /// is [`NonFinite::Auto`]).
     pub json: JsonWriteOptions,
     /// A JSON-Mmap table before the document (mmap.rs; JSON and BJData):
@@ -453,7 +453,7 @@ fn finish(v: Value, o: &LoadOptions) -> Result<Value> {
 ///
 /// As the format's parser ([`Error::Malformed`](crate::error::Error) with the
 /// byte offset when it is known) and, with `decode`, as
-/// [`jdata::decode`](crate::jdata::decode).
+/// [`jdata::decode`].
 pub fn load_bytes(p: &[u8], o: &LoadOptions) -> Result<Value> {
     let f = if o.format != Format::Auto {
         o.format
@@ -601,14 +601,14 @@ fn json_of(f: Format) -> bool {
 
 /// Write a value as bytes in `o.format` (C++ `api.cpp`'s `save_bytes`).
 ///
-/// With [`MmapMode::On`](crate::api::MmapMode::On), a JSON-Mmap table leads
+/// With [`MmapMode::On`], a JSON-Mmap table leads
 /// the document: JSON text with its table, or the BJData document with
 /// [`table_for_document`](crate::mmap::table_for_document)'s bytes before it;
 /// any other format is an error.
 ///
 /// # Errors
 ///
-/// As [`jdata::encode`](crate::jdata::encode) and the format's writer;
+/// As [`jdata::encode`] and the format's writer;
 /// [`Error::Malformed`](crate::error::Error) for a value with no form in the
 /// format (a complex N-D array in MessagePack, a NaN in a format that keeps no
 /// numbers) and for a table asked for in a format that has none.
@@ -979,7 +979,7 @@ fn json_options(o: &SaveOptions) -> JsonWriteOptions {
 /// only the members the table locates and a full load parses from the mapping
 /// instead of a copy of the whole file. With [`zero_copy`](crate::bjdata::ReadOptions::zero_copy)
 /// set, the typed arrays are views into the mapping rather than copies (the
-/// [`Owner`](crate::value::Owner) keeps it alive past the file handle);
+/// [`Owner`] keeps it alive past the file handle);
 /// writing one of those arrays copies its bytes out first, so the file and any
 /// other view of it are untouched (as C++'s `MAP_PRIVATE` pages do).
 ///
@@ -1047,7 +1047,7 @@ pub fn load_zero_copy(path: &str, o: &LoadOptions) -> Result<Value> {
 /// extension, else BJData (C++ `jdai::save`, written with `std::fs`).
 ///
 /// A JSON-Mmap table leads the document when [`SaveOptions::mmap`] is
-/// [`MmapMode::On`](crate::api::MmapMode::On), or — by default — for the
+/// [`MmapMode::On`], or — by default — for the
 /// `.pmat`, `.jmat`, `.bmmap` and `.jmmap` files written as JSON or BJData.
 ///
 /// # Errors

@@ -93,7 +93,7 @@ pub fn lzma_compress(p: &[u8], level: i32) -> Result<Vec<u8>> {
 /// # Errors
 ///
 /// [`BadData`] when the stream is shorter than its header, when the header's size
-/// is beyond [`MAX_AUTO`] without a known `expected`, or when the LZMA data is
+/// is beyond `MAX_AUTO` (1 GiB) without a known `expected`, or when the LZMA data is
 /// corrupt or truncated.
 pub fn lzma_decompress(p: &[u8], expected: usize) -> Result<Vec<u8>> {
     if p.len() < 13 {
