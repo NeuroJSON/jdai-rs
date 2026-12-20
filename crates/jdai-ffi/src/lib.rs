@@ -1449,6 +1449,161 @@ mod tests {
             .into_owned()
     }
 
+    /// A path in the temporary folder, unique to this process and test.
+    fn temp_path(name: &str) -> std::ffi::CString {
+        let p = std::env::temp_dir().join(format!("jdai_ffi_{}_{name}", std::process::id()));
+        std::ffi::CString::new(p.to_string_lossy().into_owned()).unwrap()
+    }
+
+    /// The text of a value, as `jdai_dumps` writes it compactly.
+    unsafe fn text(v: *const jdai_value) -> String {
+        let t = jdai_dumps(v, -1);
+        assert!(!t.is_null(), "{}", last());
+        let s = CStr::from_ptr(t).to_string_lossy().into_owned();
+        jdai_free_buffer(t as *mut u8);
+        s
+    }
+
+    /// Files and buffers through every save option the C struct carries, the
+    /// one-call wrappers (`jdai_load`, `jdai_save`, `jdai_save_with`) and the
+    /// lookups, each read back to the value it saved.
+    #[test]
+    fn files_and_buffers_round_trip_through_the_save_options() {
+        unsafe {
+            let doc = c"{\"name\":\"jdai\",\"rows\":[{\"a\":1,\"b\":2.5},{\"a\":2,\"b\":3.5}],\"big\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39]}";
+            let v = jdai_parse(doc.as_ptr());
+            assert!(!v.is_null(), "{}", last());
+            let want = text(v);
+            assert_eq!(jdai_size(v), 3);
+
+            // members by key
+            let name = jdai_object_find(v, c"name".as_ptr());
+            assert!(!name.is_null());
+            assert!(jdai_object_find(v, c"nothere".as_ptr()).is_null());
+            assert!(last().contains("no such member"));
+            assert!(jdai_object_find(ptr::null(), c"name".as_ptr()).is_null());
+
+            // the defaults, both ways, agree
+            let mut o: jdai_save_options = std::mem::zeroed();
+            jdai_save_options_init(&mut o);
+            jdai_save_options_init(ptr::null_mut());
+            let d = jdai_save_options_default();
+            assert_eq!(
+                (o.encode, o.compress_min, o.soa),
+                (d.encode, d.compress_min, d.soa)
+            );
+
+            // every option, to a file per format, and back
+            let methods = [c"zlib", c"zstd", c"lz4", c"xz"];
+            for (i, file) in ["a.jdb", "b.json", "c.bjd", "d.msgpack"].iter().enumerate() {
+                let mut o = jdai_save_options_default();
+                o.compression = methods[i].as_ptr();
+                o.compress_min = 4;
+                o.level = i as c_int;
+                o.shuffle = if i % 2 == 0 { -1 } else { 0 };
+                o.compact = (i % 2) as c_int;
+                o.soa = i as c_int % 3;
+                o.indent = i as c_int - 2;
+                o.align = if i == 2 { 8 } else { 0 };
+                o.float_digits = if i == 1 { 10 } else { 0 };
+                let path = temp_path(file);
+                assert_eq!(
+                    jdai_save_file(path.as_ptr(), v, &o),
+                    0,
+                    "{file}: {}",
+                    last()
+                );
+                let back = jdai_load_file(path.as_ptr(), 0, 0);
+                assert!(!back.is_null(), "{file}: {}", last());
+                // a JSON file reads whole numbers as doubles (1.0), jdai_parse as integers
+                assert_eq!(text(back).replace(".0", ""), want, "{file}");
+                jdai_free(back);
+
+                let mut n = 0usize;
+                let buf = jdai_save_buffer(v, &o, &mut n);
+                assert!(!buf.is_null() && n > 0, "{file}: {}", last());
+                jdai_free_buffer(buf);
+                let _ = std::fs::remove_file(path.to_str().unwrap());
+            }
+
+            // the one-call wrappers
+            let path = temp_path("e.jdb");
+            assert_eq!(jdai_save(path.as_ptr(), v), 0, "{}", last());
+            let back = jdai_load(path.as_ptr());
+            assert_eq!(text(back), want);
+            jdai_free(back);
+            assert_eq!(
+                jdai_save_with(path.as_ptr(), v, ptr::null()),
+                0,
+                "{}",
+                last()
+            );
+            let back = jdai_load(path.as_ptr());
+            assert_eq!(text(back), want);
+            jdai_free(back);
+            let _ = std::fs::remove_file(path.to_str().unwrap());
+
+            // failures: no value, a folder that is not there, a file that is not there
+            assert_eq!(jdai_save_file(path.as_ptr(), ptr::null(), ptr::null()), -1);
+            assert!(last().contains("no value"));
+            let nowhere = c"/nonexistent-folder-for-jdai/x.jdb";
+            assert_eq!(jdai_save(nowhere.as_ptr(), v), -1);
+            assert!(jdai_load(nowhere.as_ptr()).is_null());
+            assert!(jdai_load_file(nowhere.as_ptr(), 0, 0).is_null());
+            assert!(!last().is_empty());
+            assert!(jdai_dumps(ptr::null(), 0).is_null());
+
+            // pretty JSON, and BJData bytes both ways
+            let pretty = jdai_dumps(v, 2);
+            assert!(CStr::from_ptr(pretty).to_bytes().contains(&b'\n'));
+            jdai_free_buffer(pretty as *mut u8);
+            let mut n = 0usize;
+            let bj = jdai_to_bjdata(v, &mut n);
+            assert!(!bj.is_null() && n > 0);
+            let back = jdai_from_bjdata(bj, n);
+            assert_eq!(text(back), want);
+            jdai_free(back);
+            jdai_free_buffer(bj);
+            assert!(jdai_from_bjdata(c"not bjdata".as_ptr() as *const u8, 3).is_null());
+
+            jdai_free(v);
+        }
+    }
+
+    /// The zmat codecs through `jdai_compress`/`jdai_decompress`, and their errors.
+    #[test]
+    fn the_codecs_round_trip_and_report_errors() {
+        let data = b"jdai jdai jdai jdai jdai jdai jdai jdai jdai jdai".repeat(20);
+        unsafe {
+            for m in [
+                c"zlib", c"gzip", c"lz4", c"zstd", c"lzma", c"lzip", c"xz", c"base64",
+            ] {
+                let (mut z, mut zn) = (ptr::null_mut(), 0usize);
+                let r = jdai_compress(m.as_ptr(), data.as_ptr(), data.len(), 0, &mut z, &mut zn);
+                assert_eq!(r, 0, "{m:?}: {}", last());
+                let (mut d, mut dn) = (ptr::null_mut(), 0usize);
+                assert_eq!(
+                    jdai_decompress(m.as_ptr(), z, zn, &mut d, &mut dn),
+                    0,
+                    "{m:?}"
+                );
+                assert_eq!(slice::from_raw_parts(d, dn), &data[..], "{m:?}");
+                jdai_free_buffer(z);
+                jdai_free_buffer(d);
+            }
+            let (mut z, mut zn) = (ptr::null_mut(), 0usize);
+            assert_eq!(
+                jdai_compress(c"nosuch".as_ptr(), data.as_ptr(), 4, 0, &mut z, &mut zn),
+                -1
+            );
+            assert_eq!(
+                jdai_decompress(c"zlib".as_ptr(), data.as_ptr(), 8, &mut z, &mut zn),
+                -1
+            );
+            assert!(!last().is_empty());
+        }
+    }
+
     /// Null values, values of the wrong kind and out-of-range indices are error
     /// returns with a message, from every accessor.
     #[test]
