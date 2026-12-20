@@ -5,8 +5,8 @@ for browsers and Node.js. It loads, saves and converts JSON, BJData, UBJSON, Mes
 with JData annotations, and its output is byte for byte what native jdai-rs (and the C++ jdai)
 writes. It brings to JavaScript:
 
-- **The codecs:** zlib, gzip, lz4, lz4hc, zstd, lzma and lzip, and the experimental labelac and
-  slabelac for label arrays (`xz` is left out: its liblzma is C).
+- **The codecs:** zlib, gzip, lz4, lz4hc, zstd, lzma, lzip and xz, and the experimental labelac
+  and slabelac for label arrays.
 - **Partial reads:** open a File, a Blob or a URL that carries a JSON-Mmap table (`.pmat`,
   `.jmat`, `.bmmap`, `.jmmap`), and read one value, or one region of a chunked array, through
   `File.slice` or HTTP Range requests. A gigabyte-sized file is never read whole.

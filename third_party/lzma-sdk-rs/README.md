@@ -1,7 +1,8 @@
 # lzma-sdk-rs (jdai-lzma)
 
-> **jdai-lzma** is lzma-sdk-rs 0.2301.1 with two additions jdai-rs needs: the LZMA
-> end-of-stream marker (`encode_with_end_marker`) and a decoder that returns an error on
+> **jdai-lzma** is lzma-sdk-rs 0.2301.1 with three additions jdai-rs needs: the LZMA
+> end-of-stream marker (`encode_with_end_marker`), LZMA2 as the xz format carries it
+> (`encode_lzma2`, `decode_lzma2`, `lzma2_dict_byte`), and a decoder that returns an error on
 > corrupt input instead of panicking (`decode_raw` returns `Result`). Its library is still
 > named `lzma_sdk_rs`. See
 > [VENDOR.md](https://github.com/NeuroJSON/jdai-rs/blob/main/third_party/lzma-sdk-rs/VENDOR.md)

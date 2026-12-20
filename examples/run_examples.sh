@@ -58,7 +58,7 @@ done
 for std in c99 c11; do
     $CC -std=$std -O1 -o "$work/hello_jdata_$std" "$here/c/hello_jdata.c" \
         -I "$root/crates/jdai-ffi/include" "$root/target/release/libjdai.a" \
-        -llzma -lpthread -ldl -lm
+        -lpthread -ldl -lm
     run "c/hello_jdata.c ($std)" "$work/hello_jdata_$std"
 done
 
@@ -84,7 +84,7 @@ elif ! command -v gfortran >/dev/null 2>&1; then
 else
     (cd "$work" && gfortran -O1 -o hello_jdata_f "$JDI/bindings/fortran/jdai.f90" \
         "$here/fortran/hello_jdata.f90" "$root/target/release/libjdai.a" \
-        -llzma -lpthread -ldl -lm)
+        -lpthread -ldl -lm)
     run "fortran/hello_jdata.f90" "$work/hello_jdata_f"
 fi
 

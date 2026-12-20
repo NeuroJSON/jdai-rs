@@ -36,11 +36,11 @@ Build the module (`cargo build --release -p jdai-python`), copy
 |---|---|
 | [`c/hello_jdata.c`](c/hello_jdata.c) | the C interface as one struct: a document built with `JData.object()`, `JData.set`, `JData.matrix` and `JData.ndarray`; values read by member name, JSON-Mmap path or JSON Pointer; JSON text; a compressed `.pmat` file and back; errors. Builds as C99 and as C11 (where `JDAI_VAL(x)` makes a value of `x`'s type) |
 
-Build it against the static library (`cargo build --release -p jdai-ffi`), which needs liblzma:
+Build it against the static library (`cargo build --release -p jdai-ffi`):
 
 ```sh
 cc -std=c99 -I crates/jdai-ffi/include examples/c/hello_jdata.c target/release/libjdai.a \
-    -llzma -lpthread -ldl -lm -o hello_jdata
+    -lpthread -ldl -lm -o hello_jdata
 ```
 
 ## Fortran: `use jdai`
@@ -55,5 +55,5 @@ jdai checkout in `../jdi`:
 
 ```sh
 gfortran ../jdi/bindings/fortran/jdai.f90 examples/fortran/hello_jdata.f90 \
-    target/release/libjdai.a -llzma -lpthread -ldl -lm -o hello_jdata_f
+    target/release/libjdai.a -lpthread -ldl -lm -o hello_jdata_f
 ```

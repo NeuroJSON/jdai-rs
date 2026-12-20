@@ -558,6 +558,19 @@ impl<'a> Encoder<'a> {
     }
 
     fn run(mut self) -> Vec<u8> {
+        self.init_prices();
+        if self.mf.num_available() != 0 {
+            let now_pos = self.encode_first_byte();
+            self.encode_ops(now_pos, u32::MAX, usize::MAX);
+        }
+        if self.write_end {
+            self.write_end_marker();
+        }
+        self.finish()
+    }
+
+    /// `LzmaEnc_InitPrices`: the price tables from the current probabilities.
+    pub(crate) fn init_prices(&mut self) {
         let num_pos_states = 1usize << self.pb;
 
         // LzmaEnc_InitPrices
@@ -584,14 +597,11 @@ impl<'a> Encoder<'a> {
             &self.probs.rep_len.high,
             &self.prices.pp,
         );
+    }
 
-        if self.mf.num_available() == 0 {
-            if self.write_end {
-                self.write_end_marker();
-            }
-            return self.finish();
-        }
-
+    /// The first byte of the stream, always a literal (`LzmaEnc.c:2405`); returns
+    /// the position after it. The input must not be empty.
+    pub(crate) fn encode_first_byte(&mut self) -> u32 {
         // First byte: always a literal (LzmaEnc.c:2405).
         self.read_match_distances();
         self.rc.encode_bit(&mut self.probs.is_match[0][0], 0);
@@ -601,8 +611,18 @@ impl<'a> Encoder<'a> {
             self.rc.encode_tree(table, 8, first);
         }
         self.additional_offset -= 1;
+        1
+    }
 
-        let mut now_pos: u32 = 1;
+    /// Encode from `now_pos` until the input runs out, or, at the first point
+    /// where the match finder has caught up (`additional_offset == 0`, where the
+    /// C `LzmaEnc_CodeOneBlock` checks its limits), once `now_pos` has reached
+    /// `stop_pos` or the range coder holds `pack_limit` bytes or more. With no
+    /// limits (`u32::MAX`, `usize::MAX`) this is the C encoder's main loop.
+    /// Returns the position reached.
+    pub(crate) fn encode_ops(&mut self, start: u32, stop_pos: u32, pack_limit: usize) -> u32 {
+        let num_pos_states = 1usize << self.pb;
+        let mut now_pos = start;
         if self.mf.num_available() != 0 {
             loop {
                 let len = if self.opt_end == self.opt_cur {
@@ -660,16 +680,15 @@ impl<'a> Encoder<'a> {
                             &self.prices.pp,
                         );
                     }
-                    if self.mf.num_available() == 0 {
+                    if self.mf.num_available() == 0
+                        || now_pos >= stop_pos
+                        || self.rc.pending_len() >= pack_limit
+                    {
                         break;
                     }
                 }
             }
         }
-
-        if self.write_end {
-            self.write_end_marker();
-        }
-        self.finish()
+        now_pos
     }
 }

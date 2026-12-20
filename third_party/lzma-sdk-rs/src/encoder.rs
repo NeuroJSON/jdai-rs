@@ -152,7 +152,7 @@ fn price_pure_rep(
     }
 }
 
-struct Encoder<'a> {
+pub(crate) struct Encoder<'a> {
     rc: RangeEncoder,
     probs: EncProbs,
     prices: Prices,
@@ -179,7 +179,7 @@ struct Encoder<'a> {
 }
 
 impl<'a> Encoder<'a> {
-    fn new(input: &'a [u8], props: &LzmaProps) -> Self {
+    pub(crate) fn new(input: &'a [u8], props: &LzmaProps) -> Self {
         let dist_table_size = {
             let mut i = (END_POS_MODEL_INDEX / 2) as usize;
             while i < 32 {
@@ -461,6 +461,24 @@ impl<'a> Encoder<'a> {
 
     fn finish(self) -> Vec<u8> {
         self.rc.finish()
+    }
+
+    /// Flush the range coder and start a fresh one, keeping the probabilities,
+    /// state, repeat distances and match finder: the end of one LZMA2 chunk
+    /// (`Lzma2EncInt_EncodeSubblock` around `LzmaEnc_CodeOneMemBlock`).
+    pub(crate) fn take_chunk(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.rc).finish()
+    }
+
+    /// LZMA2's state reset: the probabilities, state and repeat distances back to
+    /// their initial values, and the prices with them. The match finder keeps
+    /// its window, as the decoder keeps its dictionary.
+    pub(crate) fn reset_state(&mut self) {
+        let lp = self.lp_mask.count_ones();
+        self.probs = EncProbs::new(self.lc, lp);
+        self.state = 0;
+        self.reps = [1, 1, 1, 1];
+        self.init_prices();
     }
 }
 

@@ -27,7 +27,7 @@
    "source_url": "https://github.com/danifunker/lzma-sdk-rs",
    "license_file": "third_party/lzma-sdk-rs/LICENSE",
    "authors": "Dani Sarfati; a port of the LZMA SDK by Igor Pavlov (public domain)",
-   "usage": "lzma and lzip codecs; vendored with an end-of-stream marker and a non-panicking decoder added; the .lzma/.lzip container code is jdai's own"
+   "usage": "lzma, lzip and xz codecs; vendored with an end-of-stream marker, LZMA2 and a non-panicking decoder added; the .lzma/.lzip/.xz container code is jdai's own"
   },
   {
    "name": "DLPack",
@@ -64,11 +64,6 @@
     "name": "libc",
     "license": "MIT OR Apache-2.0",
     "usage": "the physical memory size (jdai-mmap); C types (jdai-ffi)"
-   },
-   {
-    "name": "xz2 (and lzma-sys, which builds liblzma)",
-    "license": "MIT OR Apache-2.0; liblzma (xz 5.2, built from source by lzma-sys when the system has none): public domain",
-    "usage": "the xz codec (the default xz feature)"
    },
    {
     "name": "pyo3, numpy",

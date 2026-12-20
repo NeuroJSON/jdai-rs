@@ -133,6 +133,13 @@ impl RangeEncoder {
         }
     }
 
+    /// The bytes the stream would hold if flushed now: those written, the cached
+    /// byte and its pending carry bytes, and the four bytes of `low`
+    /// (`RangeEnc_GetProcessed` plus the flush).
+    pub fn pending_len(&self) -> usize {
+        self.out.len() + self.cache_size as usize + 5
+    }
+
     /// `RangeEnc_FlushData` (`LzmaEnc.c:717`): flush with exactly 5 `shift_low`
     /// calls and return the completed stream.
     pub fn finish(mut self) -> Vec<u8> {

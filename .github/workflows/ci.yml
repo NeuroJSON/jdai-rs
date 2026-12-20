@@ -140,10 +140,10 @@ jobs:
           repository: NeuroJSON/jdai
           path: jdi
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - name: liblzma and gfortran
+      - name: gfortran
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq liblzma-dev gfortran
+          sudo apt-get install -y -qq gfortran
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # the repr(C) structs and the exported symbols, seen by a real C compiler;
       # then C++'s Fortran binding test against the release static library
@@ -185,12 +185,12 @@ jobs:
           repository: NeuroJSON/jsonlab
           path: jsonlab
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      # Octave and mkoctfile, plus the libraries the MEX links (liblzma)
+      # Octave and mkoctfile
       - name: Octave
         # (mkoctfile is in octave-dev on Ubuntu 24.04; liboctave-dev is gone)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq octave octave-dev liblzma-dev
+          sudo apt-get install -y -qq octave octave-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # make matlab builds the MEX with mkoctfile; make matlab-test runs
       # test_jdai.m's nine modes and the UBJSON cross-check (ubjson_check.sh:
@@ -211,7 +211,6 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      # the module browsers and Node.js use: liblzma's C cannot build for wasm,
-      # so this is the no-xz configuration the C++ build's JDAI_NO_LZMA selects
+      # the module browsers and Node.js use, with every codec
       - name: Build jdai-wasm for wasm32-unknown-unknown
         run: cargo build -p jdai-wasm --target wasm32-unknown-unknown --release

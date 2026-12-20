@@ -60,7 +60,7 @@ C++ library's, whose features and file formats it shares.
   against the C++ library's reference outputs on every commit.
 - **All the codecs, without C**: zlib and gzip (block-parallel, still standard streams), zstd,
   lz4 and lz4hc, lzma and lzip, base64, byte shuffling, and the experimental `labelac`/`slabelac`
-  codecs for label volumes, are pure Rust. Only `xz` uses liblzma (C).
+  codecs for label volumes, are pure Rust, xz and its LZMA2 included.
 - **JSON-Mmap and N-D tiles**: one member of a `.pmat`/`.jmat` file, or one region of a chunked
   array, is read or updated in place without parsing or decompressing the rest.
 - **Four bindings, with the C++ library's interfaces**: a C API (`jdai.h`, the same header and
@@ -162,9 +162,7 @@ The library, its codecs (`jdai-codecs`), JSON-Mmap (`jdai-mmap`) and `jdaiconv` 
 [crates.io](https://crates.io/crates/jdai) and need Rust 1.88 or newer; `cargo install jdaiconv`
 installs the converter.
 
-The `xz` codec links liblzma (built from source by the `xz2` crate when the system has none).
-`default-features = false` leaves `xz` out and makes a build with no C at all; reading or
-writing `xz` then reports that the codec is not in the build.
+Every codec, `xz` included, is pure Rust, so a build needs no C library.
 
 ## Using jdai-rs in Rust
 
@@ -410,7 +408,7 @@ int main(void) {
 ```
 
 ```shell
-cc -Icrates/jdai-ffi/include hello.c target/release/libjdai.a -llzma -lpthread -ldl -lm -o hello
+cc -Icrates/jdai-ffi/include hello.c target/release/libjdai.a -lpthread -ldl -lm -o hello
 ```
 
 Functions return NULL, or a negative number, on failure, and `JData.error()` says why. Strings
@@ -603,5 +601,4 @@ crates it is built with:
    - Used for: the tensor structs of the C interface (header only)
 4. **Crates** fetched by Cargo: `ryu` (Apache 2.0 or Boost; the shortest digits of doubles),
    `memmap2`, `libc`, `pyo3`, `wasm-bindgen` and `js-sys` (MIT or Apache 2.0), `memchr` (MIT or
-   Unlicense), `numpy` (rust-numpy, BSD 2-Clause), and `xz2`/`lzma-sys` (MIT or Apache 2.0), which
-   build liblzma from xz 5.2 (public domain) for the xz codec
+   Unlicense), and `numpy` (rust-numpy, BSD 2-Clause)

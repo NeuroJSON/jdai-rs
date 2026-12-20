@@ -12,11 +12,10 @@ cargo build --release -p jdai-ffi
 
 gives, in `target/release/`, the static library `libjdai.a` (`jdai.lib` with MSVC) and the shared
 library `libjdai.so` (`libjdai.dylib`, `jdai.dll`). The header is `include/jdai/jdai.h` in this
-folder. The static library does not bundle liblzma (the `xz` codec), so link it with `-llzma`, and
-with the system libraries Rust needs:
+folder. Link the static library with the system libraries Rust needs:
 
 ```sh
-cc -std=c99 -I crates/jdai-ffi/include hello.c target/release/libjdai.a -llzma -lpthread -ldl -lm -o hello
+cc -std=c99 -I crates/jdai-ffi/include hello.c target/release/libjdai.a -lpthread -ldl -lm -o hello
 ```
 
 ## Use
@@ -44,7 +43,7 @@ written over this same C interface and builds against this library unchanged:
 
 ```sh
 gfortran /path/to/jdai/bindings/fortran/jdai.f90 examples/fortran/hello_jdata.f90 \
-    target/release/libjdai.a -llzma -lpthread -ldl -lm -o hello_jdata_f
+    target/release/libjdai.a -lpthread -ldl -lm -o hello_jdata_f
 ```
 
 Its [README](https://github.com/NeuroJSON/jdai/blob/main/bindings/fortran/README.md) describes

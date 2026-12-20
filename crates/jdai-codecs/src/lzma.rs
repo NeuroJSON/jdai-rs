@@ -13,8 +13,8 @@
 //! back in any implementation (the C++ `test_codec.cpp` checks decompression, not
 //! byte-identical compression, for this family).
 //!
-//! The `.xz` container (LZMA2 + the xz framing) is not here — `lzma-sdk-rs` is
-//! LZMA1 only — it lives in [`crate::xz`], over liblzma. The `.lzip` container,
+//! The `.xz` container (LZMA2 + the xz framing) lives in [`crate::xz`], over the
+//! same crate's LZMA2. The `.lzip` container,
 //! which ends its LZMA stream with the end marker, lives in [`crate::lzip`].
 
 use lzma_sdk_rs::{decode_raw, decoder_props, encode, LzmaProps};

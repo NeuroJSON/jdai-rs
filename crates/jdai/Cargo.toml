@@ -22,13 +22,6 @@ ryu = "1.0.23"
 # src/stack.rs); the rust-lang crate rustc uses for the same purpose
 stacker = "0.1.25"
 
-[features]
-default = ["xz"]
-# the .xz container, passed through to jdai-codecs; off for a target that cannot
-# build liblzma's C (WebAssembly), as the C++ build's JDAI_NO_LZMA does. .lzma
-# stays (pure Rust), and every other codec is unaffected.
-xz = ["jdai-codecs/xz"]
-
 [dev-dependencies]
 
 [lints]

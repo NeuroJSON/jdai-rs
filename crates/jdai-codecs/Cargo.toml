@@ -13,23 +13,12 @@ categories = ["compression"]
 [dependencies]
 # the .lzma container's LZMA stream: a pure-Rust, dependency-free port of the
 # 7-Zip LZMA SDK encoder/decoder (no unsafe), so jdai-codecs stays unsafe-free
-# jdai-lzma: lzma-sdk-rs with the end-of-stream marker and a decoder that never
-# panics (third_party/lzma-sdk-rs/VENDOR.md), under lzma-sdk-rs's name
+# jdai-lzma: lzma-sdk-rs with the end-of-stream marker, LZMA2 (for .xz) and a
+# decoder that never panics (third_party/lzma-sdk-rs/VENDOR.md), under lzma-sdk-rs's name
 lzma-sdk-rs = { package = "jdai-lzma", path = "../../third_party/lzma-sdk-rs", version = "0.2301.2", features = ["decode"] }
-# the .xz container (LZMA2 + the xz framing): liblzma's xz format, which the
-# pure-Rust lzma-sdk-rs does not carry (it is LZMA1 only). xz2 wraps liblzma's
-# safe Rust API; the unsafe and the C live in xz2/lzma-sys, not here. It is a
-# feature so a target that cannot build the C (WebAssembly) leaves it out, as
-# the C++ build's JDAI_NO_LZMA / CODECS=min do; .lzma stays (pure Rust).
-xz2 = { version = "0.1", optional = true }
 # the byte search of the inflate piece scan (jdai scans with memchr): memchr's
 # API is safe Rust; its unsafe SIMD search lives in memchr, not here
 memchr = "2"
-
-[features]
-default = ["xz"]
-# the .xz container, over liblzma's xz format (xz2); off where the C cannot build
-xz = ["dep:xz2"]
 
 [dev-dependencies]
 

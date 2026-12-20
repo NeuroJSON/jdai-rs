@@ -19,6 +19,10 @@
 //! corpus, verified out-of-tree against the C oracle (see
 //! `docs/comparing-against-the-c-oracle.md`). The match finder, optimal parser,
 //! decoder, and symbol layer are all complete. See `ROADMAP.md`.
+//!
+//! jdai-lzma adds LZMA2 ([`encode_lzma2`], and `decode_lzma2` with the `decode`
+//! feature), the chunked LZMA the xz format carries, over the same encoder and
+//! decoder.
 
 mod price;
 mod props;
@@ -29,6 +33,7 @@ mod matchfinder;
 mod optimum;
 
 mod encoder;
+mod lzma2;
 
 #[cfg(any(test, feature = "decode"))]
 mod decoder;
@@ -94,3 +99,32 @@ pub fn decode_raw_consumed(
 
 #[cfg(any(test, feature = "decode"))]
 pub use decoder::DecodeError;
+
+/// Encode `input` into a raw LZMA2 stream: chunks of at most 2 MiB of input and
+/// 64 KiB of output, each LZMA-coded or, where that does not pay, stored, ending
+/// with the `0x00` end byte. The stream starts with a dictionary reset and the
+/// properties `props` gives (`lc + lp` must be at most 4, as LZMA2 requires;
+/// the level presets have 3 and 0). Its dictionary-size byte, for an xz block
+/// header, is [`lzma2_dict_byte`].
+pub fn encode_lzma2(input: &[u8], props: &LzmaProps) -> Vec<u8> {
+    lzma2::encode(input, props)
+}
+
+/// The LZMA2 dictionary-size byte (0..=40) for a dictionary of `dict_size`
+/// bytes: the smallest `2^n` or `3 * 2^(n-1)` (from 4 KiB) that holds it.
+pub fn lzma2_dict_byte(dict_size: u32) -> u8 {
+    lzma2::dict_byte(dict_size)
+}
+
+/// Decode a raw LZMA2 stream from the start of `input`, appending its output to
+/// `out`, and return the input bytes it took (through the `0x00` end byte).
+/// The output may not grow past `limit` bytes in all.
+///
+/// # Errors
+///
+/// [`DecodeError`] when the stream is corrupt or truncated, or would grow `out`
+/// past `limit`: never a panic, on any input.
+#[cfg(any(test, feature = "decode"))]
+pub fn decode_lzma2(input: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<usize, DecodeError> {
+    lzma2::decode(input, out, limit)
+}

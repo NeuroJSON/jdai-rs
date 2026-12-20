@@ -15,9 +15,8 @@
 //!
 //! The bytes go in as a `Uint8Array` (or a string, for JSON and YAML text) and
 //! come out as a `Uint8Array`; values cross as JavaScript values, an N-D array
-//! being `{ data, shape, dtype, order, complex }`. The `.xz` container is left
-//! out of this build, as the C++ build's `JDAI_NO_LZMA` leaves it out where
-//! liblzma's C cannot build; every other codec is here.
+//! being `{ data, shape, dtype, order, complex }`. Every codec is here, `.xz`
+//! included (all are pure Rust).
 
 mod convert;
 mod options;
@@ -487,9 +486,7 @@ mod tests {
     #[wasm_bindgen_test]
     fn every_codec_round_trips() {
         let data = byte_string("hello hello hello world world world");
-        // lzip is here too; xz is not (liblzma's C cannot build for wasm32, as in
-        // the C++ build's JDAI_NO_LZMA)
-        for m in ["zlib", "gzip", "lz4", "lz4hc", "lzma", "lzip", "zstd"] {
+        for m in ["zlib", "gzip", "lz4", "lz4hc", "lzma", "lzip", "xz", "zstd"] {
             let z = super::compress(m, &data.to_vec(), 0).unwrap();
             let back = super::decompress(m, &z, data.length() as usize).unwrap();
             assert_eq!(back, data.to_vec(), "{m}");

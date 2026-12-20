@@ -52,7 +52,7 @@ function make_jdai()
         syslibs = {'-lm'};
     else
         lib = fullfile(root, 'target', 'release', 'libjdai_matlab.a');
-        syslibs = {'-llzma', '-lpthread', '-ldl', '-lm'};
+        syslibs = {'-lpthread', '-ldl', '-lm'};
     end
     if ~exist(lib, 'file')
         error('make_jdai: %s not found; did the cargo build succeed?', lib);

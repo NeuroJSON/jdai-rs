@@ -15,6 +15,9 @@ fixes against that target.
 Published by jdai-rs as `jdai-lzma`; encoder output of `encode` is unchanged.
 
 - `encode_with_end_marker`: the LZMA end-of-stream marker (`writeEndMark = 1`).
+- LZMA2: `encode_lzma2`, `decode_lzma2` (with the `decode` feature) and
+  `lzma2_dict_byte`, the chunked LZMA of the xz format. Its streams read back
+  with xz-utils, and it reads xz-utils' streams.
 - `decode_raw` and the new `decode_raw_consumed` return `Result<_, DecodeError>` and
   bounds-check every copy, so corrupt or truncated input is an error, not a panic.
 - A stream that runs out before its size is an error: the decoder used to read

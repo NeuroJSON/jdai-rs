@@ -16,8 +16,7 @@
 # checks must pass.
 #
 # Prerequisites: a C compiler (cc), cargo on PATH (or TOOLCHAIN_HOME set, as
-# the Makefile does), and liblzma (the xz2 crate's C dependency, which the
-# static library does not bundle): `-llzma`. The Fortran test additionally
+# the Makefile does). The Fortran test additionally
 # needs gfortran and the jdi checkout.
 #
 # Usage: sh crates/jdai-ffi/tests/run_c_tests.sh
@@ -52,7 +51,7 @@ $CC -O1 -o "$bin" "$here/test_dlpack.c" \
     -I "$crate/third_party/dlpack/include" \
     -I "$crate/include" \
     "$root/target/debug/libjdai.a" \
-    -llzma -lpthread -ldl -lm
+    -lpthread -ldl -lm
 
 echo "== running =="
 "$bin"
@@ -72,7 +71,7 @@ else
         echo "== building C++'s $src.c (C$std) against target/debug/libjdai.a =="
         # shellcheck disable=SC2086
         $CC -std=c$std -O1 -I"$JDI/include" -o "$cdir/$src" "$JDI/tests/$src.c" \
-            "$root/target/debug/libjdai.a" -llzma -lpthread -ldl -lm
+            "$root/target/debug/libjdai.a" -lpthread -ldl -lm
         out=$(cd "$cdir" && "./$src") || {
             echo "$out"
             echo "$src (C$std) failed" >&2
@@ -111,7 +110,7 @@ else
         "$JDI/bindings/fortran/jdai.f90" \
         "$JDI/bindings/fortran/test_jdai_fortran.f90" \
         "$root/target/release/libjdai.a" \
-        -llzma -lpthread -ldl -lm)
+        -lpthread -ldl -lm)
     echo "== running the Fortran test =="
     out=$(cd "$fdir" && ./test_jdai_fortran) || {
         echo "$out"
