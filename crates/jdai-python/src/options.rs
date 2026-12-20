@@ -38,7 +38,7 @@ fn value_error(msg: &str) -> PyErr {
 /// A path argument: a `str`, or any `os.PathLike` (a `pathlib.Path`, etc.), as
 /// the string jdai opens.
 pub fn path_arg(ob: &Bound<'_, PyAny>) -> PyResult<String> {
-    if let Ok(s) = ob.downcast::<PyString>() {
+    if let Ok(s) = ob.cast::<PyString>() {
         return Ok(s.to_str()?.to_string());
     }
 
@@ -46,11 +46,11 @@ pub fn path_arg(ob: &Bound<'_, PyAny>) -> PyResult<String> {
     if let Ok(fs) = ob.getattr("__fspath__") {
         let res = fs.call0()?;
 
-        if let Ok(s) = res.downcast::<PyString>() {
+        if let Ok(s) = res.cast::<PyString>() {
             return Ok(s.to_str()?.to_string());
         }
 
-        if let Ok(b) = res.downcast::<pyo3::types::PyBytes>() {
+        if let Ok(b) = res.cast::<pyo3::types::PyBytes>() {
             return Ok(String::from_utf8_lossy(b.as_bytes()).into_owned());
         }
 
@@ -90,12 +90,12 @@ pub fn key_list(keys: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<String>> {
         return Ok(Vec::new());
     };
 
-    if let Ok(s) = keys.downcast::<PyString>() {
+    if let Ok(s) = keys.cast::<PyString>() {
         return Ok(vec![s.to_str()?.to_string()]);
     }
 
     let mut out = Vec::new();
-    for k in keys.iter()? {
+    for k in keys.try_iter()? {
         out.push(k?.extract()?);
     }
 
@@ -137,10 +137,10 @@ fn compression_arg(compression: Option<&Bound<'_, PyAny>>) -> PyResult<String> {
     };
 
     let mut names: Vec<String> = Vec::new();
-    if let Ok(s) = c.downcast::<PyString>() {
+    if let Ok(s) = c.cast::<PyString>() {
         names.push(s.to_str()?.to_string());
     } else {
-        for k in c.iter()? {
+        for k in c.try_iter()? {
             names.push(k?.to_string());
         }
 
@@ -173,7 +173,7 @@ fn shuffle_arg(shuffle: Option<&Bound<'_, PyAny>>) -> PyResult<i64> {
         return Ok(0);
     };
 
-    if let Ok(b) = shuffle.downcast::<PyBool>() {
+    if let Ok(b) = shuffle.cast::<PyBool>() {
         return Ok(if b.is_true() { -1 } else { 0 });
     }
 
@@ -189,7 +189,7 @@ fn chunks_arg(chunks: Option<&Bound<'_, PyAny>>, o: &mut SaveOptions) -> PyResul
 
     // {"shape": "auto" or [...], "index": bool, "slack": int, "constants": bool}
     let shape: Bound<'_, PyAny>;
-    if let Ok(d) = chunks.downcast::<pyo3::types::PyDict>() {
+    if let Ok(d) = chunks.cast::<pyo3::types::PyDict>() {
         if let Some(v) = d.get_item("index")? {
             o.jdata.chunk_index = v.extract()?;
         }
@@ -210,7 +210,7 @@ fn chunks_arg(chunks: Option<&Bound<'_, PyAny>>, o: &mut SaveOptions) -> PyResul
         shape = chunks.clone();
     }
 
-    if let Ok(s) = shape.downcast::<PyString>() {
+    if let Ok(s) = shape.cast::<PyString>() {
         if s.to_str()? != "auto" {
             return Err(value_error(
                 "chunks must be 'auto', a shape, or a dict with 'shape'",
@@ -218,10 +218,10 @@ fn chunks_arg(chunks: Option<&Bound<'_, PyAny>>, o: &mut SaveOptions) -> PyResul
         }
 
         o.jdata.chunk_auto = true;
-    } else if shape.downcast::<PyInt>().is_ok() {
+    } else if shape.cast::<PyInt>().is_ok() {
         o.jdata.chunks.push(shape.extract::<u64>()?);
     } else {
-        for c in shape.iter()? {
+        for c in shape.try_iter()? {
             o.jdata.chunks.push(c?.extract::<u64>()?);
         }
     }
@@ -242,7 +242,7 @@ pub fn soa_arg(soa: &Bound<'_, PyAny>) -> PyResult<SoA> {
         return Ok(SoA::Off);
     }
 
-    if let Ok(b) = soa.downcast::<PyBool>() {
+    if let Ok(b) = soa.cast::<PyBool>() {
         return Ok(if b.is_true() { SoA::Column } else { SoA::Off });
     }
 
@@ -290,7 +290,7 @@ pub fn save_options(
     chunks_arg(chunks, &mut o)?;
 
     if let Some(indent) = indent {
-        if let Ok(s) = indent.downcast::<PyString>() {
+        if let Ok(s) = indent.cast::<PyString>() {
             o.json.indent = s.to_str()?.to_string();
         } else {
             let n = indent.extract::<i32>()?;

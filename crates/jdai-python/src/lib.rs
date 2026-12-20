@@ -33,7 +33,8 @@ pyo3::create_exception!(
 
 /// A BJData extension value (`'E'`): an integer type id and its bytes, as
 /// `jdi`'s `PyExtension`.
-#[pyclass]
+// from_py_object: an Extension passed back in (to dumps) is taken by value
+#[pyclass(from_py_object)]
 #[derive(Clone)]
 struct Extension {
     type_id: u64,
@@ -74,7 +75,7 @@ impl Extension {
     /// The payload bytes.
     #[getter]
     fn get_data<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
-        Ok(pyo3::types::PyBytes::new_bound(py, &self.data))
+        Ok(pyo3::types::PyBytes::new(py, &self.data))
     }
 
     #[setter]
@@ -99,7 +100,7 @@ impl Extension {
 /// a single key comes back as its value, not as a one-member object. The C++
 /// binding's `key_list`'s `single`.
 fn keys_single(keys: Option<&Bound<'_, PyAny>>) -> bool {
-    keys.is_some_and(|k| k.downcast::<pyo3::types::PyString>().is_ok())
+    keys.is_some_and(|k| k.cast::<pyo3::types::PyString>().is_ok())
 }
 
 /// The C++ binding's `keyed`: when keys were asked for, the loaded object must
@@ -150,14 +151,14 @@ fn load(
     mmap: bool,
     view: bool,
     py: Python<'_>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let single = keys_single(keys);
     // a file object (anything with read() that is not a path): read it and
     // load the bytes; a text-mode file is JSON, a binary one is sniffed
-    if path.hasattr("read")? && path.downcast::<pyo3::types::PyString>().is_err() {
+    if path.hasattr("read")? && path.cast::<pyo3::types::PyString>().is_err() {
         let data = path.call_method0("read")?;
 
-        if let Ok(s) = data.downcast::<pyo3::types::PyString>() {
+        if let Ok(s) = data.cast::<pyo3::types::PyString>() {
             let fmt = if format.is_empty() || format == "auto" {
                 "json"
             } else {
@@ -172,7 +173,7 @@ fn load(
             return convert::value_to_py(&v, py);
         }
 
-        if let Ok(b) = data.downcast::<pyo3::types::PyBytes>() {
+        if let Ok(b) = data.cast::<pyo3::types::PyBytes>() {
             let o = options::load_options(format, decode, order, soa, false, keys, mmap)?;
             let v = ::jdai::api::load_bytes(b.as_bytes(), &o).map_err(convert::jdai_err)?;
             let v = keyed(v, &o.keys, single)?;
@@ -206,14 +207,14 @@ fn loads(
     keys: Option<&Bound<'_, PyAny>>,
     mmap: bool,
     py: Python<'_>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let single = keys_single(keys);
-    let bytes = if let Ok(s) = data.downcast::<pyo3::types::PyString>() {
+    let bytes = if let Ok(s) = data.cast::<pyo3::types::PyString>() {
         // a str is encoded with surrogateescape, the mirror of what `dumps`
         // returns: a lone surrogate (a byte that was not UTF-8) goes back to
         // that byte, so a document round-trips through text exactly
         convert::encode_surrogateescape(s)?
-    } else if let Ok(b) = data.downcast::<pyo3::types::PyBytes>() {
+    } else if let Ok(b) = data.cast::<pyo3::types::PyBytes>() {
         b.as_bytes().to_vec()
     } else {
         return Err(pyo3::exceptions::PyTypeError::new_err(
@@ -248,7 +249,7 @@ fn save(
     indent: Option<&Bound<'_, PyAny>>,
     float_digits: i32,
     nonfinite: &str,
-    #[pyo3(from_py_with = "options::soa_arg")] soa: SoA,
+    #[pyo3(from_py_with = options::soa_arg)] soa: SoA,
     soa_threshold: f64,
     compact: bool,
     mmap: Option<&Bound<'_, PyAny>>,
@@ -258,7 +259,7 @@ fn save(
 ) -> PyResult<()> {
     // a file object (anything with write() that is not a path): a text-mode one
     // takes JSON, a binary one BJData, as the C++ binding does
-    if path.hasattr("write")? && path.downcast::<pyo3::types::PyString>().is_err() {
+    if path.hasattr("write")? && path.cast::<pyo3::types::PyString>().is_err() {
         let fmt = if format.is_empty() || format == "auto" {
             if path.hasattr("encoding")? {
                 "json"
@@ -337,14 +338,14 @@ fn dumps(
     indent: Option<&Bound<'_, PyAny>>,
     float_digits: i32,
     nonfinite: &str,
-    #[pyo3(from_py_with = "options::soa_arg")] soa: SoA,
+    #[pyo3(from_py_with = options::soa_arg)] soa: SoA,
     soa_threshold: f64,
     compact: bool,
     mmap: Option<&Bound<'_, PyAny>>,
     r#enum: bool,
     align: usize,
     py: Python<'_>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let v = convert::py_to_value(obj, py)?;
     let o = options::save_options(
         format,
@@ -374,7 +375,7 @@ fn save_to_py(
     v: &::jdai::value::Value,
     o: &::jdai::api::SaveOptions,
     py: Python<'_>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let bytes = ::jdai::api::save_bytes(v, o).map_err(convert::jdai_err)?;
 
     // JSON and YAML are text; the rest are bytes. The text carries the raw bytes
@@ -388,9 +389,7 @@ fn save_to_py(
             .into_any()
             .unbind())
     } else {
-        Ok(pyo3::types::PyBytes::new_bound(py, &bytes)
-            .into_any()
-            .unbind())
+        Ok(pyo3::types::PyBytes::new(py, &bytes).into_any().unbind())
     }
 }
 
@@ -412,7 +411,7 @@ fn encode(
     base64: bool,
     r#enum: bool,
     py: Python<'_>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let mut o = options::save_options(
         "bjdata",
         true,
@@ -442,7 +441,7 @@ fn encode(
 /// 'keep', 'C' or 'F').
 #[pyfunction]
 #[pyo3(signature = (obj, order="keep"))]
-fn decode(obj: &Bound<'_, PyAny>, order: &str, py: Python<'_>) -> PyResult<PyObject> {
+fn decode(obj: &Bound<'_, PyAny>, order: &str, py: Python<'_>) -> PyResult<Py<PyAny>> {
     let d = options::decode_options(order)?;
     let v = convert::py_to_value(obj, py)?;
     let r = ::jdai::jdata::decode(&v, &d).map_err(convert::jdai_err)?;
@@ -472,7 +471,7 @@ fn update(
     indent: Option<&Bound<'_, PyAny>>,
     float_digits: i32,
     nonfinite: &str,
-    #[pyo3(from_py_with = "options::soa_arg")] soa: SoA,
+    #[pyo3(from_py_with = options::soa_arg)] soa: SoA,
     soa_threshold: f64,
     compact: bool,
     mmap: Option<&Bound<'_, PyAny>>,
@@ -561,7 +560,7 @@ fn _set_direct(_on: bool) {}
 #[pymodule]
 fn jdai(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", ::jdai::api::version())?;
-    m.add("JdaiError", m.py().get_type_bound::<JdaiError>())?;
+    m.add("JdaiError", m.py().get_type::<JdaiError>())?;
     m.add_class::<Extension>()?;
     m.add_function(wrap_pyfunction!(load, m)?)?;
     m.add_function(wrap_pyfunction!(loads, m)?)?;

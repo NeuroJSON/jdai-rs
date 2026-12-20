@@ -92,7 +92,7 @@ export PYTHONPATH=~/pylib
 '0.2.0'
 ```
 
-The module needs a Python that PyO3 0.22 supports (3.7 to 3.13; the CI uses 3.12). Prebuilt
+The module needs a Python that PyO3 0.29 supports (3.8 to 3.15; the CI uses 3.12). Prebuilt
 wheels of the C++ module, with the same interface, are on [PyPI](https://pypi.org/project/jdai/).
 
 ## Quick start

@@ -13,6 +13,7 @@ use jdai::mmap::{inline_table, MmapTable};
 use jdai::value::Owner;
 use pyo3::prelude::*;
 use pyo3::types::{PySlice, PyTuple};
+use pyo3::IntoPyObjectExt;
 use std::sync::Arc;
 
 use crate::convert::{jdai_err, py_to_value, value_to_py};
@@ -42,7 +43,7 @@ fn region_bounds(
         if k >= idx.len() {
             lo.push(0);
             hi.push(size[k]);
-        } else if let Ok(sl) = idx[k].downcast::<PySlice>() {
+        } else if let Ok(sl) = idx[k].cast::<PySlice>() {
             let si = sl.indices(n as isize)?;
 
             if si.step != 1 {
@@ -80,7 +81,7 @@ fn region_bounds(
 /// The `region` argument as a list of per-axis indices: a tuple's items, or the
 /// region itself as the one axis.
 fn region_idx<'py>(region: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
-    if let Ok(t) = region.downcast::<PyTuple>() {
+    if let Ok(t) = region.cast::<PyTuple>() {
         return Ok(t.iter().collect());
     }
 
@@ -101,7 +102,7 @@ fn member_load() -> LoadOptions {
 /// it has no table of its own.
 #[pyfunction]
 #[pyo3(signature = (path, scan=false))]
-pub fn mmap(path: &Bound<'_, PyAny>, scan: bool, py: Python<'_>) -> PyResult<Option<PyObject>> {
+pub fn mmap(path: &Bound<'_, PyAny>, scan: bool, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
     let p = path_arg(path)?;
 
     match read_table(&p, scan) {
@@ -200,7 +201,7 @@ pub fn load_region(
     region: &Bound<'_, PyAny>,
     order: &str,
     py: Python<'_>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let p = path_arg(path)?;
     let idx = region_idx(region)?;
 
@@ -286,21 +287,21 @@ pub fn load_region(
         let d = jdai::jdata::DecodeOptions::default();
         let whole = jdai::jdata::decode(member.as_ref().unwrap(), &d).map_err(jdai_err)?;
         let a = value_to_py(&whole, py)?.into_bound(py);
-        let keytuple = PyTuple::new_bound(py, idx.iter().cloned());
+        let keytuple = PyTuple::new(py, idx.iter().cloned())?;
 
-        return Ok(a.get_item(keytuple)?.into_py(py));
+        return a.get_item(keytuple)?.into_py_any(py);
     }
 
     let a = value_to_py(&r, py)?.into_bound(py);
 
     if !drop.is_empty() {
-        let ax = PyTuple::new_bound(py, drop.iter().map(|&k| k as isize));
+        let ax = PyTuple::new(py, drop.iter().map(|&k| k as isize))?;
         let sq = a.getattr("squeeze")?;
 
-        return Ok(sq.call1((ax,))?.into_py(py));
+        return sq.call1((ax,))?.into_py_any(py);
     }
 
-    Ok(a.into_py(py))
+    a.into_py_any(py)
 }
 
 /// Write values into a region of an array member stored in N-D tiles: only the
@@ -317,7 +318,7 @@ pub fn update_region(
     constants: bool,
     repack: f64,
     py: Python<'_>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let inplace = update_region_once(path, key, region, values, constants, py)?;
     let done = inplace.extract::<bool>(py)?;
 
@@ -342,17 +343,17 @@ fn subscript<'py>(
     drop: &[usize],
     origin: &[u64],
     py: Python<'py>,
-) -> Bound<'py, PyTuple> {
-    let mut sub: Vec<PyObject> = Vec::with_capacity(lo.len());
+) -> PyResult<Bound<'py, PyTuple>> {
+    let mut sub: Vec<Py<PyAny>> = Vec::with_capacity(lo.len());
     let mut di = 0;
 
     for k in 0..lo.len() {
         if di < drop.len() && drop[di] == k {
-            sub.push(((lo[k] - origin[k]) as isize).into_py(py));
+            sub.push(((lo[k] - origin[k]) as isize).into_py_any(py)?);
             di += 1;
         } else {
             sub.push(
-                PySlice::new_bound(
+                PySlice::new(
                     py,
                     (lo[k] - origin[k]) as isize,
                     (hi[k] - origin[k]) as isize,
@@ -364,7 +365,7 @@ fn subscript<'py>(
         }
     }
 
-    PyTuple::new_bound(py, sub)
+    PyTuple::new(py, sub)
 }
 
 #[allow(clippy::field_reassign_with_default)]
@@ -375,7 +376,7 @@ fn update_region_once(
     values: &Bound<'_, PyAny>,
     constants: bool,
     py: Python<'_>,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     let p = path_arg(path)?;
     let idx = region_idx(region)?;
 
@@ -405,7 +406,7 @@ fn update_region_once(
 
     for k in 0..lo.len() {
         if hi[k] <= lo[k] {
-            return Ok(true.into_py(py)); // an empty region: nothing to write
+            return true.into_py_any(py); // an empty region: nothing to write
         }
     }
 
@@ -415,7 +416,7 @@ fn update_region_once(
     let boxv = ca.read(&blo, &bhi).map_err(jdai_err)?;
     let boxpy = value_to_py(&boxv, py)?.into_bound(py);
 
-    boxpy.set_item(subscript(&lo, &hi, &drop, &blo, py), values.clone())?;
+    boxpy.set_item(subscript(&lo, &hi, &drop, &blo, py)?, values.clone())?;
 
     let nb = py_to_value(&boxpy, py)?;
     let inplace = if let Ok(nd) = nb.as_ndarray() {
@@ -426,7 +427,7 @@ fn update_region_once(
     };
 
     if inplace {
-        return Ok(true.into_py(py));
+        return true.into_py_any(py);
     }
 
     // a chunk outgrew its slot: the whole array, rewritten with the same layout
@@ -442,7 +443,7 @@ fn update_region_once(
     let whole = again.read(&zero, again.size()).map_err(jdai_err)?;
     let a = value_to_py(&whole, py)?.into_bound(py);
     let zero = vec![0u64; lo.len()];
-    a.set_item(subscript(&lo, &hi, &drop, &zero, py), values.clone())?;
+    a.set_item(subscript(&lo, &hi, &drop, &zero, py)?, values.clone())?;
 
     let chunk_index = eo.chunk_index;
     let mut so = jdai::api::SaveOptions::default();
@@ -454,5 +455,5 @@ fn update_region_once(
     let nv = py_to_value(&a, py)?;
     jdai::api::update(&p, key, &nv, &so).map_err(jdai_err)?;
 
-    Ok(false.into_py(py))
+    false.into_py_any(py)
 }

@@ -21,6 +21,7 @@ use numpy::npyffi::{
 use numpy::{PyArrayDescrMethods, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyCapsule, PyDict, PyString};
+use pyo3::IntoPyObjectExt;
 use std::os::raw::{c_int, c_void};
 use std::ptr;
 
@@ -107,16 +108,16 @@ fn jdai_dtype(kind: u8, itemsize: usize) -> Option<(DType, bool)> {
 /// string's address and holds the `Arc` with it, so an address cannot be
 /// reused by another string while its entry stands (the C++ `ToPython`'s
 /// `string` cache, which keeps its entries for the converter's life).
-type StrCache = std::collections::HashMap<usize, (std::sync::Arc<[u8]>, PyObject)>;
+type StrCache = std::collections::HashMap<usize, (std::sync::Arc<[u8]>, Py<PyAny>)>;
 
 /// A jdai value as the Python object it reads as.
-pub fn value_to_py(v: &Value, py: Python<'_>) -> PyResult<PyObject> {
+pub fn value_to_py(v: &Value, py: Python<'_>) -> PyResult<Py<PyAny>> {
     convert(v, py, 0, &mut std::collections::HashMap::new())
 }
 
 /// [`convert_here`], deep values on a new stack segment when the thread's runs
 /// low (a Python thread may have 512 KiB or less; see `jdai::stack`).
-fn convert(v: &Value, py: Python<'_>, depth: usize, cache: &mut StrCache) -> PyResult<PyObject> {
+fn convert(v: &Value, py: Python<'_>, depth: usize, cache: &mut StrCache) -> PyResult<Py<PyAny>> {
     jdai::stack::guard_deep(depth, || convert_here(v, py, depth, cache))
 }
 
@@ -125,7 +126,7 @@ fn convert_here(
     py: Python<'_>,
     depth: usize,
     cache: &mut StrCache,
-) -> PyResult<PyObject> {
+) -> PyResult<Py<PyAny>> {
     if depth > MAX_DEPTH {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "jdai: nesting deeper than 1024 (a circular reference?)",
@@ -134,16 +135,16 @@ fn convert_here(
 
     let out = match v.kind() {
         Kind::Null => py.None(),
-        Kind::Bool => v.as_bool().map_err(jdai_err)?.into_py(py),
+        Kind::Bool => v.as_bool().map_err(jdai_err)?.into_py_any(py)?,
         Kind::Number => {
             if v.is_integer() {
                 if v.is_unsigned() {
-                    v.as_u64().map_err(jdai_err)?.into_py(py)
+                    v.as_u64().map_err(jdai_err)?.into_py_any(py)?
                 } else {
-                    v.as_i64().map_err(jdai_err)?.into_py(py)
+                    v.as_i64().map_err(jdai_err)?.into_py_any(py)?
                 }
             } else {
-                v.as_double().map_err(jdai_err)?.into_py(py)
+                v.as_double().map_err(jdai_err)?.into_py_any(py)?
             }
         }
         Kind::String => {
@@ -157,14 +158,14 @@ fn convert_here(
         }
         Kind::BigNum => bignum_to_py(v, py)?,
         Kind::Array => {
-            let list = pyo3::types::PyList::empty_bound(py);
+            let list = pyo3::types::PyList::empty(py);
             for item in v.as_array().map_err(jdai_err)? {
                 list.append(convert(item, py, depth + 1, cache)?)?;
             }
             list.into_any().unbind()
         }
         Kind::Object => {
-            let dict = PyDict::new_bound(py);
+            let dict = PyDict::new(py);
             for (k, val) in v.as_object().map_err(jdai_err)? {
                 // the key's bytes decode with surrogateescape, the mirror of
                 // the str -> bytes encoding on the way in
@@ -185,7 +186,7 @@ fn convert_here(
         }
         Kind::Ext => {
             let e = v.as_extension().map_err(jdai_err)?;
-            crate::Extension::from_jdai(e).into_py(py)
+            crate::Extension::from_jdai(e).into_py_any(py)?
         }
     };
 
@@ -220,7 +221,7 @@ pub(crate) fn decode_surrogateescape<'py>(
     // SAFETY: obj is a new reference to the str PyUnicode_DecodeUTF8 made.
     let bound: Bound<'py, PyAny> = unsafe { Bound::from_owned_ptr(py, obj) };
     bound
-        .downcast_into::<PyString>()
+        .cast_into::<PyString>()
         .map_err(|_| pyo3::exceptions::PyUnicodeError::new_err("jdai: not a string"))
 }
 
@@ -247,7 +248,7 @@ pub(crate) fn encode_surrogateescape(s: &Bound<'_, PyString>) -> PyResult<Vec<u8
     // SAFETY: obj is a new reference to the bytes object the call above made.
     let bound: Bound<'_, PyAny> = unsafe { Bound::from_owned_ptr(py, obj) };
     let bytes = bound
-        .downcast_into::<PyBytes>()
+        .cast_into::<PyBytes>()
         .map_err(|_| pyo3::exceptions::PyUnicodeError::new_err("jdai: not bytes"))?;
     Ok(bytes.as_bytes().to_vec())
 }
@@ -265,7 +266,7 @@ fn interned_str<'py>(
 
     if let Some((_, o)) = cache.get(&key) {
         let b: Bound<'_, PyAny> = o.bind(py).clone();
-        return b.downcast_into::<PyString>().map_err(|_| {
+        return b.cast_into::<PyString>().map_err(|_| {
             pyo3::exceptions::PyRuntimeError::new_err("jdai: the string cache lost its object")
         });
     }
@@ -277,7 +278,7 @@ fn interned_str<'py>(
 
 /// A big number (or a JData byte stream) as a Python `int` when it is a whole
 /// number, else a `decimal.Decimal`, as the C++ `bignum` does.
-fn bignum_to_py(v: &Value, py: Python<'_>) -> PyResult<PyObject> {
+fn bignum_to_py(v: &Value, py: Python<'_>) -> PyResult<Py<PyAny>> {
     let bytes = v.as_bytes().map_err(jdai_err)?;
     let s = std::str::from_utf8(bytes).unwrap_or("");
     let whole = !s.is_empty()
@@ -287,10 +288,10 @@ fn bignum_to_py(v: &Value, py: Python<'_>) -> PyResult<PyObject> {
 
     if whole {
         // Python's int() parses a decimal string of any size
-        let int_type = py.import_bound("builtins")?.getattr("int")?;
+        let int_type = py.import("builtins")?.getattr("int")?;
         Ok(int_type.call1((s,))?.into())
     } else {
-        let decimal = py.import_bound("decimal")?.getattr("Decimal")?;
+        let decimal = py.import("decimal")?.getattr("Decimal")?;
         Ok(decimal.call1((s,))?.into())
     }
 }
@@ -310,12 +311,11 @@ fn ndarray_to_py<'py>(
     // a 1-D byte or char array is text/binary, not a numeric array
     if (a.dtype == DType::Byte || a.dtype == DType::Char) && a.dims.len() == 1 && !a.complex {
         if a.dtype == DType::Byte {
-            return Ok(pyo3::types::PyBytes::new_bound(py, a.bytes()).into_any());
+            return Ok(pyo3::types::PyBytes::new(py, a.bytes()).into_any());
         }
 
         return Ok(
-            PyString::new_bound(py, std::str::from_utf8(a.bytes()).unwrap_or("\u{fffd}"))
-                .into_any(),
+            PyString::new(py, std::str::from_utf8(a.bytes()).unwrap_or("\u{fffd}")).into_any(),
         );
     }
 
@@ -327,7 +327,7 @@ fn ndarray_to_py<'py>(
 
     let nd = a.dims.len();
     let format = numpy_dtype(a.dtype, a.complex);
-    let descr = numpy::PyArrayDescr::new_bound(py, format)?;
+    let descr = numpy::PyArrayDescr::new(py, format)?;
     let es = (a.dtype.size() * if a.complex { 2 } else { 1 }) as npy_intp;
 
     // the shape and the strides, in numpy's elements: jdai keeps the bytes in
@@ -363,10 +363,10 @@ fn ndarray_to_py<'py>(
             // invariant; the slice index checks it anyway
             owner.bytes()[*off..*off + *len].as_ptr() as *mut c_void,
             NPY_ARRAY_WRITEABLE,
-            Some(PyCapsule::new_bound(
+            Some(PyCapsule::new_with_value(
                 py,
                 std::sync::Arc::clone(owner),
-                Some(std::ffi::CString::new("jdai.owner").unwrap()),
+                c"jdai.owner",
             )?),
         ),
         jdai::value::Buffer::Owned(_) | jdai::value::Buffer::Large(_) if n > SHARE_MIN => {
@@ -378,10 +378,10 @@ fn ndarray_to_py<'py>(
             (
                 a.bytes().as_ptr() as *mut c_void,
                 NPY_ARRAY_WRITEABLE,
-                Some(PyCapsule::new_bound(
+                Some(PyCapsule::new_with_value(
                     py,
                     std::sync::Arc::clone(k),
-                    Some(std::ffi::CString::new("jdai.array").unwrap()),
+                    c"jdai.array",
                 )?),
             )
         }
@@ -397,7 +397,7 @@ fn ndarray_to_py<'py>(
     // either null (numpy allocates the storage, OWNDATA) or jdai's bytes,
     // held alive by the capsule set as the array's base just below.
     let obj = unsafe {
-        let arr_type = PY_ARRAY_API.get_type_object(py, NpyTypes::PyArray_Type);
+        let arr_type = numpy::npyffi::get_type_object(py, NpyTypes::PyArray_Type);
         PY_ARRAY_API.PyArray_NewFromDescr(
             py,
             arr_type,
@@ -466,7 +466,7 @@ fn half_complex_to_numpy<'py>(a: &NdArray, py: Python<'py>) -> PyResult<Bound<'p
         widened.push(jdai::dtype::half_to_f32(im));
     }
 
-    let descr = numpy::PyArrayDescr::new_bound(py, "<c8")?;
+    let descr = numpy::PyArrayDescr::new(py, "<c8")?;
     let mut dims: Vec<npy_intp> = a.dims.iter().map(|&d| d as npy_intp).collect();
     let mut strides: Vec<npy_intp> = vec![0; nd];
     let mut step: npy_intp = 8; // complex64: two f32
@@ -488,7 +488,7 @@ fn half_complex_to_numpy<'py>(a: &NdArray, py: Python<'py>) -> PyResult<Bound<'p
     // copies for ENSURECOPY nor keeps OWNDATA for memory it is given.) The
     // descr, dims and strides are live.
     let obj = unsafe {
-        let arr_type = PY_ARRAY_API.get_type_object(py, NpyTypes::PyArray_Type);
+        let arr_type = numpy::npyffi::get_type_object(py, NpyTypes::PyArray_Type);
         PY_ARRAY_API.PyArray_NewFromDescr(
             py,
             arr_type,
@@ -538,11 +538,11 @@ pub fn py_to_value(ob: &Bound<'_, PyAny>, py: Python<'_>) -> PyResult<Value> {
 /// on the way out), a bool becomes "true"/"false", None "null", and an int or
 /// float Python's `str()` of it.
 fn key_to_key(ob: &Bound<'_, PyAny>) -> PyResult<Key> {
-    if let Ok(s) = ob.downcast::<PyString>() {
+    if let Ok(s) = ob.cast::<PyString>() {
         return Ok(Key::from(encode_surrogateescape(s)?));
     }
 
-    if let Ok(b) = ob.downcast::<pyo3::types::PyBool>() {
+    if let Ok(b) = ob.cast::<pyo3::types::PyBool>() {
         return Ok(Key::from(if b.is_true() { "true" } else { "false" }));
     }
 
@@ -550,7 +550,7 @@ fn key_to_key(ob: &Bound<'_, PyAny>) -> PyResult<Key> {
         return Ok(Key::from("null"));
     }
 
-    if ob.downcast::<pyo3::types::PyInt>().is_ok() || ob.extract::<f64>().is_ok() {
+    if ob.cast::<pyo3::types::PyInt>().is_ok() || ob.extract::<f64>().is_ok() {
         return Ok(Key::from(ob.str()?.to_str()?));
     }
 
@@ -578,7 +578,7 @@ fn from_py_here(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult
     }
 
     // bool (before int: a bool is an int in Python)
-    if let Ok(b) = ob.downcast::<pyo3::types::PyBool>() {
+    if let Ok(b) = ob.cast::<pyo3::types::PyBool>() {
         return Ok(Value::Bool(b.is_true()));
     }
 
@@ -586,7 +586,7 @@ fn from_py_here(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult
     // with `surrogateescape`, so a lone surrogate (bytes that were not UTF-8,
     // which the C++ binding keeps the same way) goes back to those bytes and
     // the round trip is exact.
-    if let Ok(s) = ob.downcast::<PyString>() {
+    if let Ok(s) = ob.cast::<PyString>() {
         return Ok(Value::string_bytes(encode_surrogateescape(s)?));
     }
 
@@ -600,7 +600,7 @@ fn from_py_here(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult
     // type, so the array path — which keeps the dtype — comes first. A numpy
     // scalar is no ndarray, so anything with __array__ (a numpy scalar, a
     // PyTorch/JAX/CuPy tensor on the host, ...) goes through asarray here too.
-    if let Ok(arr) = ob.downcast::<numpy::PyUntypedArray>() {
+    if let Ok(arr) = ob.cast::<numpy::PyUntypedArray>() {
         return ndarray_to_value(arr, py, depth);
     }
 
@@ -609,12 +609,12 @@ fn from_py_here(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult
     // GPU) go through __array__ below, where numpy copies them to the host
     // (C++ jdai_python.cpp's py_to_value does the same)
     if ob.hasattr("__dlpack__")? {
-        let np = py.import_bound("numpy")?;
+        let np = py.import("numpy")?;
         let from_dlpack = np.getattr("from_dlpack")?;
 
         match from_dlpack.call1((ob,)) {
             Ok(o) => {
-                if let Ok(arr) = o.downcast::<numpy::PyUntypedArray>() {
+                if let Ok(arr) = o.cast::<numpy::PyUntypedArray>() {
                     return ndarray_to_value(arr, py, depth);
                 }
 
@@ -631,11 +631,11 @@ fn from_py_here(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult
     }
 
     if ob.hasattr("__array__")? {
-        let np = py.import_bound("numpy")?;
+        let np = py.import("numpy")?;
         let asarray = np.getattr("asarray")?;
         let arr = asarray.call1((ob,))?;
 
-        if let Ok(arr) = arr.downcast::<numpy::PyUntypedArray>() {
+        if let Ok(arr) = arr.cast::<numpy::PyUntypedArray>() {
             return ndarray_to_value(arr, py, depth);
         }
     }
@@ -644,15 +644,15 @@ fn from_py_here(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult
     // The float is a PyFloat downcast, not an extract::<f64>: a Decimal converts
     // to an f64, and that would turn it into a float before the Decimal check
     // below could keep it as the bignum text it is.
-    if let Ok(i) = ob.downcast::<pyo3::types::PyInt>() {
+    if let Ok(i) = ob.cast::<pyo3::types::PyInt>() {
         return int_to_value(i);
     }
-    if let Ok(f) = ob.downcast::<pyo3::types::PyFloat>() {
+    if let Ok(f) = ob.cast::<pyo3::types::PyFloat>() {
         return Ok(Value::number(DType::Double, f.extract::<f64>()?));
     }
 
     // list / tuple
-    if let Ok(list) = ob.downcast::<pyo3::types::PyList>() {
+    if let Ok(list) = ob.cast::<pyo3::types::PyList>() {
         let mut items = Vec::with_capacity(list.len());
         for item in list.iter() {
             items.push(from_py(&item, py, depth + 1)?);
@@ -660,7 +660,7 @@ fn from_py_here(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult
 
         return Ok(Value::list(items));
     }
-    if let Ok(tuple) = ob.downcast::<pyo3::types::PyTuple>() {
+    if let Ok(tuple) = ob.cast::<pyo3::types::PyTuple>() {
         let mut items = Vec::with_capacity(tuple.len());
         for item in tuple.iter() {
             items.push(from_py(&item, py, depth + 1)?);
@@ -670,7 +670,7 @@ fn from_py_here(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult
     }
 
     // dict
-    if let Ok(dict) = ob.downcast::<PyDict>() {
+    if let Ok(dict) = ob.cast::<PyDict>() {
         let mut members = Vec::with_capacity(dict.len());
         for (k, val) in dict.iter() {
             let key = key_to_key(&k)?;
@@ -681,10 +681,10 @@ fn from_py_here(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult
     }
 
     // bytes / bytearray: a 1-D uint8 array, as jdai reads binary
-    if let Ok(b) = ob.downcast::<pyo3::types::PyBytes>() {
+    if let Ok(b) = ob.cast::<pyo3::types::PyBytes>() {
         return bytes_to_value(b.as_bytes());
     }
-    if let Ok(b) = ob.downcast::<pyo3::types::PyByteArray>() {
+    if let Ok(b) = ob.cast::<pyo3::types::PyByteArray>() {
         // SAFETY: the bytearray is borrowed immutably here and not mutated
         // while `bytes_to_value` copies its bytes.
         let bytes = unsafe { b.as_bytes() };
@@ -692,7 +692,7 @@ fn from_py_here(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult
     }
 
     // a Decimal: kept as a bignum (its text), as the C++ does
-    if let Ok(decimal) = py.import_bound("decimal") {
+    if let Ok(decimal) = py.import("decimal") {
         let decimal = decimal.getattr("Decimal")?;
         if ob.is_instance(&decimal)? {
             let s = ob.str()?;
@@ -703,7 +703,7 @@ fn from_py_here(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult
     // anything with tolist(): as the nested lists it holds
     if let Ok(tolist) = ob.getattr("tolist") {
         let l = tolist.call0()?;
-        if let Ok(list) = l.downcast::<pyo3::types::PyList>() {
+        if let Ok(list) = l.cast::<pyo3::types::PyList>() {
             return from_py(list.as_any(), py, depth + 1);
         }
     }
@@ -797,7 +797,7 @@ fn ndarray_to_value(
         if let Ok(tolist) = arr.getattr("tolist") {
             let l = tolist.call0()?;
 
-            if let Ok(list) = l.downcast::<pyo3::types::PyList>() {
+            if let Ok(list) = l.cast::<pyo3::types::PyList>() {
                 return from_py(list.as_any(), py, depth + 1);
             }
         }

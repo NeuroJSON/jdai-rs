@@ -9,7 +9,7 @@
 # jsonlab-written corpus in tests/reference/led-bjdata.
 #
 # Prerequisites: cargo on PATH (or TOOLCHAIN_HOME set, as the Makefile does),
-# python3 with numpy and pytest, and a Python that pyo3 0.22 supports (3.8-3.12;
+# python3 with numpy and pytest, and a Python that pyo3 0.29 supports (3.8-3.15;
 # the module is built for the python3 that runs this script's pytest).
 #
 # Usage: sh tests/python/run_py_tests.sh [pytest args...]
