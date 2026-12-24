@@ -77,6 +77,9 @@ impl ReadOptions {
 /// element size.
 const MAX_ELEMENTS: u64 = 1 << 56;
 
+/// The most empty rows a structure-of-arrays may have.
+const MAX_EMPTY_ROWS: u64 = 1 << 20;
+
 /// The product of the dimensions, or `None` when it would pass
 /// [`MAX_ELEMENTS`] — C++ `bits::dims_product`.
 fn dims_product(dims: &[u64]) -> Option<u64> {
@@ -1563,6 +1566,16 @@ impl Reader<'_> {
     /// Structure-of-arrays records, from their schema on.
     fn soa(&mut self, columnar: bool) -> Result<Value> {
         let mut s = self.soa_head(columnar)?;
+
+        // no bytes stand for the rows of `[N, 0]` records, so the data do not
+        // bound N, and a few bytes could ask for any amount of memory
+        if s.count == 0 {
+            let rows = s.dims.iter().take_while(|&&d| d != 0).product::<u64>();
+            if rows > MAX_EMPTY_ROWS {
+                return Err(self.bad("too many empty rows of records"));
+            }
+        }
+
         self.soa_body(&mut s)?;
 
         if self.o.soa_columns {
@@ -1827,6 +1840,8 @@ mod tests {
         let v = parse(b"[${U\x01aU}#[U\x02U\x00]", &o).unwrap();
         assert_eq!(v.size(), 2);
         assert_eq!(v.at_index(1).unwrap().size(), 0);
+        // more of them than there can be
+        assert!(parse(b"[${U\x01aU}#[L\x00\x00\x00\x00\x00\x01\x00\x00U\x00]", &o).is_err());
         // UBJSON has no structure-of-arrays
         assert!(parse(b"[${U\x01aI}#U\x01\x01\x02", &ub).is_err());
         // a schema whose records take no bytes
