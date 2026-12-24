@@ -23,6 +23,8 @@
 //! A `0xc1` before an array or map marker (a record with a template) is not
 //! read.
 
+use std::cell::Cell;
+
 use crate::bjdata::ReadOptions;
 use crate::dtype::{half_to_f32, DType};
 use crate::error::{Error, Result};
@@ -30,7 +32,7 @@ use crate::value::{last_wins, Key, Kind, NdArray, Order, Value};
 
 /// The element types the typed N-D array forms name, by their marker
 /// (0xca..0xd3).
-const TYPED: [DType; 10] = [
+pub(crate) const TYPED: [DType; 10] = [
     DType::Single, // 0xca
     DType::Double, // 0xcb
     DType::UInt8,  // 0xcc
@@ -55,17 +57,31 @@ fn le(q: &[u8]) -> u64 {
 }
 
 /// The reader: a byte slice, its position, the options and the depth.
-struct MpReader<'a> {
+pub(crate) struct MpReader<'a> {
     p: &'a [u8],
-    at: usize,
+    pub(crate) at: usize,
     o: &'a ReadOptions,
     depth: usize,
+    /// Set when an error is for want of bytes, which more input may mend.
+    pub(crate) cut: Cell<bool>,
 }
 
 impl MpReader<'_> {
+    /// A reader at the start of `p`, `depth` containers down.
+    pub(crate) fn new<'a>(p: &'a [u8], o: &'a ReadOptions, depth: usize) -> MpReader<'a> {
+        MpReader {
+            p,
+            at: 0,
+            o,
+            depth,
+            cut: Cell::new(false),
+        }
+    }
+
     /// `k` more bytes must lie at the position.
-    fn need(&self, k: u64) -> Result<()> {
+    pub(crate) fn need(&self, k: u64) -> Result<()> {
         if k > self.p.len() as u64 - self.at as u64 {
+            self.cut.set(true);
             return Err(Error::malformed(
                 "msgpack: unexpected end of data",
                 self.p.len(),
@@ -75,9 +91,15 @@ impl MpReader<'_> {
         Ok(())
     }
 
+    /// The byte at the position.
+    pub(crate) fn peek(&self) -> Result<u8> {
+        self.need(1)?;
+        Ok(self.p[self.at])
+    }
+
     /// `nb` big-endian bytes at the position, as a number.
     #[inline]
-    fn be(&mut self, nb: usize) -> Result<u64> {
+    pub(crate) fn be(&mut self, nb: usize) -> Result<u64> {
         self.need(nb as u64)?;
         let q = &self.p[self.at..self.at + nb];
         // one load of the word's width, not a shift per byte
@@ -120,7 +142,7 @@ impl MpReader<'_> {
 
     /// Whether `0xc1` and the given byte (the end of a container of unknown
     /// length) come at the position.
-    fn end_marker(&self, b: u8) -> Result<bool> {
+    pub(crate) fn end_marker(&self, b: u8) -> Result<bool> {
         self.need(2)?;
         Ok(self.p[self.at] == 0xC1 && self.p[self.at + 1] == b)
     }
@@ -162,9 +184,9 @@ impl MpReader<'_> {
         })
     }
 
-    /// A typed N-D array (`0xc1` and its type marker read): D, the dimensions,
-    /// the values.
-    fn typed_array(&mut self, t: DType) -> Result<Value> {
+    /// The dimensions of a typed N-D array (`0xc1` and its type marker read) and
+    /// the count of its values.
+    pub(crate) fn typed_dims(&mut self, t: DType) -> Result<(Vec<u64>, u64)> {
         let es = t.size() as u64;
         let at = self.at;
         let nd = self.be(1)?;
@@ -182,11 +204,19 @@ impl MpReader<'_> {
             count *= d;
         }
 
+        Ok((dims, count))
+    }
+
+    /// A typed N-D array (`0xc1` and its type marker read): D, the dimensions,
+    /// the values.
+    pub(crate) fn typed_array(&mut self, t: DType) -> Result<Value> {
+        let es = t.size() as u64;
+        let (dims, count) = self.typed_dims(t)?;
         self.need(count.saturating_mul(es))?;
         let q = &self.p[self.at..self.at + count as usize * es as usize];
         self.at += count as usize * es as usize;
 
-        if nd == 0 {
+        if dims.is_empty() {
             // no dimensions: one value, big-endian as it lies
             let mut u = 0u64;
 
@@ -246,7 +276,7 @@ impl MpReader<'_> {
     }
 
     /// A map key: text, or a number, boolean or nil as its text.
-    fn map_key(&mut self) -> Result<Key> {
+    pub(crate) fn map_key(&mut self) -> Result<Key> {
         let at = self.at;
         let kv = self.value()?;
 
@@ -333,7 +363,7 @@ impl MpReader<'_> {
     }
 
     /// One value, keeping the depth within the limit.
-    fn value(&mut self) -> Result<Value> {
+    pub(crate) fn value(&mut self) -> Result<Value> {
         self.need(1)?;
         self.depth += 1;
 
@@ -350,7 +380,7 @@ impl MpReader<'_> {
     }
 
     /// One value, its first byte already known to lie at the position.
-    fn value_inner(&mut self) -> Result<Value> {
+    pub(crate) fn value_inner(&mut self) -> Result<Value> {
         self.need(1)?;
         let c = self.p[self.at];
         self.at += 1;
@@ -919,12 +949,7 @@ impl MpWriter {
 /// [`Error::Malformed`](crate::error::Error) with the byte offset when the
 /// bytes are not a document.
 pub fn parse_at(p: &[u8], o: &ReadOptions) -> Result<(Value, usize)> {
-    let mut r = MpReader {
-        p,
-        at: 0,
-        o,
-        depth: 0,
-    };
+    let mut r = MpReader::new(p, o, 0);
     let v = r.value()?;
     Ok((v, r.at))
 }
@@ -937,12 +962,7 @@ pub fn parse_at(p: &[u8], o: &ReadOptions) -> Result<(Value, usize)> {
 /// [`Error::Malformed`](crate::error::Error) with the byte offset when the
 /// bytes are not documents.
 pub fn parse(p: &[u8], o: &ReadOptions) -> Result<Value> {
-    let mut r = MpReader {
-        p,
-        at: 0,
-        o,
-        depth: 0,
-    };
+    let mut r = MpReader::new(p, o, 0);
     let mut docs = Vec::new();
 
     while r.at < r.p.len() {

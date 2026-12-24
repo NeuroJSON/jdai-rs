@@ -9,6 +9,7 @@
 //! shared between records. The JData annotations (`_ArrayType_`,
 //! `_ArrayZipData_`, ...) are interpreted by the JData layer, not here.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use crate::dtype::{half_to_f32, DType};
@@ -93,7 +94,7 @@ fn dims_product(dims: &[u64]) -> Option<u64> {
 }
 
 /// Bytes per element of a marker, or 0 when the marker is not a number.
-fn fixed_size(m: u8) -> usize {
+pub(crate) fn fixed_size(m: u8) -> usize {
     match m {
         b'i' | b'U' | b'C' | b'B' => 1,
         b'I' | b'u' | b'h' => 2,
@@ -189,16 +190,59 @@ struct TextTable {
     text: usize,
 }
 
+/// How a container opens.
+pub(crate) enum Head {
+    /// numbers of one marker: the dimensions and their order
+    Fixed(u8, Vec<u64>, Order),
+    /// structure-of-arrays records, at their schema
+    Soa,
+    /// values: how many (None: up to the closing bracket), and the marker they
+    /// share, or 0 when each has its own
+    Items(Option<u64>, u8),
+}
+
+/// Structure-of-arrays records.
+pub(crate) struct Soa {
+    fs: Vec<Field>,
+    pub(crate) dims: Vec<u64>,
+    pub(crate) order: Order,
+    pub(crate) count: u64,
+    /// bytes per record
+    pub(crate) rec: usize,
+    /// `{$` (columns) rather than `[$` (interleaved)
+    pub(crate) columnar: bool,
+    /// the paths of the 'O' fields, whose tables follow the payload
+    pub(crate) slots: Vec<Vec<usize>>,
+    tables: Vec<TextTable>,
+}
+
+impl Soa {
+    /// Say where the fields are, the payload being at `base`.
+    pub(crate) fn place(&mut self, base: usize) {
+        Reader::place(
+            &mut self.fs,
+            base,
+            self.rec,
+            self.columnar,
+            self.count,
+            &mut 0,
+            &mut 0,
+        );
+    }
+}
+
 /// The reader: a byte slice, its position, and the options.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     p: &'a [u8],
-    at: usize,
+    pub(crate) at: usize,
     o: &'a ReadOptions,
     /// numbers are big-endian (UBJSON)
-    big: bool,
+    pub(crate) big: bool,
     /// multi-byte numbers need their bytes reversed
     swap: bool,
-    depth: usize,
+    pub(crate) depth: usize,
+    /// Set when an error is for want of bytes, which more input may mend.
+    pub(crate) cut: Cell<bool>,
     /// The JSON-Mmap table a scan records locators into (C++ `ReadOptions::mmap`);
     /// `None` reads without recording.
     table: Option<&'a mut MmapTable>,
@@ -207,7 +251,7 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    fn new<'a>(p: &'a [u8], at: usize, o: &'a ReadOptions) -> Reader<'a> {
+    pub(crate) fn new<'a>(p: &'a [u8], at: usize, o: &'a ReadOptions) -> Reader<'a> {
         Reader {
             p,
             at,
@@ -215,6 +259,7 @@ impl Reader<'_> {
             big: o.ubjson,
             swap: o.ubjson == cfg!(target_endian = "little"),
             depth: 0,
+            cut: Cell::new(false),
             table: None,
             path: String::new(),
         }
@@ -235,18 +280,25 @@ impl Reader<'_> {
     }
 
     /// C++ `bad`: the message carries the "bjdata: " prefix and the position.
-    fn bad(&self, what: &str) -> Error {
+    pub(crate) fn bad(&self, what: &str) -> Error {
         Error::malformed(format!("bjdata: {what}"), self.at)
     }
 
     /// C++ `throw Error("bjdata: unexpected end of data", n)`: the position is
     /// the end of the input, not where the read stopped.
     fn truncated(&self) -> Error {
+        self.cut.set(true);
         Error::malformed("bjdata: unexpected end of data", self.p.len())
     }
 
+    /// As [`bad`](Self::bad), for a count that the bytes at hand cannot hold.
+    fn short(&self, what: &str) -> Error {
+        self.cut.set(true);
+        self.bad(what)
+    }
+
     /// True when `k` bytes are left at the position.
-    fn need(&self, k: u64) -> Result<()> {
+    pub(crate) fn need(&self, k: u64) -> Result<()> {
         if k > (self.p.len() - self.at) as u64 {
             return Err(self.truncated());
         }
@@ -254,7 +306,7 @@ impl Reader<'_> {
         Ok(())
     }
 
-    fn peek(&self) -> Result<u8> {
+    pub(crate) fn peek(&self) -> Result<u8> {
         self.p.get(self.at).copied().ok_or_else(|| self.truncated())
     }
 
@@ -264,7 +316,7 @@ impl Reader<'_> {
         Ok(c)
     }
 
-    fn skip_noop(&mut self) {
+    pub(crate) fn skip_noop(&mut self) {
         while self.at < self.p.len() && self.p[self.at] == b'N' {
             self.at += 1;
         }
@@ -273,7 +325,7 @@ impl Reader<'_> {
     /// A no-op may take the place of a key, never of the value after one (the
     /// spec's No-Op); checked only when the value has a marker, so an untyped
     /// object.
-    fn value_after_key(&self) -> Result<()> {
+    pub(crate) fn value_after_key(&self) -> Result<()> {
         if self.at < self.p.len() && self.p[self.at] == b'N' {
             return Err(self.bad("a no-op between a key and its value"));
         }
@@ -283,7 +335,7 @@ impl Reader<'_> {
 
     /// An object member's key, with the no-ops before it skipped; `typed` is the
     /// object's value type, or 0 when it has none.
-    fn member_key(&mut self, typed: u8) -> Result<Key> {
+    pub(crate) fn member_key(&mut self, typed: u8) -> Result<Key> {
         self.skip_noop();
         // the key keeps its bytes: a BJData/UBJSON object key that holds bytes
         // which are not UTF-8 round-trips exactly, as C++'s std::string does
@@ -354,7 +406,7 @@ impl Reader<'_> {
     // ---- scalars ----
 
     /// A number of the fixed-size marker `m` at `q` (no bounds check).
-    fn number_at(&self, m: u8, q: usize) -> Value {
+    pub(crate) fn number_at(&self, m: u8, q: usize) -> Value {
         match m {
             b'i' => Value::integer(i64::from(self.p[q] as i8), DType::Int8),
             b'U' => Value::uinteger(u64::from(self.p[q]), DType::UInt8),
@@ -380,7 +432,7 @@ impl Reader<'_> {
     }
 
     /// A value whose marker `m` was just read.
-    fn value_of(&mut self, m: u8) -> Result<Value> {
+    pub(crate) fn value_of(&mut self, m: u8) -> Result<Value> {
         let fs = fixed_size(m);
 
         if fs != 0 {
@@ -407,13 +459,14 @@ impl Reader<'_> {
                 Ok(Value::extension(type_id, b))
             }
             _ => {
-                self.at -= 1;
+                // (a marker the container's items share is not just before)
+                self.at = self.at.saturating_sub(1);
                 Err(self.bad(&format!("an unknown marker 0x{m:02X}")))
             }
         }
     }
 
-    fn value(&mut self) -> Result<Value> {
+    pub(crate) fn value(&mut self) -> Result<Value> {
         self.skip_noop();
         self.depth += 1;
 
@@ -540,7 +593,7 @@ impl Reader<'_> {
 
         if counted {
             if k > (self.p.len() - self.at) as u64 {
-                return Err(self.bad("a dimension list longer than the data"));
+                return Err(self.short("a dimension list longer than the data"));
             }
 
             for _ in 0..k {
@@ -589,7 +642,7 @@ impl Reader<'_> {
         Ok((d, order))
     }
 
-    fn product(&self, dims: &[u64]) -> Result<u64> {
+    pub(crate) fn product(&self, dims: &[u64]) -> Result<u64> {
         dims_product(dims).ok_or_else(|| self.bad("array dimensions are too large"))
     }
 
@@ -597,7 +650,7 @@ impl Reader<'_> {
 
     /// A typed array of fixed-size elements: one N-D array (a 1-D char array
     /// becomes text).
-    fn typed_array(&mut self, t: u8, dims: Vec<u64>, order: Order) -> Result<Value> {
+    pub(crate) fn typed_array(&mut self, t: u8, dims: Vec<u64>, order: Order) -> Result<Value> {
         let dt = DType::from_marker(t as char)
             .filter(|d| *d != DType::Bool)
             .ok_or_else(|| self.bad(&format!("a typed array of '{}'", t as char)))?;
@@ -667,16 +720,15 @@ impl Reader<'_> {
         Ok(Value::nd(a))
     }
 
-    fn array(&mut self) -> Result<Value> {
-        let mut items = Vec::new();
-
+    /// The opening of an array, after its `[`.
+    pub(crate) fn array_head(&mut self) -> Result<Head> {
         if self.peek()? == b'$' {
             self.at += 1;
             let t = self.next()?;
 
             if t == b'{' && !self.big {
                 self.at -= 1;
-                return self.soa(false);
+                return Ok(Head::Soa);
             }
 
             if self.next()? != b'#' {
@@ -686,7 +738,7 @@ impl Reader<'_> {
             let (dims, order) = self.dims_after_hash()?;
 
             if fixed_size(t) != 0 {
-                return self.typed_array(t, dims, order);
+                return Ok(Head::Fixed(t, dims, order));
             }
 
             if !self.big {
@@ -696,31 +748,41 @@ impl Reader<'_> {
             // UBJSON: any type, each element without its marker
             let k = self.product(&dims)?;
 
-            if !matches!(t, b'Z' | b'T' | b'F' | b'N') && k > (self.p.len() - self.at) as u64 {
-                return Err(self.bad("a count larger than the data"));
-            }
-
             if k > 1 << 32 {
                 return Err(self.bad("a count of zero-length elements that is too large"));
             }
 
-            for _ in 0..k {
-                items.push(self.value_of(t)?);
-            }
-
-            return Ok(Value::list(items));
+            return Ok(Head::Items(Some(k), t));
         }
 
         if self.peek()? == b'#' {
             self.at += 1;
-            let k = self.count()?;
+            return Ok(Head::Items(Some(self.count()?), 0));
+        }
 
-            if k > (self.p.len() - self.at) as u64 {
-                return Err(self.bad("a count larger than the data"));
+        Ok(Head::Items(None, 0))
+    }
+
+    fn array(&mut self) -> Result<Value> {
+        let mut items = Vec::new();
+
+        let (count, t) = match self.array_head()? {
+            Head::Soa => return self.soa(false),
+            Head::Fixed(t, dims, order) => return self.typed_array(t, dims, order),
+            Head::Items(count, t) => (count, t),
+        };
+
+        if let Some(k) = count {
+            if !matches!(t, b'Z' | b'T' | b'F' | b'N') && k > (self.p.len() - self.at) as u64 {
+                return Err(self.short("a count larger than the data"));
             }
 
             for i in 0..k {
-                items.push(self.located(|b| mmap_item(b, i), 0)?);
+                items.push(if t != 0 {
+                    self.value_of(t)?
+                } else {
+                    self.located(|b| mmap_item(b, i), 0)?
+                });
             }
 
             return Ok(Value::list(items));
@@ -754,8 +816,8 @@ impl Reader<'_> {
         Ok(Value::list(items))
     }
 
-    fn object(&mut self) -> Result<Value> {
-        let mut m = Vec::new();
+    /// The opening of an object, after its `{`.
+    pub(crate) fn object_head(&mut self) -> Result<Head> {
         let mut t = 0u8;
 
         if self.peek()? == b'$' {
@@ -764,7 +826,7 @@ impl Reader<'_> {
 
             if t == b'{' && !self.big {
                 self.at -= 1;
-                return self.soa(true);
+                return Ok(Head::Soa);
             }
 
             if fixed_size(t) == 0 && !self.big {
@@ -778,10 +840,23 @@ impl Reader<'_> {
 
         if self.peek()? == b'#' {
             self.at += 1;
-            let k = self.count()?;
+            return Ok(Head::Items(Some(self.count()?), t));
+        }
 
+        Ok(Head::Items(None, 0))
+    }
+
+    fn object(&mut self) -> Result<Value> {
+        let mut m = Vec::new();
+
+        let (count, t) = match self.object_head()? {
+            Head::Items(count, t) => (count, t),
+            _ => return self.soa(true),
+        };
+
+        if let Some(k) = count {
             if k > (self.p.len() - self.at) as u64 {
-                return Err(self.bad("a count larger than the data"));
+                return Err(self.short("a count larger than the data"));
             }
 
             for _ in 0..k {
@@ -859,7 +934,7 @@ impl Reader<'_> {
             f.sub = self.schema()?;
 
             for s in &f.sub {
-                f.width += s.width;
+                f.width = f.width.saturating_add(s.width);
             }
         } else if m == b'[' {
             if self.peek()? == b'$' {
@@ -874,7 +949,7 @@ impl Reader<'_> {
                     let k = self.count()?;
 
                     if k > (self.p.len() - self.at) as u64 {
-                        return Err(self.bad("a dictionary larger than the data"));
+                        return Err(self.short("a dictionary larger than the data"));
                     }
 
                     f.kind = b'd';
@@ -902,7 +977,7 @@ impl Reader<'_> {
                 while self.peek()? != b']' {
                     let mut e = Field::new("");
                     self.type_spec(&mut e)?;
-                    f.width += e.width;
+                    f.width = f.width.saturating_add(e.width);
                     f.sub.push(e);
                 }
 
@@ -1368,10 +1443,10 @@ impl Reader<'_> {
         Value::list(level)
     }
 
-    /// Structure-of-arrays records: `columnar` is `{$` (columns) rather than `[$`
-    /// (interleaved).
-    fn soa(&mut self, columnar: bool) -> Result<Value> {
-        let mut fs = self.schema()?;
+    /// The schema and count of structure-of-arrays records: `columnar` is `{$`
+    /// (columns) rather than `[$` (interleaved).
+    pub(crate) fn soa_head(&mut self, columnar: bool) -> Result<Soa> {
+        let fs = self.schema()?;
 
         if self.next()? != b'#' {
             return Err(self.bad("a structure-of-arrays without a count"));
@@ -1379,7 +1454,7 @@ impl Reader<'_> {
 
         let (dims, order) = self.dims_after_hash()?;
         let count = self.product(&dims)?;
-        let rec: usize = fs.iter().map(|f| f.width).sum();
+        let rec = fs.iter().fold(0usize, |n, f| n.saturating_add(f.width));
 
         // a record of no bytes leaves the count unbounded by the data (the spec's
         // schema rule 8)
@@ -1387,61 +1462,111 @@ impl Reader<'_> {
             return Err(self.bad("a structure-of-arrays schema whose records take no bytes"));
         }
 
-        if count > (self.p.len() - self.at) as u64 / rec as u64 {
+        if rec as u64 > MAX_ELEMENTS {
+            return Err(self.bad("a structure-of-arrays record that is too large"));
+        }
+
+        let mut slots = Vec::new();
+        Reader::collect_offsets(&fs, &mut slots, &[]);
+        Ok(Soa {
+            fs,
+            dims,
+            order,
+            count,
+            rec,
+            columnar,
+            slots,
+            tables: Vec::new(),
+        })
+    }
+
+    /// Move past the records' payload.
+    fn soa_payload(&mut self, s: &Soa) -> Result<()> {
+        if s.count > (self.p.len() - self.at) as u64 / s.rec as u64 {
             return Err(self.truncated());
         }
 
+        self.at += s.count as usize * s.rec;
+        Ok(())
+    }
+
+    /// Move past one offset table of `count + 1` words of `w` bytes; the length
+    /// of the text after it.
+    fn soa_table(&mut self, count: u64, w: usize) -> Result<u64> {
+        if count + 1 > (self.p.len() - self.at) as u64 / w as u64 {
+            return Err(self.truncated());
+        }
+
+        self.at += (count as usize + 1) * w;
+        Ok(self.word(self.at - w, w))
+    }
+
+    /// Move past the records and the tables after them, reading none of it.
+    pub(crate) fn soa_skip(&mut self, s: &Soa) -> Result<()> {
+        self.soa_payload(s)?;
+
+        for slot in &s.slots {
+            let total = self.soa_table(s.count, field_at(&s.fs, slot).width)?;
+            self.need(total)?;
+            self.at += total as usize;
+        }
+
+        Ok(())
+    }
+
+    /// Read what follows the schema and count: the records can then be had with
+    /// [`soa_record`](Self::soa_record).
+    pub(crate) fn soa_body(&mut self, s: &mut Soa) -> Result<()> {
         let base = self.at;
-        self.at += count as usize * rec;
+        self.soa_payload(s)?;
+        let count = s.count;
 
         // offset tables and text buffers follow the payload, in field order
-        let mut slots = Vec::new();
-        Reader::collect_offsets(&fs, &mut slots, &[]);
-        let mut tables = Vec::with_capacity(slots.len());
-
-        for (s, slot) in slots.iter().enumerate() {
-            let f = field_at_mut(&mut fs, slot);
+        for (k, slot) in s.slots.iter().enumerate() {
+            let f = field_at_mut(&mut s.fs, slot);
             let w = f.width;
-            f.oslot = s;
-
-            if count + 1 > (self.p.len() - self.at) as u64 / w as u64 {
-                return Err(self.truncated());
-            }
-
+            f.oslot = k;
+            let at = self.at;
+            let total = self.soa_table(count, w)?;
             let mut off = vec![0u64; count as usize + 1];
 
             for (k, slot) in off.iter_mut().enumerate() {
-                *slot = self.word(self.at + k * w, w);
+                *slot = self.word(at + k * w, w);
             }
 
-            self.at += (count as usize + 1) * w;
-            let total = off[count as usize];
-
-            for k in 0..count as usize {
-                if off[k] > off[k + 1] {
-                    return Err(self.bad("a decreasing string offset"));
-                }
+            if off.windows(2).any(|o| o[0] > o[1]) {
+                return Err(self.bad("a decreasing string offset"));
             }
 
             self.need(total)?;
             let text = self.at;
             self.at += total as usize;
-            tables.push(TextTable { off, text });
+            s.tables.push(TextTable { off, text });
         }
 
-        let mut inrec = 0;
-        let mut colstart = 0;
-        Reader::place(
-            &mut fs,
-            base,
-            rec,
-            columnar,
-            count,
-            &mut inrec,
-            &mut colstart,
-        );
+        s.place(base);
+        Ok(())
+    }
+
+    /// Record `e`, as an object.
+    pub(crate) fn soa_record(&self, s: &Soa, e: u64) -> Result<Value> {
+        let mut m = Vec::with_capacity(s.fs.len());
+
+        for (k, f) in s.fs.iter().enumerate() {
+            let v = self.record_value(&s.fs, &[k], e, &s.tables, s.count)?;
+            m.push((f.name.clone(), v));
+        }
+
+        Ok(Value::map(m))
+    }
+
+    /// Structure-of-arrays records, from their schema on.
+    fn soa(&mut self, columnar: bool) -> Result<Value> {
+        let mut s = self.soa_head(columnar)?;
+        self.soa_body(&mut s)?;
 
         if self.o.soa_columns {
+            let (fs, dims, order, count) = (&s.fs, &s.dims, s.order, s.count);
             let mut m = Vec::new();
 
             if self.o.soa_marker {
@@ -1460,27 +1585,20 @@ impl Reader<'_> {
             }
 
             for (k, f) in fs.iter().enumerate() {
-                let v = self.field_column(&fs, &[k], count, &dims, order, &tables)?;
+                let v = self.field_column(fs, &[k], count, dims, order, &s.tables)?;
                 m.push((f.name.clone(), v));
             }
 
             return Ok(Value::map(m));
         }
 
-        let mut records = Vec::with_capacity(count as usize);
+        let mut records = Vec::with_capacity(s.count as usize);
 
-        for e in 0..count {
-            let mut m = Vec::with_capacity(fs.len());
-
-            for (k, f) in fs.iter().enumerate() {
-                let v = self.record_value(&fs, &[k], e, &tables, count)?;
-                m.push((f.name.clone(), v));
-            }
-
-            records.push(Value::map(m));
+        for e in 0..s.count {
+            records.push(self.soa_record(&s, e)?);
         }
 
-        Ok(Reader::nest(records, &dims, order))
+        Ok(Reader::nest(records, &s.dims, s.order))
     }
 }
 

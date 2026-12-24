@@ -42,6 +42,7 @@
 #![forbid(unsafe_code)]
 
 pub mod api;
+pub mod binary_events;
 pub mod bjdata;
 pub mod bjwrite;
 pub mod builder;

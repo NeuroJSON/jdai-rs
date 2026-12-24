@@ -40,8 +40,9 @@ pub enum Event {
     Leaf(Vec<Value>, Value),
     /// The end of a container that has members: the path of its last one.
     Close(Vec<Value>),
-    /// An object read whole, because of its first member's name (see
-    /// [`EventParser::whole`]), at its path.
+    /// An object read whole, at its path: because of its first member's name
+    /// (see [`EventParser::whole`]), or as a structure-of-arrays record (see
+    /// [`binary_events`](crate::binary_events)).
     Whole(Vec<Value>, Value),
 }
 
