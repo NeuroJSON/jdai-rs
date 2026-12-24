@@ -149,7 +149,7 @@ fn convert_here(
         }
         Kind::String => {
             if let Value::String(s) = v {
-                interned_str(s, py, cache)?.into_any().unbind()
+                interned_str(&s.shared(), py, cache)?.into_any().unbind()
             } else {
                 decode_surrogateescape(v.as_bytes().map_err(jdai_err)?, py)?
                     .into_any()

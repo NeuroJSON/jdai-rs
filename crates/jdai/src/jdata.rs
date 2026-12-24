@@ -2831,12 +2831,12 @@ fn byte_stream_member(name: &Key, x: &Value) -> bool {
 /// payload pointer equal, as C++ `Value::same`.
 fn kept(x: &Value, y: &Value) -> bool {
     match (x, y) {
-        (Value::String(a), Value::String(b)) => Arc::ptr_eq(a, b),
+        (Value::String(a), Value::String(b)) => a.same(b),
         (Value::Array(a), Value::Array(b)) => Arc::ptr_eq(a, b),
         (Value::Object(a), Value::Object(b)) => Arc::ptr_eq(a, b),
         (Value::Nd(a), Value::Nd(b)) => Arc::ptr_eq(a, b),
         (Value::Ext(a), Value::Ext(b)) => Arc::ptr_eq(a, b),
-        (Value::BigNum(a), Value::BigNum(b)) => Arc::ptr_eq(a, b),
+        (Value::BigNum(a), Value::BigNum(b)) => a.same(b),
         _ => false,
     }
 }

@@ -65,4 +65,4 @@ pub mod yaml_events;
 
 pub use dtype::DType;
 pub use error::{Error, Result};
-pub use value::{FromValue, Owner, ToValue, Value};
+pub use value::{FromValue, Owner, Str, ToValue, Value};

@@ -660,7 +660,10 @@ pub unsafe extern "C" fn jdai_get_string(v: *const jdai_value, len: *mut usize) 
             if !len.is_null() {
                 *len = s.len();
             }
-            Ok(c_string_of(s))
+            // nothing in this interface appends to a string
+            s.exact()
+                .map(c_string_of)
+                .ok_or_else(|| Error::bad("jdai_get_string: a string with room for more"))
         }
         None => Err(Error::bad("no value")),
     })

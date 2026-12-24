@@ -1238,6 +1238,135 @@ impl Recs {
     }
 }
 
+/// The bytes of a string value, shared: a clone holds the same allocation.
+///
+/// It reads as a `&[u8]`. [`Str::append`] adds to one nothing else holds in
+/// place, with room left for more, so building a string piece by piece takes
+/// linear time.
+#[derive(Clone)]
+pub struct Str(StrBuf);
+
+#[derive(Clone)]
+enum StrBuf {
+    /// Exactly the bytes, as every string starts.
+    Exact(Arc<[u8]>),
+    /// A string appended to, with room for more.
+    Grown(Arc<Vec<u8>>),
+}
+
+impl Str {
+    /// The string's bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        match &self.0 {
+            StrBuf::Exact(b) => b,
+            StrBuf::Grown(b) => b,
+        }
+    }
+
+    /// The allocation the bytes are in; None for a string with room for more
+    /// (see [`Str::append`]), which is in one of another type.
+    pub fn exact(&self) -> Option<&Arc<[u8]>> {
+        match &self.0 {
+            StrBuf::Exact(b) => Some(b),
+            StrBuf::Grown(_) => None,
+        }
+    }
+
+    /// The bytes as an allocation of exactly them: the string's own, or a copy
+    /// if it has room for more.
+    pub fn shared(&self) -> Arc<[u8]> {
+        match &self.0 {
+            StrBuf::Exact(b) => b.clone(),
+            StrBuf::Grown(b) => Arc::from(b.as_slice()),
+        }
+    }
+
+    /// Whether two strings are one allocation.
+    pub fn same(&self, o: &Str) -> bool {
+        match (&self.0, &o.0) {
+            (StrBuf::Exact(a), StrBuf::Exact(b)) => Arc::ptr_eq(a, b),
+            (StrBuf::Grown(a), StrBuf::Grown(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    /// Adds bytes at the end.
+    pub fn append(&mut self, more: &[u8]) {
+        /// A string shorter than this is copied, leaving no room.
+        const SMALL: usize = 256;
+        let len = self.len() + more.len();
+        let unshared = match &mut self.0 {
+            StrBuf::Grown(b) => match Arc::get_mut(b) {
+                Some(v) => return v.extend_from_slice(more),
+                None => false,
+            },
+            StrBuf::Exact(b) => Arc::get_mut(b).is_some(),
+        };
+        // one that is held elsewhere may be appended to only this once
+        let grow = unshared && len >= SMALL;
+        let mut buf = Vec::with_capacity(if grow { 2 * len } else { len });
+        buf.extend_from_slice(self);
+        buf.extend_from_slice(more);
+        self.0 = if grow {
+            StrBuf::Grown(Arc::new(buf))
+        } else {
+            StrBuf::Exact(buf.into())
+        };
+    }
+}
+
+impl Default for Str {
+    fn default() -> Str {
+        Str(StrBuf::Exact(Arc::default()))
+    }
+}
+
+impl std::ops::Deref for Str {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl AsRef<[u8]> for Str {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl From<&[u8]> for Str {
+    fn from(s: &[u8]) -> Str {
+        Str::from(Arc::from(s))
+    }
+}
+
+impl From<Vec<u8>> for Str {
+    fn from(s: Vec<u8>) -> Str {
+        Str::from(Arc::from(s))
+    }
+}
+
+impl From<Arc<[u8]>> for Str {
+    fn from(buf: Arc<[u8]>) -> Str {
+        Str(StrBuf::Exact(buf))
+    }
+}
+
+/// Equality on the bytes.
+impl PartialEq for Str {
+    fn eq(&self, o: &Str) -> bool {
+        self.as_bytes() == o.as_bytes()
+    }
+}
+
+impl Eq for Str {}
+
+impl std::fmt::Debug for Str {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_bytes().fmt(f)
+    }
+}
+
 /// A value of any of jdai's formats: null, boolean, number, string, list,
 /// object, N-D array, extension or big number.
 ///
@@ -1256,7 +1385,7 @@ pub enum Value {
     /// A string: the bytes as they were read. A JSON string that held bytes
     /// that are not UTF-8 keeps them (as C++'s `std::string` does), so a round
     /// trip is exact; [`Value::as_str`] reads it as text where it is UTF-8.
-    String(Arc<[u8]>),
+    String(Str),
     /// A list (its items, and whether it is a struct array's records)
     Array(Arc<Recs>),
     /// An object: members in insertion order. A member's name is a [`Key`], the
@@ -1268,7 +1397,7 @@ pub enum Value {
     Ext(Arc<Extension>),
     /// A number too large for a double, or a JData byte stream (`H`): kept as
     /// its raw bytes, which need not be UTF-8 (C++ keeps them in a `std::string`)
-    BigNum(Arc<[u8]>),
+    BigNum(Str),
 }
 
 impl Value {
@@ -1310,14 +1439,14 @@ impl Value {
 
     /// A string, from text.
     pub fn string(s: impl AsRef<str>) -> Value {
-        Value::String(Arc::from(s.as_ref().as_bytes()))
+        Value::String(Str::from(s.as_ref().as_bytes()))
     }
 
     /// A string, from its bytes as they were read — a JSON string that held
     /// bytes that are not UTF-8 keeps them, so a round trip is exact (as C++'s
     /// `std::string` does).
     pub fn string_bytes(s: impl AsRef<[u8]>) -> Value {
-        Value::String(Arc::from(s.as_ref()))
+        Value::String(Str::from(s.as_ref()))
     }
 
     /// A number of `dtype` with this double value.
@@ -1365,7 +1494,7 @@ impl Value {
 
     /// A number too large for a double, or a JData byte stream, as its bytes.
     pub fn bignum(text: impl AsRef<[u8]>) -> Value {
-        Value::BigNum(Arc::from(text.as_ref()))
+        Value::BigNum(Str::from(text.as_ref()))
     }
 
     /// What the value is, as C++ `kind()`.
@@ -1830,8 +1959,8 @@ impl Value {
         match self {
             Value::Bool(b) => *b = false,
             Value::Number(n) => *n = Number::int(0, n.dtype()),
-            Value::String(s) => *s = Arc::from(&b""[..]),
-            Value::BigNum(s) => *s = Arc::from(&b""[..]),
+            Value::String(s) => *s = Str::default(),
+            Value::BigNum(s) => *s = Str::default(),
             Value::Array(a) => Arc::make_mut(a).items.clear(),
             Value::Object(o) => Arc::make_mut(o).clear(),
             Value::Nd(a) => {
@@ -3050,6 +3179,7 @@ mod tests {
 
 #[cfg(test)]
 mod members_tests {
+    use super::Str;
     use super::{Key, Members, Value};
 
     #[test]
@@ -3101,5 +3231,39 @@ mod members_tests {
         let shared = v.clone();
         drop(v); // still shared: nothing freed
         drop(shared); // freed here, a million levels, without recursing
+    }
+
+    /// Appending to a string: in place while nothing else holds it, never seen
+    /// by a clone, the room left for more never read as part of the string.
+    #[test]
+    fn str_append() {
+        let mut s = Str::default();
+        let mut want = Vec::new();
+        let mut moved = 0;
+        for i in 0..10_000u32 {
+            let more = i.to_string();
+            let at = s.as_ptr();
+            s.append(more.as_bytes());
+            want.extend_from_slice(more.as_bytes());
+            moved += usize::from(at != s.as_ptr());
+        }
+        assert_eq!(s.as_bytes(), want);
+        assert!(moved < 300, "{moved} copies");
+        assert!(s.exact().is_none());
+        assert_eq!(s.shared()[..], want[..]);
+        assert_eq!(s, Str::from(want.clone()));
+
+        let old = s.clone();
+        s.append(b"x");
+        assert_eq!(old.as_bytes(), want);
+        assert_eq!(s.len(), want.len() + 1);
+        assert_eq!(s.last(), Some(&b'x'));
+        assert!(!s.same(&old) && old.same(&old.clone()));
+
+        // a value of it is written, compared and read as any other
+        let v = Value::String(old);
+        assert_eq!(v, Value::string_bytes(&want));
+        assert_eq!(v.as_bytes().unwrap(), want);
+        assert_eq!(std::mem::size_of::<Value>(), 24);
     }
 }
