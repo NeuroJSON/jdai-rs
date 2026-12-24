@@ -50,6 +50,7 @@ pub mod dtype;
 pub mod error;
 pub mod jdata;
 pub mod json;
+pub mod json_events;
 pub mod mmap;
 pub mod msgpack;
 pub mod ndops;

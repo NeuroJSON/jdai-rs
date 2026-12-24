@@ -26,7 +26,7 @@
 use crate::bjdata::ReadOptions;
 use crate::dtype::{half_to_f32, DType};
 use crate::error::{Error, Result};
-use crate::value::{Key, Kind, NdArray, Order, Value};
+use crate::value::{last_wins, Key, Kind, NdArray, Order, Value};
 
 /// The element types the typed N-D array forms name, by their marker
 /// (0xca..0xd3).
@@ -150,7 +150,16 @@ impl MpReader<'_> {
         }
 
         self.at += 2;
-        Ok(Value::map(m))
+        Ok(self.object_of(m))
+    }
+
+    /// The object of these members, repeated names as the options say.
+    fn object_of(&self, m: Vec<(Key, Value)>) -> Value {
+        Value::map(if self.o.last_duplicate {
+            last_wins(m)
+        } else {
+            m
+        })
     }
 
     /// A typed N-D array (`0xc1` and its type marker read): D, the dimensions,
@@ -287,7 +296,7 @@ impl MpReader<'_> {
             m.push((key, v));
         }
 
-        Ok(Value::map(m))
+        Ok(self.object_of(m))
     }
 
     /// `len` bytes of text. The bytes are kept as they are: a msgpack str that

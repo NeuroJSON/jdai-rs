@@ -15,7 +15,7 @@ use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::mmap::{self, MmapEntry, MmapTable};
 use crate::ryu;
-use crate::value::{Key, NdArray, Order, Value};
+use crate::value::{last_wins, Key, NdArray, Order, Value};
 use std::borrow::Cow;
 
 /// How JSON text is read.
@@ -49,6 +49,10 @@ pub struct JsonReadOptions {
     /// as a big number with jq 1.7's canonical text (see `decimal_spelling`).
     /// Only plain spellings are kept; exponent forms stay doubles.
     pub decimal_literals: bool,
+    /// Of members with the same name keep one, with the last one's value at
+    /// the first one's place, as jq, Python and JavaScript read them. Off by
+    /// default: every member is kept, as it was written.
+    pub last_duplicate: bool,
 }
 
 impl Default for JsonReadOptions {
@@ -62,6 +66,7 @@ impl Default for JsonReadOptions {
             integers: false,
             big_literals: false,
             decimal_literals: false,
+            last_duplicate: false,
         }
     }
 }
@@ -135,7 +140,7 @@ const POW10: [f64; 23] = [
 ];
 
 /// The reader: a byte slice, its position, and the options.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     s: &'a [u8],
     o: &'a JsonReadOptions,
     depth: usize,
@@ -147,6 +152,17 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    /// A reader of `s`, inside `depth` open containers.
+    pub(crate) fn new(s: &'a [u8], o: &'a JsonReadOptions, depth: usize) -> Reader<'a> {
+        Reader {
+            s,
+            o,
+            depth,
+            table: None,
+            path: String::new(),
+        }
+    }
+
     fn bad(&self, p: usize, what: &str) -> Error {
         Error::malformed(format!("json: {what}"), p)
     }
@@ -184,7 +200,7 @@ impl<'a> Reader<'a> {
     /// The end of the run of plain string bytes from `p`: the first quote,
     /// backslash or control character (or the end of the text). Eight bytes
     /// are tested at a time while none of them is one.
-    fn run_end(&self, mut q: usize) -> usize {
+    pub(crate) fn run_end(&self, mut q: usize) -> usize {
         const ONES: u64 = 0x0101_0101_0101_0101;
         const HIGH: u64 = 0x8080_8080_8080_8080;
         let s = self.s;
@@ -210,7 +226,7 @@ impl<'a> Reader<'a> {
         q
     }
 
-    fn text(&self, pos: &mut usize) -> Result<Cow<'a, [u8]>> {
+    pub(crate) fn text(&self, pos: &mut usize) -> Result<Cow<'a, [u8]>> {
         let s: &'a [u8] = self.s;
         let mut p = *pos + 1;
 
@@ -543,7 +559,7 @@ impl<'a> Reader<'a> {
 
     /// The value at `p` (white space skipped first), with `pos` left at the
     /// value's last byte plus one — the C++ `value`, which does not skip after.
-    fn value_at(&mut self, pos: &mut usize) -> Result<Value> {
+    pub(crate) fn value_at(&mut self, pos: &mut usize) -> Result<Value> {
         let mut p = self.skip(*pos);
 
         if p >= self.s.len() {
@@ -691,6 +707,9 @@ impl<'a> Reader<'a> {
 
             if p < self.s.len() && self.s[p] == b'}' {
                 *pos = p + 1;
+                if self.o.last_duplicate {
+                    members = last_wins(members);
+                }
                 return Ok(Value::map(members));
             }
 
@@ -1651,6 +1670,55 @@ mod tests {
                 "0.00001",
             ]
         );
+    }
+
+    #[test]
+    fn the_last_duplicate_can_win() {
+        let o = JsonReadOptions {
+            last_duplicate: true,
+            ..Default::default()
+        };
+        let read = |t: &str, o: &JsonReadOptions| {
+            let v = parse_bytes(t.as_bytes(), o).unwrap();
+            dump(&v, &JsonWriteOptions::default()).unwrap()
+        };
+        let t = r#"{"a":1,"b":{"c":2,"c":3},"a":4}"#;
+        assert_eq!(read(t, &o), r#"{"a":4,"b":{"c":3}}"#);
+        assert_eq!(read(t, &JsonReadOptions::default()), t);
+        // more members than are compared pairwise
+        let many = |last: &str| {
+            let m: Vec<String> = (0..40).map(|i| format!("\"k{i}\":{i}")).collect();
+            format!("{{{}{last}}}", m.join(","))
+        };
+        assert_eq!(read(&many(""), &o), many(""));
+        assert_eq!(
+            read(&many(",\"k0\":99"), &o),
+            many("").replace("\"k0\":0", "\"k0\":99")
+        );
+        // the binary formats
+        let v = parse_bytes(t.as_bytes(), &JsonReadOptions::default()).unwrap();
+        let ro = crate::bjdata::ReadOptions {
+            last_duplicate: true,
+            ..Default::default()
+        };
+        for (f, keep) in [
+            (crate::api::Format::Bjdata, false),
+            (crate::api::Format::MessagePack, false),
+            (crate::api::Format::Bjdata, true),
+        ] {
+            let so = crate::api::SaveOptions {
+                format: f,
+                ..Default::default()
+            };
+            let b = crate::api::save_bytes(&v, &so).unwrap();
+            let ro = if keep { Default::default() } else { ro.clone() };
+            let (w, _) = if f == crate::api::Format::Bjdata {
+                crate::bjdata::parse_at(&b, &ro).unwrap()
+            } else {
+                crate::msgpack::parse_at(&b, &ro).unwrap()
+            };
+            assert_eq!(w.as_object().unwrap().len(), if keep { 3 } else { 2 });
+        }
     }
 
     #[test]

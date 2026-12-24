@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::dtype::{half_to_f32, DType};
 use crate::error::{Error, Result};
 use crate::mmap::{mmap_item, mmap_member, MmapEntry, MmapTable};
-use crate::value::{Buffer, Key, NdArray, Order, Owner, Value};
+use crate::value::{last_wins, Buffer, Key, NdArray, Order, Owner, Value};
 
 /// The deepest nesting a document may have, as C++ `ReadOptions::max_depth`.
 pub const MAX_DEPTH: usize = 1024;
@@ -43,6 +43,12 @@ pub struct ReadOptions {
     /// `ReadOptions::input_owner`); with [`zero_copy`](Self::zero_copy) set,
     /// every typed array is a view of these bytes
     pub input_owner: Option<Arc<Owner>>,
+    /// of members with the same name keep one, with the last one's value at the
+    /// first one's place (as [`JsonReadOptions::last_duplicate`]); MessagePack
+    /// maps too
+    ///
+    /// [`JsonReadOptions::last_duplicate`]: crate::json::JsonReadOptions::last_duplicate
+    pub last_duplicate: bool,
 }
 
 impl Default for ReadOptions {
@@ -54,6 +60,7 @@ impl Default for ReadOptions {
             soa_marker: false,
             zero_copy: false,
             input_owner: None,
+            last_duplicate: false,
         }
     }
 }
@@ -794,7 +801,7 @@ impl Reader<'_> {
                 m.push((key, v));
             }
 
-            return Ok(Value::map(m));
+            return Ok(self.object_of(m));
         }
 
         loop {
@@ -813,7 +820,16 @@ impl Reader<'_> {
             m.push((key, v));
         }
 
-        Ok(Value::map(m))
+        Ok(self.object_of(m))
+    }
+
+    /// The object of these members, repeated names as the options say.
+    fn object_of(&self, m: Vec<(Key, Value)>) -> Value {
+        Value::map(if self.o.last_duplicate {
+            last_wins(m)
+        } else {
+            m
+        })
     }
 
     // ---- structure-of-arrays ----

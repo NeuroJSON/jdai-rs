@@ -2901,6 +2901,17 @@ pub fn decode(v: &Value, o: &DecodeOptions) -> Result<Value> {
     d.any(v, &mut changed)
 }
 
+/// Whether an object with a member of this name may be one [`decode`] turns
+/// into another value: an array (`_ArrayType_`, `_ArraySize_`, ...), a byte
+/// stream or an enumeration, in any of the spellings `jdata_field` takes.
+pub fn annotation_key(name: &[u8]) -> bool {
+    let n = name
+        .strip_prefix(b"x0x5F")
+        .or_else(|| name.strip_prefix(b"x"))
+        .unwrap_or(name);
+    n.starts_with(b"_Array") || matches!(n, b"_ByteStream_" | b"_EnumKey_" | b"_EnumValue_")
+}
+
 /// Whether `v` is a node [`decode_array`] would try (an object with
 /// `_ArrayType_` or `_ArraySize_` and `_ArrayData_` or `_ArrayZipData_`, or a
 /// lone `_ByteStream_`).

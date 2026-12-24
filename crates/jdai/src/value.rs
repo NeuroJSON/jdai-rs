@@ -1058,6 +1058,27 @@ impl Members {
     }
 }
 
+/// These members with one of each name: the first one's place, the last one's
+/// value.
+pub(crate) fn last_wins(m: Vec<(Key, Value)>) -> Vec<(Key, Value)> {
+    let unique = if m.len() <= Members::INDEX_FROM {
+        (1..m.len()).all(|i| m[..i].iter().all(|(k, _)| *k != m[i].0))
+    } else {
+        let mut seen = std::collections::HashSet::with_capacity(m.len());
+        m.iter().all(|(k, _)| seen.insert(k.as_bytes()))
+    };
+
+    if unique {
+        return m;
+    }
+
+    let mut out = Members::with_capacity(m.len());
+    for (k, v) in m {
+        out.insert(k, v);
+    }
+    out.into_vec()
+}
+
 impl Clone for Members {
     fn clone(&self) -> Members {
         Members {
