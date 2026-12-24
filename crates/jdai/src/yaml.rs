@@ -263,6 +263,44 @@ pub(crate) struct Props {
     pub(crate) tag: String,
 }
 
+/// The members of a mapping being read, each key once. A long list is indexed by
+/// hash, so that a new key is not compared with every earlier one.
+#[derive(Default)]
+struct Members {
+    list: Vec<(Key, Value)>,
+    /// where each key is; empty while they are few enough to look through
+    places: HashMap<Key, usize>,
+}
+
+impl Members {
+    fn find(&self, k: &Key) -> Option<usize> {
+        if self.places.is_empty() {
+            self.list.iter().position(|e| e.0 == *k)
+        } else {
+            self.places.get(k).copied()
+        }
+    }
+
+    /// Add a member whose key is not there yet.
+    fn push(&mut self, k: Key, v: Value) {
+        if !self.places.is_empty() {
+            self.places.insert(k.clone(), self.list.len());
+        } else if self.list.len() == 32 {
+            self.places = self.list.iter().map(|e| e.0.clone()).zip(0..).collect();
+            self.places.insert(k.clone(), 32);
+        }
+        self.list.push((k, v));
+    }
+
+    /// Set a member's value, in its place when the key is there.
+    fn set(&mut self, k: Key, v: Value) {
+        match self.find(&k) {
+            Some(i) => self.list[i].1 = v,
+            None => self.push(k, v),
+        }
+    }
+}
+
 /// An entry of a block mapping, as far as [`Parser::entry`] reads it.
 pub(crate) enum Entry {
     Value(String, Value),
@@ -845,10 +883,8 @@ impl Parser<'_> {
 
     /// A block mapping at indentation `ind`.
     fn mapping(&mut self, ind: i64, depth: usize) -> Result<Value> {
-        let mut m: Vec<(String, Value)> = Vec::new();
+        let mut m = Members::default();
         let mut merges: Vec<Value> = Vec::new();
-        // where each key is, once there are too many to look through
-        let mut places: HashMap<String, usize> = HashMap::new();
 
         while self.at_entry(ind)? {
             let (key, v) = match self.entry(ind, depth)? {
@@ -862,39 +898,21 @@ impl Parser<'_> {
                 continue;
             }
 
-            if m.len() == 32 && places.is_empty() {
-                places = m.iter().map(|e| e.0.clone()).zip(0..).collect();
-            }
-            let old = if places.is_empty() {
-                m.iter().position(|e| e.0 == key)
-            } else {
-                places.get(&key).copied()
-            };
-            if let Some(k) = old {
-                m[k].1 = v; // a repeated key: the last one wins
-                continue;
-            }
-            if !places.is_empty() {
-                places.insert(key.clone(), m.len());
-            }
-            m.push((key, v));
+            m.set(key.into(), v); // a repeated key: the last one wins
         }
 
         // the merged keys first, then the mapping's own (as PyYAML orders them);
         // an own key that was merged keeps the merged key's place
-        let mut merged = self.merged(&merges)?;
-        if merged.is_empty() {
-            return Ok(Value::map(m));
+        let mut merged = self.members(&merges)?;
+        if merged.list.is_empty() {
+            return Ok(Value::map(m.list));
         }
 
-        for (k, val) in m {
-            match merged.iter_mut().find(|e| e.0 == k) {
-                Some(e) => e.1 = val,
-                None => merged.push((k.into(), val)),
-            }
+        for (k, val) in m.list {
+            merged.set(k, val);
         }
 
-        Ok(Value::map(merged))
+        Ok(Value::map(merged.list))
     }
 
     /// Whether another entry of the block mapping at indentation `ind` follows.
@@ -987,7 +1005,11 @@ impl Parser<'_> {
 
     /// The members the values of `<<` keys give, each name's first.
     pub(crate) fn merged(&self, merges: &[Value]) -> Result<Vec<(Key, Value)>> {
-        let mut merged: Vec<(Key, Value)> = Vec::new();
+        Ok(self.members(merges)?.list)
+    }
+
+    fn members(&self, merges: &[Value]) -> Result<Members> {
+        let mut merged = Members::default();
         for mg in merges {
             let src = match mg {
                 Value::Array(a) => &a.items[..],
@@ -1001,8 +1023,8 @@ impl Parser<'_> {
                     ));
                 };
                 for (k, val) in sm.iter() {
-                    if !merged.iter().any(|(mk, _)| mk == k) {
-                        merged.push((k.clone(), val.clone()));
+                    if merged.find(k).is_none() {
+                        merged.push(k.clone(), val.clone());
                     }
                 }
             }
@@ -2696,6 +2718,29 @@ mod tests {
         // a few repetitions are fine
         let v = parse("a: &a [1, 2]\nb: *a\nc: *a\n", &JsonReadOptions::default()).unwrap();
         assert_eq!(v.at("c").unwrap().size(), 2);
+    }
+
+    #[test]
+    fn long_merges() {
+        // long enough to be indexed: repeated keys and merges, as in short ones
+        let n = 100_000;
+        let mut t = String::from("b: &b\n");
+        for k in 0..n {
+            t += &format!("  k{k}: {k}\n");
+        }
+        t += "  k7: seven\nd: &d\n  k9: no\n  extra: 0\n";
+        t += "c:\n  <<: [*b, *d]\n  k5: five\n  new: 1\n  k40: forty\n  new: 2\n";
+        let v = y(&t, false);
+        let b = v.get("b").unwrap().as_object().unwrap();
+        let c = v.get("c").unwrap().as_object().unwrap();
+        assert_eq!((b.len(), c.len()), (n, n + 2));
+        assert_eq!(b[7].1.as_str().unwrap(), "seven");
+        assert_eq!(b[5].1.as_i64().unwrap(), 5);
+        assert!(c[5].0 == "k5" && c[5].1.as_str().unwrap() == "five");
+        assert!(c[40].0 == "k40" && c[40].1.as_str().unwrap() == "forty");
+        assert_eq!(c[9].1.as_i64().unwrap(), 9); // the first merge wins
+        assert!(c[n].0 == "extra" && c[n + 1].0 == "new");
+        assert_eq!(c[n + 1].1.as_i64().unwrap(), 2);
     }
 
     #[test]
