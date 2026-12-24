@@ -207,47 +207,100 @@ fn put_utf8(o: &mut String, cp: u32) {
 
 /// One input line: where it starts, where its content starts and ends (before a
 /// comment and trailing blanks), its indentation and whether it is blank.
-struct Line {
-    start: usize,
-    b: usize,
-    e: usize,
-    ce: usize,
-    indent: i64,
-    blank: bool,
+#[derive(Clone)]
+pub(crate) struct Line {
+    pub(crate) start: usize,
+    pub(crate) b: usize,
+    pub(crate) e: usize,
+    pub(crate) ce: usize,
+    pub(crate) indent: i64,
+    pub(crate) blank: bool,
+}
+
+/// The nodes a value stands for, each shared one counted wherever it is.
+pub(crate) fn node_count(v: &Value) -> u64 {
+    fn size(v: &Value, seen: &mut HashMap<usize, u64>) -> u64 {
+        let key = match v {
+            Value::Array(a) => Arc::as_ptr(a) as *const () as usize,
+            Value::Object(o) => Arc::as_ptr(o) as *const () as usize,
+            _ => return 1,
+        };
+        if let Some(&n) = seen.get(&key) {
+            return n;
+        }
+        let n = crate::stack::guard(|| match v {
+            Value::Array(a) => a
+                .items
+                .iter()
+                .fold(1u64, |n, x| n.saturating_add(size(x, seen))),
+            Value::Object(o) => o
+                .iter()
+                .fold(1u64, |n, (_, x)| n.saturating_add(size(x, seen))),
+            _ => 1,
+        });
+        seen.insert(key, n);
+        n
+    }
+
+    // the whole tree is alive while it is counted, so no address is reused
+    size(v, &mut HashMap::new())
+}
+
+/// An error when a document's nodes are more than allowed.
+pub(crate) fn within(n: u64, limit: u64) -> Result<()> {
+    if n > limit {
+        return Err(Error::bad(format!(
+            "yaml: the aliases expand the document to {n} nodes, more than the {limit} allowed"
+        )));
+    }
+    Ok(())
 }
 
 /// Node properties: an anchor and a tag before a node.
 #[derive(Default, Clone)]
-struct Props {
-    anchor: String,
-    tag: String,
+pub(crate) struct Props {
+    pub(crate) anchor: String,
+    pub(crate) tag: String,
 }
 
-struct Parser<'a> {
-    s: &'a [u8],
+/// An entry of a block mapping, as far as [`Parser::entry`] reads it.
+pub(crate) enum Entry {
+    Value(String, Value),
+    /// the value is on the lines after the current one
+    Below(String),
+    /// the value is the node at the current line (after "? key" and ": ")
+    Node(String),
+}
+
+pub(crate) struct Parser<'a> {
+    pub(crate) s: &'a [u8],
     n: usize,
     o: &'a JsonReadOptions,
-    lines: Vec<Line>,
-    i: usize,
-    end: usize,
-    anchors: BTreeMap<String, Value>,
+    pub(crate) lines: Vec<Line>,
+    pub(crate) i: usize,
+    pub(crate) end: usize,
+    pub(crate) anchors: BTreeMap<String, Value>,
+    /// the lines of the text before `s`
+    pub(crate) before: usize,
+    /// what the anchors set since it was asked for stood for before
+    pub(crate) undo: Option<Vec<(String, Option<Value>)>>,
 }
 
 impl Parser<'_> {
-    fn bad(&self, line: usize, what: &str) -> Error {
+    pub(crate) fn bad(&self, line: usize, what: &str) -> Error {
         let at = if line < self.lines.len() {
             self.lines[line].b
         } else {
             self.n
         };
-        let mut no = 1usize;
+        let mut no = self.before + 1;
         for &b in self.s.iter().take(at.min(self.n)) {
             no += usize::from(b == b'\n');
         }
         Error::malformed(format!("yaml: line {no}: {what}"), at)
     }
 
-    fn skip_blanks(&self, a: usize, e: usize) -> usize {
+    pub(crate) fn skip_blanks(&self, a: usize, e: usize) -> usize {
         let mut a = a;
         while a < e && (self.s[a] == b' ' || self.s[a] == b'\t') {
             a += 1;
@@ -255,7 +308,7 @@ impl Parser<'_> {
         a
     }
 
-    fn is_marker(&self, k: usize, m: &[u8; 3]) -> bool {
+    pub(crate) fn is_marker(&self, k: usize, m: &[u8; 3]) -> bool {
         let l = &self.lines[k];
         !l.blank
             && l.indent == 0
@@ -275,36 +328,36 @@ impl Parser<'_> {
         while a < self.n {
             let nl = self.s[a..].iter().position(|&c| c == b'\n').map(|p| a + p);
             let end = nl.unwrap_or(self.n);
-            let mut l = Line {
-                start: a,
-                e: if end > a && self.s[end - 1] == b'\r' {
-                    end - 1
-                } else {
-                    end
-                },
-                b: a,
-                ce: 0,
-                indent: 0,
-                blank: false,
-            };
-            let mut b = a;
-            while b < l.e && self.s[b] == b' ' {
-                b += 1;
-            }
-            // a tab in the indentation counts as one column (YAML forbids it;
-            // jsonlab tolerates it)
-            while b < l.e && (self.s[b] == b' ' || self.s[b] == b'\t') {
-                b += 1;
-            }
-            l.b = b;
-            l.indent = (b - a) as i64;
-            l.ce = self.content_end(b, l.e);
-            l.blank = l.ce <= b;
+            let l = self.line(a, end);
             self.lines.push(l);
 
             let Some(nl) = nl else { break };
             a = nl + 1;
         }
+    }
+
+    /// The line of `s[a..end)`, `end` being its line break or the text's end.
+    pub(crate) fn line(&self, a: usize, end: usize) -> Line {
+        let mut l = Line {
+            start: a,
+            e: if end > a && self.s[end - 1] == b'\r' {
+                end - 1
+            } else {
+                end
+            },
+            b: a,
+            ce: 0,
+            indent: 0,
+            blank: false,
+        };
+        // a tab in the indentation counts as one column (YAML forbids it;
+        // jsonlab tolerates it)
+        let b = self.skip_blanks(a, l.e);
+        l.b = b;
+        l.indent = (b - a) as i64;
+        l.ce = self.content_end(b, l.e);
+        l.blank = l.ce <= b;
+        l
     }
 
     /// Where a line's content ends: before a comment (`#` after a blank, outside
@@ -350,14 +403,14 @@ impl Parser<'_> {
         k
     }
 
-    fn skip_blank_lines(&mut self) {
+    pub(crate) fn skip_blank_lines(&mut self) {
         while self.i < self.end && self.lines[self.i].blank {
             self.i += 1;
         }
     }
 
     /// `-` alone or `- ...` at the content's start.
-    fn seq_entry(&self, l: &Line) -> bool {
+    pub(crate) fn seq_entry(&self, l: &Line) -> bool {
         !l.blank
             && self.s[l.b] == b'-'
             && (l.b + 1 >= l.ce || self.s[l.b + 1] == b' ' || self.s[l.b + 1] == b'\t')
@@ -365,7 +418,7 @@ impl Parser<'_> {
 
     /// The `:` that ends a mapping key on line `l` (followed by a blank or the
     /// end, outside quotes and brackets), or `None`.
-    fn key_colon(&self, l: &Line) -> Option<usize> {
+    pub(crate) fn key_colon(&self, l: &Line) -> Option<usize> {
         let e = l.ce;
         let mut k = l.b;
         self.props(&mut k, e); // (the key's properties first: "&a key:", "!!str key:")
@@ -430,7 +483,7 @@ impl Parser<'_> {
     }
 
     /// `&anchor` and `!tag` at `a[..e)`, in either order; `a` moves past them.
-    fn props(&self, a: &mut usize, e: usize) -> Props {
+    pub(crate) fn props(&self, a: &mut usize, e: usize) -> Props {
         let mut p = Props::default();
         for _pass in 0..2 {
             if *a >= e || (self.s[*a] != b'&' && self.s[*a] != b'!') {
@@ -469,12 +522,12 @@ impl Parser<'_> {
 
     /// A tag that makes the node a string: `!!str` (its verbatim form), or the
     /// non-specific `!`.
-    fn strtag(t: &str) -> bool {
+    pub(crate) fn strtag(t: &str) -> bool {
         t == "!str" || t == "!" || t == "<tag:yaml.org,2002:str>"
     }
 
     /// `?` alone or `? ...` at `b` on line `l`: an explicit mapping key.
-    fn qkey(&self, l: &Line, b: usize) -> bool {
+    pub(crate) fn qkey(&self, l: &Line, b: usize) -> bool {
         !l.blank
             && b < l.ce
             && self.s[b] == b'?'
@@ -483,7 +536,7 @@ impl Parser<'_> {
 }
 
 impl Parser<'_> {
-    fn new<'a>(s: &'a [u8], o: &'a JsonReadOptions) -> Parser<'a> {
+    pub(crate) fn new<'a>(s: &'a [u8], o: &'a JsonReadOptions) -> Parser<'a> {
         Parser {
             s,
             n: s.len(),
@@ -492,6 +545,8 @@ impl Parser<'_> {
             i: 0,
             end: 0,
             anchors: BTreeMap::new(),
+            before: 0,
+            undo: None,
         }
     }
 
@@ -605,43 +660,16 @@ impl Parser<'_> {
     /// nested aliases ("billion laughs") stand for 10^9 nodes. The size is
     /// counted once per shared node, so the check itself stays linear.
     fn check_expansion(&self, v: &Value) -> Result<()> {
-        fn size(v: &Value, seen: &mut HashMap<usize, u64>) -> u64 {
-            let key = match v {
-                Value::Array(a) => Arc::as_ptr(a) as *const () as usize,
-                Value::Object(o) => Arc::as_ptr(o) as *const () as usize,
-                _ => return 1,
-            };
-            if let Some(&n) = seen.get(&key) {
-                return n;
-            }
-            let n = crate::stack::guard(|| match v {
-                Value::Array(a) => a
-                    .items
-                    .iter()
-                    .fold(1u64, |n, x| n.saturating_add(size(x, seen))),
-                Value::Object(o) => o
-                    .iter()
-                    .fold(1u64, |n, (_, x)| n.saturating_add(size(x, seen))),
-                _ => 1,
-            });
-            seen.insert(key, n);
-            n
-        }
-
-        // the whole tree is alive while it is counted, so no address is reused
         let limit = MAX_EXPANSION.max(16 * self.s.len() as u64);
-        let n = size(v, &mut HashMap::new());
-        if n > limit {
-            return Err(Error::bad(format!(
-                "yaml: the aliases expand the document to {n} nodes, more than the {limit} allowed"
-            )));
-        }
-        Ok(())
+        within(node_count(v), limit)
     }
 
     fn remember(&mut self, p: &Props, v: &Value) {
         if !p.anchor.is_empty() {
-            self.anchors.insert(p.anchor.clone(), v.clone());
+            let old = self.anchors.insert(p.anchor.clone(), v.clone());
+            if let Some(u) = &mut self.undo {
+                u.push((p.anchor.clone(), old));
+            }
         }
     }
 
@@ -724,7 +752,7 @@ impl Parser<'_> {
     /// The node at the current line, nested deeper than `parent` (a block mapping,
     /// a block sequence or an inline value); a missing node (the next line not
     /// deeper) is null.
-    fn block(&mut self, parent: i64, depth: usize) -> Result<Value> {
+    pub(crate) fn block(&mut self, parent: i64, depth: usize) -> Result<Value> {
         crate::stack::guard_deep(depth, || self.block_here(parent, depth))
     }
 
@@ -774,38 +802,15 @@ impl Parser<'_> {
     /// A block sequence at indentation `ind`.
     fn sequence(&mut self, ind: i64, depth: usize) -> Result<Value> {
         let mut items = Vec::new();
-        loop {
-            self.skip_blank_lines();
-            if self.i >= self.end
-                || self.lines[self.i].indent != ind
-                || !self.seq_entry(&self.lines[self.i])
-            {
-                if self.i < self.end && self.lines[self.i].indent > ind {
-                    return Err(self.bad(self.i, "unexpected indentation in a list"));
-                }
-                break;
-            }
-
-            let i = self.i;
-            let rest = self.skip_blanks(self.lines[i].b + 1, self.lines[i].ce);
-            if rest >= self.lines[i].ce {
-                self.i += 1; // "-" alone: the item on the next lines (or null)
-                let v = self.block(ind, depth + 1)?;
-                items.push(v);
-                continue;
-            }
-
-            // "- item": read the item as a node starting at its column
-            self.lines[i].b = rest;
-            self.lines[i].indent = (rest - self.lines[i].start) as i64;
-            let v = self.block(ind, depth + 1)?;
-            items.push(v);
+        while self.at_item(ind)? {
+            self.past_indicator();
+            items.push(self.block(ind, depth + 1)?);
         }
         self.pack(items)
     }
 
     /// A mapping key's text from `s[a..e)`.
-    fn key_text(&mut self, line: usize, a: usize, e: usize) -> Result<String> {
+    pub(crate) fn key_text(&mut self, line: usize, a: usize, e: usize) -> Result<String> {
         let mut e = e;
         while e > a && (self.s[e - 1] == b' ' || self.s[e - 1] == b'\t') {
             e -= 1;
@@ -842,146 +847,179 @@ impl Parser<'_> {
     fn mapping(&mut self, ind: i64, depth: usize) -> Result<Value> {
         let mut m: Vec<(String, Value)> = Vec::new();
         let mut merges: Vec<Value> = Vec::new();
+        // where each key is, once there are too many to look through
+        let mut places: HashMap<String, usize> = HashMap::new();
 
-        loop {
-            self.skip_blank_lines();
-            if self.i >= self.end || self.lines[self.i].indent != ind {
-                if self.i < self.end && self.lines[self.i].indent > ind {
-                    return Err(self.bad(self.i, "unexpected indentation in a mapping"));
-                }
-                break;
-            }
-
-            let i = self.i;
-            if self.seq_entry(&self.lines[i]) {
-                break; // a list after "key:" at the same indentation ends here
-            }
-
-            let key;
-            let v;
-
-            if self.qkey(&self.lines[i], self.lines[i].b) {
-                // "? key" (a node, on this line and deeper ones), then an optional
-                // ": value" line
-                let rest = self.skip_blanks(self.lines[i].b + 1, self.lines[i].ce);
-                let kv = if rest >= self.lines[i].ce {
-                    self.i += 1;
-                    self.block(ind, depth + 1)?
-                } else {
-                    self.lines[i].b = rest;
-                    self.lines[i].indent = (rest - self.lines[i].start) as i64;
-                    self.block(ind, depth + 1)?
-                };
-                key = self.scalar_key(&kv, self.i.saturating_sub(1))?;
-                self.skip_blank_lines();
-                let mut val = Value::Null;
-                if self.i < self.end {
-                    let c = self.i;
-                    if self.lines[c].indent == ind
-                        && !self.lines[c].blank
-                        && self.s[self.lines[c].b] == b':'
-                        && (self.lines[c].b + 1 >= self.lines[c].ce
-                            || self.s[self.lines[c].b + 1] == b' '
-                            || self.s[self.lines[c].b + 1] == b'\t')
-                    {
-                        let a = self.skip_blanks(self.lines[c].b + 1, self.lines[c].ce);
-                        if a >= self.lines[c].ce {
-                            val = self.value_below(ind, depth)?;
-                        } else {
-                            self.lines[c].b = a;
-                            self.lines[c].indent = (a - self.lines[c].start) as i64;
-                            val = self.block(ind, depth + 1)?;
-                        }
-                    }
-                }
-                v = val;
-            } else {
-                let colon = match self.key_colon(&self.lines[i]) {
-                    Some(c) => c,
-                    None => return Err(self.bad(self.i, "a mapping entry without \"key: \"")),
-                };
-                key = self.key_text(i, self.lines[i].b, colon)?;
-                let mut a = self.skip_blanks(colon + 1, self.lines[i].ce);
-                let p = self.props(&mut a, self.lines[i].ce);
-                if a >= self.lines[i].ce {
-                    let bv = self.value_below(ind, depth)?;
-                    self.remember(&p, &bv);
-                    v = bv;
-                } else {
-                    self.lines[i].b = a;
-                    v = self.inline_value(ind, &p)?;
-                }
-            }
+        while self.at_entry(ind)? {
+            let (key, v) = match self.entry(ind, depth)? {
+                Entry::Value(k, v) => (k, v),
+                Entry::Below(k) => (k, self.value_below(ind, depth)?),
+                Entry::Node(k) => (k, self.block(ind, depth + 1)?),
+            };
 
             if key == "<<" {
                 merges.push(v); // merged after the explicit keys (they win)
                 continue;
             }
 
-            let mut dup = false;
-            for entry in m.iter_mut() {
-                if entry.0 == key {
-                    entry.1 = v.clone(); // a repeated key: the last one wins
-                    dup = true;
-                    break;
-                }
+            if m.len() == 32 && places.is_empty() {
+                places = m.iter().map(|e| e.0.clone()).zip(0..).collect();
             }
-            if !dup {
-                m.push((key, v));
+            let old = if places.is_empty() {
+                m.iter().position(|e| e.0 == key)
+            } else {
+                places.get(&key).copied()
+            };
+            if let Some(k) = old {
+                m[k].1 = v; // a repeated key: the last one wins
+                continue;
             }
+            if !places.is_empty() {
+                places.insert(key.clone(), m.len());
+            }
+            m.push((key, v));
         }
 
         // the merged keys first, then the mapping's own (as PyYAML orders them);
         // an own key that was merged keeps the merged key's place
-        let mut merged: Vec<(Key, Value)> = Vec::new();
-        for mg in &merges {
-            let src: Vec<Value> = if let Value::Array(a) = mg {
-                a.items.clone()
-            } else {
-                vec![mg.clone()]
-            };
-            for sj in src {
-                if !sj.is_object() {
-                    return Err(self.bad(
-                        self.i.saturating_sub(1),
-                        "\"<<\" merges a mapping (or a list of them)",
-                    ));
-                }
-                let sm = sj.as_object()?.to_vec();
-                for (k, val) in sm {
-                    if !merged.iter().any(|(mk, _)| *mk == k) {
-                        merged.push((k, val));
-                    }
-                }
-            }
-        }
-
+        let mut merged = self.merged(&merges)?;
         if merged.is_empty() {
             return Ok(Value::map(m));
         }
 
         for (k, val) in m {
-            let mut have = false;
-            for entry in merged.iter_mut() {
-                if entry.0 == k {
-                    entry.1 = val.clone();
-                    have = true;
-                    break;
-                }
-            }
-            if !have {
-                merged.push((k.into(), val));
+            match merged.iter_mut().find(|e| e.0 == k) {
+                Some(e) => e.1 = val,
+                None => merged.push((k.into(), val)),
             }
         }
 
         Ok(Value::map(merged))
     }
 
+    /// Whether another entry of the block mapping at indentation `ind` follows.
+    pub(crate) fn at_entry(&mut self, ind: i64) -> Result<bool> {
+        self.skip_blank_lines();
+        if self.i >= self.end || self.lines[self.i].indent != ind {
+            if self.i < self.end && self.lines[self.i].indent > ind {
+                return Err(self.bad(self.i, "unexpected indentation in a mapping"));
+            }
+            return Ok(false);
+        }
+        // a list after "key:" at the same indentation ends the mapping
+        Ok(!self.seq_entry(&self.lines[self.i]))
+    }
+
+    /// Whether another item of the block sequence at indentation `ind` follows.
+    pub(crate) fn at_item(&mut self, ind: i64) -> Result<bool> {
+        self.skip_blank_lines();
+        if self.i >= self.end
+            || self.lines[self.i].indent != ind
+            || !self.seq_entry(&self.lines[self.i])
+        {
+            if self.i < self.end && self.lines[self.i].indent > ind {
+                return Err(self.bad(self.i, "unexpected indentation in a list"));
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Move past the `-`, `?` or `:` of the current line, to the node after it,
+    /// on this line or the next ones.
+    pub(crate) fn past_indicator(&mut self) {
+        let l = &self.lines[self.i];
+        let rest = self.skip_blanks(l.b + 1, l.ce);
+        if rest >= l.ce {
+            self.i += 1; // the node is on the next lines (or null)
+            return;
+        }
+        // read as a node starting at its column
+        let l = &mut self.lines[self.i];
+        l.b = rest;
+        l.indent = (rest - l.start) as i64;
+    }
+
+    /// The entry at the current line of the block mapping at indentation `ind`:
+    /// its key, and its value when it starts on the key's line or has an anchor.
+    pub(crate) fn entry(&mut self, ind: i64, depth: usize) -> Result<Entry> {
+        let i = self.i;
+
+        if self.qkey(&self.lines[i], self.lines[i].b) {
+            // "? key" (a node, on this line and deeper ones), then an optional
+            // ": value" line
+            self.past_indicator();
+            let kv = self.block(ind, depth + 1)?;
+            let key = self.scalar_key(&kv, self.i.saturating_sub(1))?;
+            self.skip_blank_lines();
+            if self.i < self.end {
+                let l = &self.lines[self.i];
+                if l.indent == ind && self.colon_at(l.b, l.ce).is_some() {
+                    if self.skip_blanks(l.b + 1, l.ce) >= l.ce {
+                        return Ok(Entry::Below(key));
+                    }
+                    self.past_indicator();
+                    return Ok(Entry::Node(key));
+                }
+            }
+            return Ok(Entry::Value(key, Value::Null));
+        }
+
+        let colon = match self.key_colon(&self.lines[i]) {
+            Some(c) => c,
+            None => return Err(self.bad(self.i, "a mapping entry without \"key: \"")),
+        };
+        let key = self.key_text(i, self.lines[i].b, colon)?;
+        let mut a = self.skip_blanks(colon + 1, self.lines[i].ce);
+        let p = self.props(&mut a, self.lines[i].ce);
+        if a < self.lines[i].ce {
+            self.lines[i].b = a;
+            let v = self.inline_value(ind, &p)?;
+            return Ok(Entry::Value(key, v));
+        }
+        if p.anchor.is_empty() {
+            return Ok(Entry::Below(key));
+        }
+        let v = self.value_below(ind, depth)?;
+        self.remember(&p, &v);
+        Ok(Entry::Value(key, v))
+    }
+
+    /// The members the values of `<<` keys give, each name's first.
+    pub(crate) fn merged(&self, merges: &[Value]) -> Result<Vec<(Key, Value)>> {
+        let mut merged: Vec<(Key, Value)> = Vec::new();
+        for mg in merges {
+            let src = match mg {
+                Value::Array(a) => &a.items[..],
+                _ => std::slice::from_ref(mg),
+            };
+            for sj in src {
+                let Value::Object(sm) = sj else {
+                    return Err(self.bad(
+                        self.i.saturating_sub(1),
+                        "\"<<\" merges a mapping (or a list of them)",
+                    ));
+                };
+                for (k, val) in sm.iter() {
+                    if !merged.iter().any(|(mk, _)| mk == k) {
+                        merged.push((k.clone(), val.clone()));
+                    }
+                }
+            }
+        }
+        Ok(merged)
+    }
+
     /// A mapping value on the lines after the current one ("key:" or ":" ends it):
     /// deeper, or a list at the key's indentation, which may follow a line of the
     /// value's properties alone.
-    fn value_below(&mut self, ind: i64, depth: usize) -> Result<Value> {
+    pub(crate) fn value_below(&mut self, ind: i64, depth: usize) -> Result<Value> {
         self.i += 1;
+        self.value_here(ind, depth)
+    }
+
+    /// As [`value_below`](Self::value_below), from the current line on.
+    pub(crate) fn value_here(&mut self, ind: i64, depth: usize) -> Result<Value> {
         self.skip_blank_lines();
 
         if self.i < self.end && self.lines[self.i].indent > ind {
@@ -1055,13 +1093,16 @@ impl Parser<'_> {
             self.i += 1;
 
             // the brackets may close on a later line
-            while !Self::balanced(&t) && self.i < self.end {
+            let mut open = Open::default();
+            open.brackets(t.as_bytes());
+            while !open.balanced() && self.i < self.end {
                 if !self.lines[self.i].blank {
                     let n = self.i;
                     t.push('\n');
                     t.push_str(&String::from_utf8_lossy(
                         &self.s[self.lines[n].b..self.lines[n].ce],
                     ));
+                    open.brackets(t.as_bytes());
                 }
                 self.i += 1;
             }
@@ -1083,7 +1124,8 @@ impl Parser<'_> {
 
             // a quoted string may continue on the next lines (quoted() folds the
             // line breaks)
-            while !Self::closed_quote(&t) && self.i < self.end {
+            let mut open = Open::default();
+            while !open.closed_quote(t.as_bytes()) && self.i < self.end {
                 let n = self.i;
                 t.push('\n');
                 t.push_str(&String::from_utf8_lossy(
@@ -1300,58 +1342,70 @@ impl Parser<'_> {
     }
 }
 
-impl Parser<'_> {
-    fn closed_quote(t: &str) -> bool {
-        let b = t.as_bytes();
+/// How far the end of a flow collection or a quoted string has been looked for
+/// in its text, which grows by a line at a time.
+#[derive(Default)]
+struct Open {
+    k: usize,
+    depth: i32,
+    q: u8,
+}
+
+impl Open {
+    /// Whether the quoted string `b` is closed.
+    fn closed_quote(&mut self, b: &[u8]) -> bool {
         let q = b[0];
-        let mut k = 1usize;
-        while k < b.len() {
+        self.k = self.k.max(1);
+        while self.k < b.len() {
+            let k = self.k;
             if q == b'"' && b[k] == b'\\' {
-                k += 1;
+                self.k += 1;
             } else if b[k] == q {
                 if q == b'\'' && k + 1 < b.len() && b[k + 1] == b'\'' {
-                    k += 1;
+                    self.k += 1;
                 } else {
                     return true;
                 }
             }
-            k += 1;
+            self.k += 1;
         }
         false
     }
 
-    /// Whether every bracket in a flow collection's text is closed (quotes
-    /// skipped).
-    fn balanced(t: &str) -> bool {
-        let b = t.as_bytes();
-        let mut depth = 0i32;
-        let mut q = 0u8;
-        let mut k = 0usize;
-        while k < b.len() {
+    /// Whether every bracket seen is closed.
+    fn balanced(&self) -> bool {
+        self.depth <= 0
+    }
+
+    /// Count the brackets of a flow collection's text `b` (quotes skipped).
+    fn brackets(&mut self, b: &[u8]) {
+        while self.k < b.len() {
+            let k = self.k;
             let c = b[k];
-            if q != 0 {
-                if q == b'"' && c == b'\\' {
-                    k += 1;
-                } else if c == q {
-                    q = 0;
+            if self.q != 0 {
+                if self.q == b'"' && c == b'\\' {
+                    self.k += 1;
+                } else if c == self.q {
+                    self.q = 0;
                 }
-                k += 1;
+                self.k += 1;
                 continue;
             }
             if (c == b'"' || c == b'\'')
                 && (k == 0 || matches!(b[k - 1], b' ' | b'\t' | b'\n' | b'[' | b'{' | b',' | b':'))
             {
-                q = c; // (an apostrophe inside a plain scalar opens nothing)
+                self.q = c; // (an apostrophe inside a plain scalar opens nothing)
             } else if c == b'[' || c == b'{' {
-                depth += 1;
+                self.depth += 1;
             } else if c == b']' || c == b'}' {
-                depth -= 1;
+                self.depth -= 1;
             }
-            k += 1;
+            self.k += 1;
         }
-        depth <= 0
     }
+}
 
+impl Parser<'_> {
     fn skip_ws(t: &str, mut k: usize) -> usize {
         let b = t.as_bytes();
         while k < b.len() && matches!(b[k], b' ' | b'\t' | b'\n' | b'\r') {

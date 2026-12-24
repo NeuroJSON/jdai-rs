@@ -12,7 +12,8 @@ use jdai::binary_events::BinaryParser;
 use jdai::bjdata::{self, ReadOptions};
 use jdai::json::JsonReadOptions;
 use jdai::json_events::{EventParser, Step};
-use jdai::{jdata, msgpack, Result};
+use jdai::yaml_events::YamlParser;
+use jdai::{jdata, msgpack, yaml, Result};
 use libfuzzer_sys::fuzz_target;
 
 /// Whether all of `data` is read, or None when it has too many events to tell.
@@ -42,6 +43,15 @@ fuzz_target!(|data: &[u8]| {
     };
     let by = usize::from(*by) + 1;
     let whole = (sel & 4 != 0).then_some(jdata::annotation_key as fn(&[u8]) -> bool);
+    if sel & 8 != 0 {
+        let o = JsonReadOptions::default();
+        let mut p = YamlParser::new(o.clone());
+        p.whole = whole;
+        if let Some(good) = drain(data, by, |b, at, eof| p.next(b, at, eof)) {
+            assert_eq!(good, yaml::parse_documents(data, &o).is_ok());
+        }
+        return;
+    }
     if sel & 3 == 3 {
         let mut p = EventParser::new(JsonReadOptions::default());
         p.whole = whole;

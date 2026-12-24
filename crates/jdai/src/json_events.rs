@@ -41,8 +41,9 @@ pub enum Event {
     /// The end of a container that has members: the path of its last one.
     Close(Vec<Value>),
     /// An object read whole, at its path: because of its first member's name
-    /// (see [`EventParser::whole`]), or as a structure-of-arrays record (see
-    /// [`binary_events`](crate::binary_events)).
+    /// (see [`EventParser::whole`]), as a structure-of-arrays record (see
+    /// [`binary_events`](crate::binary_events)), or as a YAML node (see
+    /// [`yaml_events`](crate::yaml_events)), which may be a list too.
     Whole(Vec<Value>, Value),
 }
 

@@ -635,7 +635,7 @@ impl BinaryParser {
     }
 }
 
-fn index(k: u64) -> Value {
+pub(crate) fn index(k: u64) -> Value {
     Value::number(DType::Double, k as f64)
 }
 
