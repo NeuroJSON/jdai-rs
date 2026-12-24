@@ -285,7 +285,13 @@ impl EventParser {
             let from = *at + self.seen;
             let end = match buf[from..].iter().position(|&c| delimiter(c)) {
                 Some(n) => from + n,
-                None if eof => buf.len(),
+                None if eof => {
+                    if !self.frames.is_empty() {
+                        // it may have been cut short: `3` of `35`
+                        return Err(bad(buf.len(), "the text ends inside a value"));
+                    }
+                    buf.len()
+                }
                 None => {
                     self.seen = buf.len() - *at;
                     return Ok(Some(Step::More));
@@ -486,7 +492,8 @@ mod tests {
     #[test]
     fn what_comes_before_an_error_is_read() {
         for (t, n, m) in [
-            ("[1,[2,3", 3, "the text ends inside a value"),
+            ("[1,[2,3", 2, "the text ends inside a value"),
+            ("[1,[2,3 ", 3, "the text ends inside a value"),
             ("[1,2 x]", 2, "',' or ']' was expected"),
             ("[1,2}", 2, "',' or ']' was expected"),
             (r#"{"a":1]"#, 1, "',' or '}' was expected"),
