@@ -335,6 +335,11 @@ impl<'a> Reader<'a> {
             if let Value::Number(n) = &v {
                 if n.dtype() == DType::Double {
                     let text = &self.s[start..*pos];
+                    match spelling_differs(text) {
+                        Some(false) => return Ok(v),
+                        Some(true) => return Ok(Value::bignum(text)),
+                        None => {}
+                    }
                     if let Some(t) = decimal_spelling(text) {
                         // below 1e-4, C's %g (and jq) write an exponent where
                         // Rust writes plain digits: keep those spellings too
@@ -834,6 +839,35 @@ fn numeric_array(items: &[Value], dims: &[u64]) -> Result<Value> {
     }
 
     Ok(Value::nd(a))
+}
+
+/// Whether a double prints otherwise than this literal, `-` and digits with a
+/// fraction, when the count of its digits tells: up to 15 significant digits
+/// come back from a double as they were, more than 17 never do, and a double
+/// prints no `0` at the end of a fraction. None when it takes a closer look
+/// (16 or 17 digits, an exponent, below 1e-4).
+fn spelling_differs(text: &[u8]) -> Option<bool> {
+    let t = text.strip_prefix(b"-").unwrap_or(text);
+    let dot = t.iter().position(|c| !c.is_ascii_digit())?;
+    let frac = t[dot..].strip_prefix(b".")?;
+    let &last = frac.last()?;
+
+    if t.starts_with(b"0.0000") || !frac.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    if last == b'0' {
+        return Some(true);
+    }
+    let digits = if t[..dot] == *b"0" {
+        frac.len() - frac.iter().take_while(|&&c| c == b'0').count()
+    } else {
+        dot + frac.len()
+    };
+    match digits {
+        0..=15 => Some(false),
+        16 | 17 => None,
+        _ => Some(true),
+    }
 }
 
 /// The canonical text of a decimal literal with a fraction or an exponent,
@@ -1638,6 +1672,38 @@ mod tests {
         ] {
             assert_eq!(decimal_spelling(t.as_bytes()).as_deref(), want, "{t}");
         }
+
+        // the count of the digits tells the same as the text a double prints
+        let mut seed = 1u64;
+        let mut told = 0;
+        for i in 0..200_000 {
+            let mut next = |n: u64| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 33) % n
+            };
+            let neg = if next(4) == 0 { "-" } else { "" };
+            let int = match next(3) {
+                0 => "0".to_string(),
+                1 => (1 + next(999)).to_string(),
+                _ => (1 + next(1 << 31) * next(100_000)).to_string(),
+            };
+            let mut frac = "0".repeat(next(4) as usize * (i % 2));
+            for _ in 0..=next(18) {
+                frac.push(char::from(b'0' + next(10) as u8));
+            }
+            let t = format!("{neg}{int}.{frac}");
+            let Some(differs) = spelling_differs(t.as_bytes()) else {
+                continue;
+            };
+            told += 1;
+            let canon = decimal_spelling(t.as_bytes()).unwrap();
+            let shown = format!("{}", t.parse::<f64>().unwrap());
+            assert_eq!(canon, t);
+            assert_eq!(differs, canon != shown, "{t} {shown}");
+        }
+        assert!(told > 100_000, "{told}");
 
         let o = JsonReadOptions {
             decimal_literals: true,
