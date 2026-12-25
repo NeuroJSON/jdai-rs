@@ -1032,6 +1032,10 @@ struct Matcher<'a> {
     head: Vec<u32>,
     prev: Vec<u32>,
     next_insert: usize,
+    /// The search now: `pr`'s, or less where matches gain little. (Whether
+    /// there are chains, and what goes into them, is up to `pr.depth`.)
+    depth: i32,
+    lazy: i32,
 }
 
 impl<'a> Matcher<'a> {
@@ -1049,6 +1053,8 @@ impl<'a> Matcher<'a> {
             head,
             prev,
             next_insert: 0,
+            depth: pr.depth,
+            lazy: pr.lazy,
         }
     }
 
@@ -1142,7 +1148,7 @@ impl<'a> Matcher<'a> {
         // same value insert_upto would compute again)
         let h = ((cur.wrapping_mul(2654435761)) >> self.hshift) as usize;
         let nice = self.pr.nice as usize;
-        let depth = self.pr.depth;
+        let depth = self.depth;
 
         if best < nice && best < maxlen {
             // else nothing can be longer
@@ -1185,7 +1191,7 @@ impl<'a> Matcher<'a> {
         // insert i (insert_upto(i + 1)), with the hash already in hand
         let limit = if self.n >= 4 { self.n - 3 } else { 0 };
         if self.next_insert == i && i < limit {
-            if depth != 1 {
+            if self.pr.depth != 1 {
                 self.prev[i & self.wmask as usize] = self.head[h];
             }
             self.head[h] = i as u32 + 1;
@@ -1224,7 +1230,7 @@ fn parse_block(m: &mut Matcher, bs: usize, be: usize, rep0_in: u32) -> (Vec<Seq>
         }
 
         let mut step = 0;
-        while step < m.pr.lazy && i + 1 < stop && len < m.pr.nice as usize {
+        while step < m.lazy && i + 1 < stop && len < m.pr.nice as usize {
             let (len2, off2) = m.find(i + 1, be, rep0);
             // a longer match one byte later pays for the extra literal and a
             // costlier offset
@@ -1342,6 +1348,17 @@ fn compress_frame(out: &mut Vec<u8>, src: &[u8], level: i32) {
             if size >= 16 {
                 let (seqs, lit) = parse_block(&mut m, bs, be, rep[0]);
                 encode_block(&mut body, &lit, &seqs, &mut rep);
+
+                if level == 2 || level == 3 {
+                    // short matches that hardly pay (a byte plane of noisy
+                    // doubles) are the slowest data there is: after such a
+                    // block, only the newest candidate is tried, until a block
+                    // compresses better. Higher levels search on, as they are
+                    // asked to
+                    let poor = body.len() > size / 20 * 13;
+                    m.depth = if poor { 1 } else { pr.depth };
+                    m.lazy = if poor { 0 } else { pr.lazy };
+                }
             }
 
             if size >= 16 && body.len() < size {

@@ -166,6 +166,40 @@ fn zlib_gzip_match_cpp_goldens() {
     }
 }
 
+/// Blocks whose short matches hardly pay (searched less after the first one, at
+/// levels 2 and 3) between blocks that compress well: the sizes and FNV-1a
+/// hashes of the C++ streams.
+#[test]
+fn zstd_poor_blocks_match_cpp() {
+    let mut s = 12345u32;
+    let x: Vec<u8> = (0..3usize << 20)
+        .map(|k| {
+            s = s.wrapping_mul(1103515245).wrapping_add(12345);
+            match (k >> 18) % 3 {
+                0 => ((s >> 16) & 63) as u8,
+                1 => (k >> 6) as u8,
+                _ if k % 7 < 5 => ((k >> 9) * 37 + k % 7) as u8,
+                _ => (s >> 16) as u8,
+            }
+        })
+        .collect();
+
+    for (level, size, hash) in [
+        (1, 1836365, 0xc4c0_5cb4_fc13_aa0f),
+        (2, 1188741, 0xcf9e_188a_ab88_a411),
+        (3, 1241984, 0xc70a_f1ea_b118_dedc),
+        (4, 1276053, 0xa1da_5259_805c_2da1),
+        (5, 1277197, 0x262c_5159_89d8_3e78),
+    ] {
+        let z = jdai_codecs::zstd_compress(&x, level);
+        let fnv = z.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+        });
+        assert_eq!((z.len(), fnv), (size, hash), "level {level}");
+        assert!(jdai_codecs::zstd_decompress(&z, 0).unwrap() == x);
+    }
+}
+
 #[test]
 fn zstd_matches_cpp_goldens() {
     let dir = match xval_dir() {
