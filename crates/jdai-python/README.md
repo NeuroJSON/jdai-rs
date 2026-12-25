@@ -239,7 +239,7 @@ jdai.dumps(obj, format="bjdata", ...)                  # the same options; retur
 | `level` | `int` | the codec's level (0: its default) |
 | `compress_min` | `int` (default 300) | compress only arrays of more elements than this (0: all) |
 | `shuffle` | `True` or `-1`, `N`, `False` or `0` | byte-shuffle before compressing: by the element size, by `N` bytes, or not |
-| `chunks` | `None`, `"auto"`, an `int`, a shape, or a dict | compress in chunks (see [N-D tiles](#n-d-tiles-chunks)) |
+| `chunks` | `None`, `"auto"`, `False`, an `int`, a shape, or a dict | compress in chunks (see [N-D tiles](#n-d-tiles-chunks)) |
 | `annotate` | `True` / `False` | write every array as a JData annotation, also in BJData |
 | `indent` | `None`, an `int` or a `str` | JSON: compact on one line, or indented (`indent=0`: new lines without indentation, as `json.dumps`) |
 | `float_digits` | `int` | JSON: 0 writes the shortest text that reads back exactly; `N` uses `%.Ng` |
@@ -291,7 +291,8 @@ is compressed in pieces (`_ArrayChunks_`) that are decoded on several threads, a
 
 | `chunks=` | tiles |
 |---|---|
-| `None` (default) | one payload per array |
+| `None` (default) | with `shuffle`, arrays of 1 MiB or more in blocks of 256 KiB (512 KiB for complex arrays), for zstd (up to level 9), lz4, lz4hc, zlib and gzip in binary formats: faster to save and load, a few percent larger; other arrays in one payload |
+| `False` | one payload per array, for the smallest files |
 | `"auto"` | for arrays of 2 or more dimensions and at least 2 MiB, N-D tiles of about 256 KiB (arrays up to 64 MiB) or 1 MiB (larger ones); one payload for the rest |
 | an `int`, e.g. `65536` | 1-D chunks of this many elements |
 | a shape, e.g. `[32, 32, 32]` | N-D tiles of this shape (smaller at the edges) |
@@ -458,6 +459,8 @@ raise `ValueError`, values that cannot be stored `TypeError`, and absent members
 | **The default we recommend:** numeric arrays, where a small file and fast reads both matter | `.pmat`, `compression="zstd"`, `shuffle=True`, `chunks="auto"` |
 | Files that jsonlab without the ZMat toolbox, or Python's standard library, must read | `compression="zlib"` (with `shuffle` and `chunks` as above) |
 | The fastest saves and loads, size second | `compression="lz4"`, `shuffle=True` |
+| Whole arrays, never read in part | `compression="zstd"`, `shuffle=True`: arrays of 1 MiB or more are stored in blocks of 256 KiB, saved and loaded on all threads |
+| The smallest files (archives) | `compression="zstd"`, `shuffle=True`, `chunks=False`: one payload per array, a few percent smaller |
 | The fastest reads of large arrays from a local disk or RAM | no compression, `.pmat`, `align=64`, `load(..., view=True)` |
 | Slices, lines or blocks of big arrays, updated in place | `chunks={"shape": "auto", "index": True, "slack": 16}`, then `load_region` / `update_region` |
 | Label volumes (segmentations, atlases, masks) | `compression="slabelac"`, `chunks="auto"` |

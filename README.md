@@ -475,13 +475,15 @@ How an array is stored decides what reading it costs. A compressed array is alwa
 compressed as a single payload is decoded whole, even to read one slice; one stored in N-D tiles
 is decoded only where a read meets it. The options are named as in Python; in Rust they are
 fields of `SaveOptions::jdata` (`compression`, `level`, `shuffle`, `chunks`/`chunk_auto`,
-`compress_min`).
+`block_bytes`, `compress_min`).
 
 | the data, the need | options |
 |---|---|
 | **The recommended default:** numeric arrays, small files and fast reads | `.pmat`, `compression="zstd"`, `shuffle=True`, `chunks="auto"` |
 | Files every reader can open (jsonlab without toolboxes, Python's standard library) | `compression="zlib"`, with `shuffle` and `chunks` as above |
 | The fastest saves and loads, size second | `compression="lz4"`, `shuffle=True` |
+| Whole arrays, never read in part | `compression="zstd"`, `shuffle=True`: arrays of 1 MiB or more are stored in blocks of 256 KiB, saved and loaded on all threads |
+| The smallest files (archives) | `compression="zstd"`, `shuffle=True`, `chunks=False`: one payload per array, a few percent smaller |
 | The fastest reads of large arrays from a local disk | no compression, `.pmat`, `load(..., view=True)` |
 | Slices or blocks of big arrays, updated in place | `chunks={"shape": "auto", "index": True, "slack": 16}`, then `load_region` / `update_region` |
 | Label volumes (segmentations, atlases, masks) | `compression="slabelac"`, `chunks="auto"` (about a third of zlib's size) |
@@ -490,8 +492,8 @@ fields of `SaveOptions::jdata` (`compression`, `level`, `shuffle`, `chunks`/`chu
 | Text that people read or edit | `.json`/`.jmat` with the same options |
 
 The C++ jdai's [README](https://github.com/NeuroJSON/jdai#performance) explains these choices
-and compares the formats with HDF5, Arrow, Parquet and Blosc2; jdai-rs writes the same files at
-the same speed.
+and compares the formats with HDF5, Arrow, Parquet and Blosc2; jdai-rs writes the same
+files. It loads large shuffled arrays about as fast; saving large arrays of doubles still takes longer.
 
 ## Compatibility with the C++ jdai
 
@@ -499,7 +501,7 @@ jdai-rs is a port, not a new format: the C++ jdai is the reference for every str
 behaviour, and the two are checked against each other.
 
 - **Files:** for every format, codec, shuffle and tile setting, jdai-rs writes the same bytes
-  as the C++ jdai, and reads every file the C++ library writes. The test suite compares against
+  as the C++ jdai (0.2.3; earlier versions stored large shuffled arrays in one payload), and reads every file the C++ library writes. The test suite compares against
   reference outputs of the C++ library in both directions. (One exception: `lzip`, and possibly
   `lzma`, at levels 1 to 4, where the two encoders' fast parsers differ; the files still read
   back the same in both libraries.)

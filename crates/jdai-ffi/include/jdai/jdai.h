@@ -90,7 +90,8 @@ typedef struct {
     const char* compression;                /**< NULL or "" (none), "zlib", "gzip", "lz4", "lz4hc", "lzma", "lzip", "xz", "zstd" */
     int level;                              /**< compression level (0: the method's default) */
     uint64_t compress_min;                  /**< compress arrays of more elements than this (300) */
-    int shuffle;                            /**< byte-shuffle compressed payloads: 0, -1 (element size), N */
+    int shuffle;                            /**< byte-shuffle compressed payloads: 0, -1 (element size), N;
+                                             *   arrays of 1 MiB or more are then stored in blocks */
     int compact;                            /**< BJData/MessagePack: whole numbers in the smallest integer type */
     int keep_order;                         /**< keep column-major arrays as they are (default 1) */
     int soa;                                /**< BJData records: 0 none, 1 columnar (default), 2 interleaved */

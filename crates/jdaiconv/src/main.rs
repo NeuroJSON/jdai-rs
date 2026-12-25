@@ -32,7 +32,8 @@ fn usage(w: &mut dyn Write) {
          \x20                         arrays: labelac, slabelac (faster to decode; experimental)\n\
          \x20 -l, --level N          compression level (default: the method's)\n\
          \x20 -m, --min N            compress arrays of more than N elements (default 300)\n\
-         \x20 -s, --shuffle          byte-shuffle compressed payloads (smaller files for numbers)\n\
+         \x20 -s, --shuffle          byte-shuffle compressed payloads (smaller files for numbers);\n\
+         \x20                        arrays of 1 MiB or more are then stored in blocks of 256 KiB\n\
          \x20     --chunks SHAPE     compress arrays in chunks: N-D tiles (64,64,64), 1-D chunks (N), or\n\
          \x20                         auto (tiles of about 256 KiB-1 MiB for arrays of 2 MiB or more)\n\
          \x20     --chunk-index      BJData: give chunked arrays an _ArrayChunkIndex_ (the byte offsets\n\
