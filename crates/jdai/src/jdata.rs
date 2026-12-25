@@ -1071,38 +1071,81 @@ impl<'a, 'b> Decoder<'a, 'b> {
         let fill = jdata_field(a, "_ArrayFillValue_");
         let ntiles = g.ntiles;
 
-        // each tile is decoded on its own thread into its own buffer, then the
-        // tiles are scattered into the result in order (the C++ writes disjoint
-        // tile ranges straight into the result; this crate is `forbid(unsafe_code)`,
-        // so the scatter runs here instead — the tiles' ranges may overlap)
-        let sizes: Vec<usize> = (0..ntiles as u64)
-            .map(|c| g.tile_numel(c) as usize * es * g.planes)
-            .collect();
-        let mut tiles: Vec<Arc<Mutex<Vec<u8>>>> = Vec::with_capacity(sizes.len());
-        for &sz in &sizes {
-            tiles.push(Arc::new(Mutex::new(try_zeroed_vec(sz)?)));
-        }
+        let tile_bytes = |c: usize| g.tile_numel(c as u64) as usize * es;
         let failed = AtomicBool::new(false);
 
-        on_threads(ntiles, total, |c| {
-            if failed.load(Ordering::Relaxed) {
-                return;
+        if ntiles > 0 && g.contiguous(0) {
+            // each tile is one range of each plane, and they follow one another:
+            // the result is cut into those ranges, and each tile decoded on its
+            // own thread, in place (or, two planes, through a buffer)
+            let mut parts: Vec<Vec<&mut [u8]>> = (0..ntiles).map(|_| Vec::new()).collect();
+            let mut rest = &mut dst[..total];
+
+            for _ in 0..g.planes {
+                for (c, part) in parts.iter_mut().enumerate() {
+                    let (one, more) = rest.split_at_mut(tile_bytes(c));
+                    part.push(one);
+                    rest = more;
+                }
             }
 
-            let mut tile = tiles[c].lock().unwrap();
-            let r = tile_into(
-                &items[c], method, shuffle, &mut tile, es, dt, g.planes, fill,
-            );
+            let parts: Vec<Mutex<Vec<&mut [u8]>>> = parts.into_iter().map(Mutex::new).collect();
 
-            if r.is_err() {
-                failed.store(true, Ordering::Relaxed);
+            on_threads(ntiles, total, |c| {
+                if failed.load(Ordering::Relaxed) {
+                    return;
+                }
+
+                let mut part = parts[c].lock().unwrap();
+                let el = &items[c];
+                let r = if let [one] = &mut part[..] {
+                    tile_into(el, method, shuffle, one, es, dt, 1, fill)
+                } else {
+                    try_zeroed_vec(tile_bytes(c) * g.planes).and_then(|mut tile| {
+                        tile_into(el, method, shuffle, &mut tile, es, dt, g.planes, fill)?;
+
+                        for (d, s) in part.iter_mut().zip(tile.chunks_exact(tile_bytes(c).max(1))) {
+                            d.copy_from_slice(s);
+                        }
+
+                        Ok(())
+                    })
+                };
+
+                if r.is_err() {
+                    failed.store(true, Ordering::Relaxed);
+                }
+            });
+        } else {
+            // any other tile is decoded on its own thread into its own buffer,
+            // then the tiles are scattered into the result in order (the C++
+            // scatters on the threads; this crate is `forbid(unsafe_code)`, and
+            // the tiles' ranges interleave)
+            let mut tiles: Vec<Mutex<Vec<u8>>> = Vec::with_capacity(ntiles);
+
+            for c in 0..ntiles {
+                tiles.push(Mutex::new(try_zeroed_vec(tile_bytes(c) * g.planes)?));
             }
-        });
 
-        if !failed.load(Ordering::Relaxed) {
-            for (c, slot) in tiles.iter().enumerate() {
-                let tile = slot.lock().unwrap().clone();
-                g.scatter(c as u64, &tile, dst);
+            on_threads(ntiles, total, |c| {
+                if failed.load(Ordering::Relaxed) {
+                    return;
+                }
+
+                let mut tile = tiles[c].lock().unwrap();
+                let r = tile_into(
+                    &items[c], method, shuffle, &mut tile, es, dt, g.planes, fill,
+                );
+
+                if r.is_err() {
+                    failed.store(true, Ordering::Relaxed);
+                }
+            });
+
+            if !failed.load(Ordering::Relaxed) {
+                for (c, slot) in tiles.into_iter().enumerate() {
+                    g.scatter(c as u64, &slot.into_inner().unwrap(), dst);
+                }
             }
         }
 

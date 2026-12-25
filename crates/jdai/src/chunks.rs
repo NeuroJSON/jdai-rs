@@ -118,9 +118,15 @@ impl Grid {
     }
 
     /// Whether tile `c` is one contiguous range of each plane of the whole
-    /// array: all dimensions after the first taken whole.
+    /// array: one dimension is cut, those after it are taken whole and those
+    /// before it one index at a time. The tiles then follow one another in the
+    /// array in the order of their numbers.
     pub fn contiguous(&self, _c: u64) -> bool {
-        (1..self.full.len()).all(|k| self.cs[k] == self.full[k])
+        let nd = self.full.len();
+        let cut = (0..nd)
+            .find(|&k| self.cs[k] != 1 && self.full[k] != 1)
+            .unwrap_or(nd);
+        (cut + 1..nd).all(|k| self.cs[k] >= self.full[k])
     }
 
     /// The element offset of tile `c`'s first element in the whole array (one
@@ -1494,6 +1500,51 @@ mod tests {
         g.scatter(1, &tile, &mut back);
         assert_eq!(u16::from_le_bytes(back[4..6].try_into().unwrap()), 2);
         assert_eq!(u16::from_le_bytes(back[10..12].try_into().unwrap()), 5);
+    }
+
+    #[test]
+    fn contiguous_tiles_follow_one_another() {
+        // every tile shape of small arrays: contiguous says what the offsets do
+        for full in [
+            vec![7u64],
+            vec![4, 6],
+            vec![1, 6],
+            vec![3, 1, 5],
+            vec![2, 3, 4],
+        ] {
+            let shapes: u64 = full.iter().product();
+
+            for s in 0..shapes {
+                let mut r = s;
+                let cs: Vec<u64> = full
+                    .iter()
+                    .map(|&f| {
+                        let c = r % f + 1;
+                        r /= f;
+                        c
+                    })
+                    .collect();
+                let g = Grid::new(&full, &cs, 1, 1).unwrap();
+                let whole: Vec<u8> = (0..g.numel() as u8).collect();
+                let mut at = 0u64;
+                let mut runs = true;
+
+                for c in 0..g.ntiles as u64 {
+                    let n = g.tile_numel(c);
+                    let mut t = vec![0u8; n as usize];
+                    g.gather(c, &whole, &mut t);
+                    runs &= g.first(c) == at && t[..] == whole[at as usize..(at + n) as usize];
+                    at += n;
+                }
+
+                assert!(!g.contiguous(0) || runs, "{full:?} {cs:?}");
+            }
+        }
+
+        let g = |full: &[u64], cs: &[u64]| Grid::new(full, cs, 1, 1).unwrap().contiguous(0);
+        assert!(g(&[10], &[3]) && g(&[10, 4], &[3, 4]) && g(&[3, 10], &[1, 4]));
+        assert!(g(&[2, 10, 4], &[1, 3, 4]) && g(&[1, 10], &[1, 3]));
+        assert!(!g(&[10, 4], &[3, 2]) && !g(&[4, 10], &[2, 5]));
     }
 
     #[test]
