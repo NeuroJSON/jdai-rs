@@ -180,8 +180,8 @@ fn shuffle_arg(shuffle: Option<&Bound<'_, PyAny>>) -> PyResult<i64> {
     shuffle.extract::<i64>()
 }
 
-/// The `chunks` argument ("auto", a shape, or a dict with 'shape'/'index'/
-/// 'slack'/'constants') applied to the options.
+/// The `chunks` argument ("auto", a shape, False: one payload, or a dict with
+/// 'shape'/'index'/'slack'/'constants') applied to the options.
 fn chunks_arg(chunks: Option<&Bound<'_, PyAny>>, o: &mut SaveOptions) -> PyResult<()> {
     let Some(chunks) = chunks else {
         return Ok(());
@@ -218,6 +218,17 @@ fn chunks_arg(chunks: Option<&Bound<'_, PyAny>>, o: &mut SaveOptions) -> PyResul
         }
 
         o.jdata.chunk_auto = true;
+    } else if let Ok(b) = shape.cast::<PyBool>() {
+        // (before the integers: a Python bool is one)
+        if b.is_true() {
+            return Err(value_error(
+                "chunks must be 'auto', a shape, False (one payload), or a dict with 'shape'",
+            ));
+        }
+
+        o.jdata.block_bytes = 0;
+    } else if shape.is_none() {
+        // {"shape": None}: as chunks=None
     } else if shape.cast::<PyInt>().is_ok() {
         o.jdata.chunks.push(shape.extract::<u64>()?);
     } else {
