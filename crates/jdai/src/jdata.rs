@@ -101,8 +101,8 @@ pub struct EncodeOptions {
     /// Column-major arrays keep their memory and record `_ArrayOrder_` "c"
     /// instead of being transposed to the default row-major order.
     pub keep_order: bool,
-    /// Chunk shape of compressed payloads (`_ArrayChunks_`; empty: one
-    /// payload).
+    /// Chunk shape of compressed payloads (`_ArrayChunks_`; empty: blocks, see
+    /// [`EncodeOptions::block_bytes`], or one payload).
     pub chunks: Vec<u64>,
     /// A tile shape for each compressed array chosen by [`auto_chunks`]
     /// (chunks is then not used).
@@ -115,6 +115,14 @@ pub struct EncodeOptions {
     pub chunk_index: bool,
     /// Compression threads (0: all cores, at most 8).
     pub threads: i32,
+    /// Shuffled payloads without a chunk shape are stored in blocks of about
+    /// this many bytes (of the real and of the imaginary parts each, for
+    /// complex arrays: a block is twice as large), as [`block_chunks`] cuts
+    /// them, each shuffled and compressed within the CPU's cache: faster than
+    /// one payload, a few percent larger. For arrays of at least 4 blocks, the
+    /// zstd (up to level 9), lz4, lz4hc, zlib and gzip methods, and binary
+    /// formats; every reader of `_ArrayShuffle_` reads chunks. 0: one payload.
+    pub block_bytes: usize,
     /// Lists of strings (nulls allowed) with few distinct values become
     /// enumerations (JData `_EnumKey_`/`_EnumValue_`).
     pub enums: bool,
@@ -142,6 +150,7 @@ impl Default for EncodeOptions {
             chunk_constants: false,
             chunk_index: false,
             threads: 0,
+            block_bytes: 256 << 10,
             enums: true,
             enum_ratio: 0.5,
             enum_min: 16,
@@ -2266,6 +2275,24 @@ impl Encoder<'_> {
         Ok(Value::nd(b))
     }
 
+    /// Whether an array of n bytes (one plane of a complex one) without a chunk
+    /// shape is stored in blocks (C++ `in_blocks`).
+    fn in_blocks(&self, n: usize) -> bool {
+        if self.o.block_bytes == 0
+            || self.o.shuffle == 0
+            || self.o.base64
+            || n / 4 < self.o.block_bytes
+        {
+            return false;
+        }
+
+        match self.o.compression.as_str() {
+            "zstd" => self.o.level <= 9,
+            "lz4" | "lz4hc" | "zlib" | "gzip" => true,
+            _ => false,
+        }
+    }
+
     /// The annotation `m` of array `a`, finished with its chunks (C++
     /// `chunked`).
     #[allow(clippy::too_many_arguments)]
@@ -2537,6 +2564,8 @@ impl Encoder<'_> {
 
         let cs = if self.o.chunk_auto {
             auto_chunks(&a.dims, es * if a.complex { 2 } else { 1 })
+        } else if self.o.chunks.is_empty() && self.in_blocks(numel * es) {
+            block_chunks(&a.dims, es, self.o.block_bytes, keep)
         } else {
             self.o.chunks.clone()
         };
@@ -3019,6 +3048,37 @@ pub fn decode_region(
         next_pre: Cell::new(0),
     }
     .region(v, lo, hi, fetch)
+}
+
+/// Tiles of at most `block_bytes` that are each one run of the array's memory:
+/// the fastest dimensions whole (the last ones; the first ones when
+/// `colmajor`), the next one cut in even pieces, the others 1. `elem_bytes`:
+/// one plane's, for a complex array to have `block_bytes` of each. C++
+/// `block_chunks`.
+pub fn block_chunks(
+    dims: &[u64],
+    elem_bytes: usize,
+    block_bytes: usize,
+    colmajor: bool,
+) -> Vec<u64> {
+    let nd = dims.len();
+    let mut cs = vec![1u64; nd];
+    let mut room = (block_bytes / elem_bytes.max(1)).max(1) as u64; // elements
+
+    for j in 0..nd {
+        let k = if colmajor { j } else { nd - 1 - j };
+        let d = dims[k];
+
+        if d > room {
+            cs[k] = d.div_ceil(d.div_ceil(room));
+            break;
+        }
+
+        cs[k] = d.max(1);
+        room /= cs[k];
+    }
+
+    cs
 }
 
 /// The N-D tile shape `chunk_auto` gives an array of these dimensions (in
@@ -4079,6 +4139,114 @@ mod tests {
             decode(&pjson(&djson(&doc)), &DecodeOptions::default()).unwrap(),
             Value::nd(a)
         );
+    }
+
+    #[test]
+    fn shuffled_blocks() {
+        let k256 = 256usize << 10;
+        assert_eq!(block_chunks(&[2048, 2048], 8, k256, false), [16, 2048]);
+        assert_eq!(block_chunks(&[2048, 2048], 8, k256, true), [2048, 16]);
+        assert_eq!(block_chunks(&[1 << 20], 8, k256, false), [32768]);
+        // even pieces, no small rest
+        assert_eq!(block_chunks(&[3, 100000], 4, k256, false), [1, 50000]);
+        assert_eq!(
+            block_chunks(&[1000000, 3, 2], 4, k256, false),
+            [10870, 3, 2]
+        );
+        assert_eq!(block_chunks(&[50, 200000], 1, k256, false), [1, 200000]);
+        assert_eq!(block_chunks(&[4, 4], 8, 1, false), [1, 1]);
+
+        // the documents C++ writes (their size and FNV-1a hash), which read back;
+        // JSON, no shuffling and block_bytes = 0: one payload
+        let golden: [(&str, usize, usize, u64); 15] = [
+            ("zstd", 0, 561276, 0x9fb5_2d4e_bff2_caa1),
+            ("zstd", 1, 561298, 0xf66c_34ea_e80d_2055),
+            ("zstd", 2, 577318, 0xce05_a13f_1070_72f2),
+            ("lz4", 0, 704337, 0x1ba9_29c8_a53e_ee73),
+            ("lz4", 1, 704359, 0x6592_8d18_c753_dad3),
+            ("lz4", 2, 689883, 0xaf08_3579_8291_6ebf),
+            ("lz4hc", 0, 629810, 0x633f_4598_7044_04d8),
+            ("lz4hc", 1, 629832, 0x53a7_32c2_f6bf_3bd4),
+            ("lz4hc", 2, 635131, 0x8b16_9f94_3cea_5190),
+            ("zlib", 0, 576921, 0x1f84_375a_d1e0_3ce5),
+            ("zlib", 1, 576943, 0x60a5_fc55_2e4f_458d),
+            ("zlib", 2, 566398, 0xdee8_dbbe_bd23_dc50),
+            ("gzip", 0, 577041, 0xf787_accc_2b8f_67d0),
+            ("gzip", 1, 577063, 0x0c23_aa8a_be98_1188),
+            ("gzip", 2, 566458, 0x48ff_2574_9a74_5bd6),
+        ];
+        let shapes: [(&[u64], Order, bool); 3] = [
+            (&[300000], Order::RowMajor, false),
+            (&[3, 100000], Order::ColMajor, false),
+            (&[512, 300], Order::RowMajor, true),
+        ];
+
+        for (codec, shape, size, hash) in golden {
+            let (dims, order, complex) = shapes[shape];
+            let mut a = NdArray::make(DType::Double, dims, order, complex).unwrap();
+            let mut q = 7u32;
+
+            for (k, c) in a.bytes_mut().chunks_exact_mut(8).enumerate() {
+                q = q.wrapping_mul(1103515245).wrapping_add(12345);
+                let x = k as f64 * 0.5 + ((q >> 16) & 1023) as f64 / 1024.0;
+                c.copy_from_slice(&x.to_le_bytes());
+            }
+
+            let v = Value::nd(a);
+            let o = EncodeOptions {
+                compression: codec.to_string(),
+                shuffle: -1,
+                keep_order: true,
+                ..Default::default()
+            };
+            let enc = encode(&v, &o).unwrap();
+            assert!(jdata_field(&enc, "_ArrayChunks_").is_some());
+            let bytes = dbjd(&enc);
+            let fnv = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+            });
+            assert_eq!((bytes.len(), fnv), (size, hash), "{codec} {shape}");
+            assert_eq!(decode(&enc, &DecodeOptions::default()).unwrap(), v);
+            assert_eq!(decode(&pbjd(&bytes), &DecodeOptions::default()).unwrap(), v);
+
+            if codec != "lz4" {
+                continue; // (which arrays are cut does not depend on the codec)
+            }
+
+            for one in [
+                EncodeOptions {
+                    block_bytes: 0,
+                    ..o.clone()
+                },
+                EncodeOptions {
+                    base64: true,
+                    ..o.clone()
+                },
+                EncodeOptions {
+                    shuffle: 0,
+                    ..o.clone()
+                },
+            ] {
+                let e = encode(&v, &one).unwrap();
+                assert!(jdata_field(&e, "_ArrayChunks_").is_none());
+                assert_eq!(decode(&e, &DecodeOptions::default()).unwrap(), v);
+            }
+        }
+
+        let chunked = |n: usize, codec: &str, level: i32| {
+            let a = NdArray::make(DType::UInt8, &[n as u64], Order::RowMajor, false).unwrap();
+            let o = EncodeOptions {
+                compression: codec.to_string(),
+                level,
+                shuffle: -1,
+                ..Default::default()
+            };
+            jdata_field(&encode(&Value::nd(a), &o).unwrap(), "_ArrayChunks_").is_some()
+        };
+        assert!(!chunked(k256 * 4 - 1, "zstd", 0));
+        assert!(chunked(k256 * 4, "zstd", 0));
+        assert!(!chunked(k256 * 4, "zstd", 19));
+        assert!(!chunked(k256 * 4, "lzma", 0));
     }
 
     #[test]
