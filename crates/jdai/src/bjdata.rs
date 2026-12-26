@@ -77,7 +77,8 @@ impl ReadOptions {
 /// element size.
 const MAX_ELEMENTS: u64 = 1 << 56;
 
-/// The most empty rows a structure-of-arrays may have.
+/// The most empty rows a structure-of-arrays may have, and the most zero-length
+/// elements a counted UBJSON array may have beyond the bytes left.
 const MAX_EMPTY_ROWS: u64 = 1 << 20;
 
 /// The product of the dimensions, or `None` when it would pass
@@ -751,7 +752,8 @@ impl Reader<'_> {
             // UBJSON: any type, each element without its marker
             let k = self.product(&dims)?;
 
-            if k > 1 << 32 {
+            // (Z, T, F and N have no data to bound their count)
+            if k > MAX_EMPTY_ROWS && k > (self.p.len() - self.at) as u64 {
                 return Err(self.bad("a count of zero-length elements that is too large"));
             }
 
@@ -1759,6 +1761,20 @@ mod tests {
         d.extend_from_slice(b"#U\x01\x01");
         let e = parse(&d, &ReadOptions::default()).unwrap_err();
         assert!(e.to_string().contains("nested too deeply"), "{e}");
+    }
+
+    #[test]
+    fn zero_length_elements_are_bounded() {
+        // 9 bytes that ask for 67 million values (2 GB)
+        let o = ReadOptions {
+            ubjson: true,
+            ..ReadOptions::default()
+        };
+        for b in [b"[$F#l\x04\x00\x00\x00", b"[$Z#l\x00\x10\x00\x01"] {
+            let e = parse(b, &o).unwrap_err();
+            assert!(e.to_string().contains("too large"), "{e}");
+        }
+        assert_eq!(parse(b"[$T#l\x00\x00\x00\x03", &o).unwrap().size(), 3);
     }
 
     #[test]
