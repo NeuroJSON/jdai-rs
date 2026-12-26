@@ -5,7 +5,7 @@
 - **Copyright:** (C) 2026 Qianqian Fang \<q.fang at neu.edu\>
 - **License:** BSD 3-Clause License or GNU General Public License version 3 or later, at your
   choice; see LICENSE_BSD.txt and LICENSE_GPLv3.txt
-- **Version:** 0.2.0 (Darth Maul)
+- **Version:** 0.2.3 (Darth Maul)
 - **URL:** https://neurojson.org/Page/jdai
 - **Github:** https://github.com/NeuroJSON/jdai-rs
 - **Acknowledgement:** This project is part of the [NeuroJSON project](https://neurojson.org)
@@ -44,41 +44,21 @@
 
 ## What's New
 
-### jdai-rs 0.2.0 (Darth Maul)
+jdai-rs 0.2.3 (Darth Maul) catches up with the C++ jdai 0.2.3, whose version number it takes; upgrading
+is recommended for all users. Compared to 0.2.0:
 
-The first release of jdai-rs, a reimplementation in Rust of the C++ library
-[jdai](https://github.com/NeuroJSON/jdai) 0.2 (Master Qui-Gon Jinn). The version number follows the
-C++ library's, whose features and file formats it shares.
+- **Reading without holding the document**: JSON, BJData, UBJSON, MessagePack and YAML can be read as
+  events, in the memory of the longest string and the nesting depth (`json_events`, `binary_events`,
+  `yaml_events`).
+- **Faster compressed arrays**: large shuffled arrays are stored in blocks; with zstd, 256 MB of
+  doubles load 1.3 times faster, in a file about 4% larger (`chunks=False` keeps the smallest file).
+  Existing files load as before.
+- **Faster YAML**: long documents no longer take time that grows with the square of their length.
+- **Safer with malformed files**: small damaged or hostile BJData, UBJSON and YAML files can no longer
+  ask for gigabytes of memory.
 
-- **The whole of jdai, in safe Rust**: JSON, BJData (Draft 4), UBJSON, MessagePack and YAML
-  (experimental), with every [JData](https://neurojson.org/jdata/draft3) annotation decoded and
-  encoded: N-D arrays of any element type and memory order, complex, sparse, compressed and
-  chunked arrays, structure-of-arrays records, enumerations, byte streams and big integers.
-- **Byte-identical to the C++ library**: what jdai-rs writes, the C++ jdai writes byte for byte,
-  in every format and with every codec (see [Compatibility](#compatibility-with-the-c-jdai) for
-  the one exception), and each library reads what the other writes. Both directions are checked
-  against the C++ library's reference outputs on every commit.
-- **All the codecs, without C**: zlib and gzip (block-parallel, still standard streams), zstd,
-  lz4 and lz4hc, lzma and lzip, base64, byte shuffling, and the experimental `labelac`/`slabelac`
-  codecs for label volumes, are pure Rust, xz and its LZMA2 included.
-- **JSON-Mmap and N-D tiles**: one member of a `.pmat`/`.jmat` file, or one region of a chunked
-  array, is read or updated in place without parsing or decompressing the rest.
-- **Four bindings, with the C++ library's interfaces**: a C API (`jdai.h`, the same header and
-  functions, also usable from Fortran), a Python module with numpy arrays, a WebAssembly module
-  for browsers and Node.js, and the `jdai_mex` MEX file behind
-  [jsonlab](https://github.com/NeuroJSON/jsonlab) in MATLAB and Octave. Code written against
-  the C++ jdai works unchanged with jdai-rs's builds.
-- **The C++ library's nlohmann/json-style syntax, in Rust**: `j["meta"]["subject"] = "s01".into()`,
-  `jdata!({...})` literals, `get_as::<T>()`, `items()`, typed arrays from `Vec`s, `matrix` and
-  `zeros`, typed views of N-D arrays, and `jdai_define_type!` for your own structs (see
-  [The jdata syntax](#the-jdata-syntax)).
-- **`jdaiconv`**, the command line converter, with the same options as the C++ one.
-- **Examples and guides**: [examples/](https://github.com/NeuroJSON/jdai-rs/blob/main/examples/README.md) in Rust, Python, C and Fortran, run on
-  every commit, and a guide for each binding.
-- **As fast as C++**: on the C++ library's own benchmark, jdai-rs saves and loads slightly
-  faster overall (see [Performance](#performance)).
-- **Hardened against bad input**: a corrupt, truncated or malicious file gives an error, not a
-  crash or an out-of-memory abort, on Linux, macOS and Windows.
+[CHANGELOG.md](https://github.com/NeuroJSON/jdai-rs/blob/main/CHANGELOG.md) has the details, and the
+changes of earlier releases.
 
 ## Introduction
 
