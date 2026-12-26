@@ -38,35 +38,31 @@ against a dump of the C++ side, so the cases hold the very same bytes.
 ## What the runs show
 
 The file sizes match the C++ harness on all 40 case/format rows — the payloads
-and the writers are byte-identical. On a best-of-5 run on one machine (16 cores,
-files in `/dev/shm`, both Release builds), the Rust port is **ahead overall**:
-total save 1.02 s against C++'s 1.24 s, total load 0.63 s against 0.67 s. The
+and the writers are byte-identical. On a best-of-5 run of
+0.2.3 of both on one machine (16 cores, files in `/dev/shm`, both Release builds, 2026-12-26), the Rust
+port saves faster, 0.94 s in total against C++'s 1.19 s, and loads as fast, 0.72 s each. The
 array cases by format, summed over the six cases (save | load, C++ / Rust, ms):
 
 | format      | save C++ | save Rust | load C++ | load Rust |
 |-------------|---------:|----------:|---------:|----------:|
-| BJData raw  |     10.5 |      10.3 |      6.7 |       4.5 |
-| zlib        |    118.2 |      63.4 |     39.8 |      45.5 |
-| zstd        |    115.9 |     115.7 |     17.4 |      15.6 |
-| lz4         |     22.2 |      26.3 |     11.6 |       7.7 |
-| JSON + zstd |    252.0 |     195.8 |     81.2 |      70.5 |
-| MessagePack |    195.9 |      85.7 |    295.6 |     304.6 |
+| BJData raw  |     10.0 |      10.2 |      7.0 |       4.4 |
+| zlib        |    119.0 |      67.6 |     41.8 |      37.9 |
+| zstd        |     81.4 |      65.7 |     18.9 |      17.5 |
+| lz4         |     23.7 |      25.4 |     13.8 |       7.9 |
+| JSON + zstd |    213.3 |     146.4 |     82.0 |      68.0 |
+| MessagePack |    214.1 |      97.4 |    315.1 |     363.6 |
 
-The member files: a `.pmat` of eight 32 MiB arrays saves in 37.6 ms (C++
-37.9) and loads whole in 18.2 ms (22.1); the `.jmat` saves in 222 ms (224) and
-loads whole in 160 ms (199); a one-member read through the table is ~0 ms in
+The member files: a `.pmat` of eight 32 MiB arrays saves in 40.2 ms (C++
+42.1) and loads whole in 22.9 ms (28.3); the `.jmat` saves in 224 ms (223) and
+loads whole in 193 ms (212); a one-member read through the table is ~0 ms in
 both.
 
 **Still behind C++**
 
-- **zlib loads** (45.5 against 39.8 ms): the inflate runs about 1.5x the C++
-  instructions, and Adler-32 is a vectorizable scalar loop where C++ uses AVX2
-  intrinsics (the codecs crate forbids `unsafe`, so no intrinsics); `zero_big`
-  shows it most (3.2 against 1.0 ms);
-- **lz4 saves** (26.3 against 22.2 ms), about 1.5 ms a 32 MiB array;
-- **`int_big` zstd save** (65 against 58 ms): the match finder's chain walk
-  still runs more instructions than C++'s;
-- **MessagePack loads**, within a few percent.
+- **MessagePack loads** (364 against 315 ms), about 15%;
+- **arrays of zeros**: `zero_big` loads in 1.9 against 1.0 ms with zlib, and 1.8
+  against 0.6 ms with zstd;
+- **lz4 saves**, by a few percent (25.4 against 23.7 ms).
 
 **What closed the gap** (2026-12-13; each change is its own commit, with the
 before and after numbers in its message)

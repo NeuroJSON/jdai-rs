@@ -29,6 +29,7 @@
 - [Why a Rust port?](#why-a-rust-port)
 - [Installation](#installation)
 - [Using jdai-rs in Rust](#using-jdai-rs-in-rust)
+  - [Reading a document as events](#reading-a-document-as-events)
   - [The jdata syntax](#the-jdata-syntax)
 - [Using jdai-rs in Python](#using-jdai-rs-in-python)
 - [Using jdai-rs in MATLAB and GNU Octave](#using-jdai-rs-in-matlab-and-gnu-octave)
@@ -170,6 +171,41 @@ fn main() -> jdai::Result<()> {
     Ok(())
 }
 ```
+
+### Reading a document as events
+
+A document too large for memory can be read value by value, each with its path, from a buffer that
+your program refills; this takes no more memory than the longest string and the nesting depth:
+
+```rust
+use jdai::json::JsonReadOptions;
+use jdai::json_events::{Event, EventParser, Step};
+use std::io::Read;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut file = std::fs::File::open("huge.json")?;
+    let mut parser = EventParser::new(JsonReadOptions::default());
+    let (mut buf, mut at, mut eof) = (Vec::new(), 0, false);
+    loop {
+        match parser.next(&buf, &mut at, eof)? {
+            Step::Event(Event::Leaf(path, value)) => println!("{path:?}: {value:?}"),
+            Step::Event(_) => {}                    // the end of a list or an object
+            Step::More => {                         // drop what was read, and read on
+                buf.drain(..at);
+                at = 0;
+                eof = file.by_ref().take(1 << 16).read_to_end(&mut buf)? == 0;
+            }
+            Step::End => break,
+        }
+    }
+    Ok(())
+}
+```
+
+`binary_events::BinaryParser` does the same for BJData, UBJSON and MessagePack, giving typed arrays item
+by item, and `yaml_events::YamlParser` for YAML. The few parts that have to be read whole first, such
+as column-major arrays and YAML flow collections, are listed in the
+[documentation](https://docs.rs/jdai) of each module.
 
 ### The jdata syntax
 
@@ -481,8 +517,8 @@ jdai-rs is a port, not a new format: the C++ jdai is the reference for every str
 behaviour, and the two are checked against each other.
 
 - **Files:** for every format, codec, shuffle and tile setting, jdai-rs writes the same bytes
-  as the C++ jdai (0.2.3; earlier versions stored large shuffled arrays in one payload), and reads every file the C++ library writes. The test suite compares against
-  reference outputs of the C++ library in both directions. (One exception: `lzip`, and possibly
+  as the C++ jdai (0.2.3; earlier versions stored large shuffled arrays in one payload), and reads
+  every file the C++ library writes. The test suite compares against reference outputs of the C++ library in both directions. (One exception: `lzip`, and possibly
   `lzma`, at levels 1 to 4, where the two encoders' fast parsers differ; the files still read
   back the same in both libraries.)
 - **Interfaces:** the Python module, the C header, the MATLAB/Octave MEX and `jdaiconv` take the
@@ -496,20 +532,19 @@ behaviour, and the two are checked against each other.
 
 On the C++ jdai's own benchmark (ported to Rust in `crates/jdai-bench`; 2048 x 2048 arrays of
 random, smooth, zero and integer data, nested documents and JSON-Mmap files, in six formats),
-jdai-rs is slightly faster overall: all saves take 1.02 s against C++'s 1.24 s, and all loads 0.63 s
-against 0.67 s (16 cores, files in `/dev/shm`, best of 5 runs). The file sizes match on every
-row. Summed over the six array cases, in milliseconds:
+jdai-rs 0.2.3 saves faster than the C++ jdai 0.2.3 overall, 0.94 s against 1.19 s, and loads as fast,
+0.72 s each (16 cores, files in `/dev/shm`, best of 5 runs). The file sizes match on every row. Summed over the six array cases, in milliseconds:
 
 | format | save, C++ | save, Rust | load, C++ | load, Rust |
 |---|---:|---:|---:|---:|
-| BJData, uncompressed | 10.5 | 10.3 | 6.7 | 4.5 |
-| zlib | 118.2 | 63.4 | 39.8 | 45.5 |
-| zstd | 115.9 | 115.7 | 17.4 | 15.6 |
-| lz4 | 22.2 | 26.3 | 11.6 | 7.7 |
-| JSON + zstd | 252.0 | 195.8 | 81.2 | 70.5 |
-| MessagePack | 195.9 | 85.7 | 295.6 | 304.6 |
+| BJData, uncompressed | 10.0 | 10.2 | 7.0 | 4.4 |
+| zlib | 119.0 | 67.6 | 41.8 | 37.9 |
+| zstd | 81.4 | 65.7 | 18.9 | 17.5 |
+| lz4 | 23.7 | 25.4 | 13.8 | 7.9 |
+| JSON + zstd | 213.3 | 146.4 | 82.0 | 68.0 |
+| MessagePack | 214.1 | 97.4 | 315.1 | 363.6 |
 
-zlib loads and lz4 saves are still somewhat slower than C++. In MATLAB and Octave, the jdai-rs MEX
+MessagePack loads are about 15% slower than C++, and lz4 saves about as fast. In MATLAB and Octave, the jdai-rs MEX
 runs within about 15% of the C++ MEX. `sh bench/parity.sh` runs both libraries' benchmarks side by
 side on your machine; [bench/README.md](https://github.com/NeuroJSON/jdai-rs/blob/main/bench/README.md) has the details.
 
