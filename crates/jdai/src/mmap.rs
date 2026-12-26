@@ -760,7 +760,7 @@ impl<'a> TableScan<'a> {
         let mut l64: i64 = 0;
         let mut neg = false;
 
-        if !self.bj_int(m, &mut l64, &mut neg) || neg || self.at + l64 as usize > self.n {
+        if !self.bj_int(m, &mut l64, &mut neg) || neg || l64 as u64 > (self.n - self.at) as u64 {
             return false;
         }
 
@@ -1158,6 +1158,15 @@ pub fn mmap_lookup<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
 mod tests {
     use super::*;
     use crate::value::{NdArray, Order};
+
+    #[test]
+    fn text_lengths_in_a_table_do_not_wrap() {
+        // (found by cargo fuzz) a text of 2^64 - 1 bytes passed the length check
+        let mut doc = b"[[SM".to_vec();
+        doc.extend_from_slice(&[0xff; 10]);
+        doc.extend_from_slice(b"z[N\x00\x00");
+        assert!(crate::api::load_bytes(&doc, &crate::api::LoadOptions::default()).is_err());
+    }
 
     #[test]
     fn numbers_past_u64_are_rejected_not_wrapped() {

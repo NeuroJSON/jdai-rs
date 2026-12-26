@@ -256,6 +256,32 @@ pub(crate) fn within(n: u64, limit: u64) -> Result<()> {
     Ok(())
 }
 
+/// Whether a value's text may fit in what is left: a byte per node and the
+/// strings, unquoted.
+fn text_fits(v: &Value, left: &mut u64) -> bool {
+    fn take(left: &mut u64, n: u64) -> bool {
+        let ok = n <= *left;
+        *left = left.saturating_sub(n);
+        ok
+    }
+
+    match v {
+        Value::Array(a) => {
+            take(left, 1) && crate::stack::guard(|| a.items.iter().all(|x| text_fits(x, left)))
+        }
+        Value::Object(o) => {
+            take(left, 1)
+                && crate::stack::guard(|| {
+                    o.iter()
+                        .all(|(k, x)| take(left, k.as_bytes().len() as u64) && text_fits(x, left))
+                })
+        }
+        Value::String(s) => take(left, s.len() as u64 + 1),
+        Value::Nd(a) => take(left, a.numel() as u64 + 1),
+        _ => take(left, 1),
+    }
+}
+
 /// Node properties: an anchor and a tag before a node.
 #[derive(Default, Clone)]
 pub(crate) struct Props {
@@ -322,6 +348,8 @@ pub(crate) struct Parser<'a> {
     pub(crate) before: usize,
     /// what the anchors set since it was asked for stood for before
     pub(crate) undo: Option<Vec<(String, Option<Value>)>>,
+    /// the text flow collections used as keys may still take
+    key_room: u64,
 }
 
 impl Parser<'_> {
@@ -585,6 +613,7 @@ impl Parser<'_> {
             anchors: BTreeMap::new(),
             before: 0,
             undo: None,
+            key_room: MAX_EXPANSION.max(16 * s.len() as u64),
         }
     }
 
@@ -767,6 +796,30 @@ impl Parser<'_> {
         }
 
         Ok(Value::nd(a))
+    }
+
+    /// A key in a flow collection as text. A list or a mapping is its JSON text,
+    /// which doubles its quoting with every such key inside a key, and repeats
+    /// whatever its aliases stand for: a few hundred bytes could ask for
+    /// gigabytes. So the text of all such keys is limited, as the aliases' nodes
+    /// are (see `check_expansion`), and a key past it is refused before it is
+    /// written.
+    fn flow_key(&mut self, v: &Value, line: usize) -> Result<String> {
+        if let Value::String(s) = v {
+            return Ok(String::from_utf8_lossy(s).into_owned());
+        }
+        if !(v.is_array() || v.is_object() || v.is_ndarray()) {
+            return self.scalar_text(v);
+        }
+        if !text_fits(v, &mut self.key_room.clone()) {
+            return Err(self.bad(
+                line,
+                "the lists and mappings used as keys take too much text",
+            ));
+        }
+        let r = self.scalar_text(v)?;
+        self.key_room = self.key_room.saturating_sub(r.len() as u64);
+        Ok(r)
     }
 
     /// The text of a scalar used as a mapping key or inside a flow collection.
@@ -1680,11 +1733,7 @@ impl Parser<'_> {
                 if at < b.len() && b[at] == b':' {
                     at += 1;
                     let y = self.flow_value_after_colon(t, &mut at, line, depth + 1)?;
-                    let key = if let Value::String(s) = &x {
-                        String::from_utf8_lossy(s).into_owned()
-                    } else {
-                        self.scalar_text(&x)?
-                    };
+                    let key = self.flow_key(&x, line)?;
                     x = Value::map(vec![(key, y)]);
                     at = Self::skip_ws(t, at);
                 }
@@ -1712,11 +1761,7 @@ impl Parser<'_> {
                     break;
                 }
                 let k = self.flow(t, &mut at, line, depth + 1)?;
-                let key = if let Value::String(s) = &k {
-                    String::from_utf8_lossy(s).into_owned()
-                } else {
-                    self.scalar_text(&k)?
-                };
+                let key = self.flow_key(&k, line)?;
                 at = Self::skip_ws(t, at);
                 let mut val = Value::Null;
                 if at < b.len() && b[at] == b':' {
@@ -2718,6 +2763,36 @@ mod tests {
         // a few repetitions are fine
         let v = parse("a: &a [1, 2]\nb: *a\nc: *a\n", &JsonReadOptions::default()).unwrap();
         assert_eq!(v.at("c").unwrap().size(), 2);
+    }
+
+    #[test]
+    fn collections_as_flow_keys_are_limited() {
+        let p = |t: &str| parse(t, &JsonReadOptions::default());
+        // such a key is its JSON text, as before
+        for (t, key) in [
+            ("a: {[x, 1]: 2}\n", "[\"x\",1]"),
+            ("a: {{b: 1}: 2}\n", "{\"b\":1}"),
+        ] {
+            let v = p(t).unwrap();
+            assert!(v.at("a").unwrap().get(key).is_some(), "{t}");
+        }
+        assert!(p(&format!("a: {}b{}\n", "{".repeat(12), "}".repeat(12))).is_ok());
+
+        // every key inside a key doubles the quoting: 40 levels would take 2^40
+        // bytes; and so do aliases, by keys inside keys and by copies
+        let nested = format!("a: {}b{}\n", "{".repeat(40), "}".repeat(40));
+        let mut t = String::from("a0: &a0 {x: 1}\n");
+        let mut u = String::from("a0: &a0 [x]\n");
+        for k in 1..40 {
+            let a = format!("*a{}", k - 1);
+            t += &format!("a{k}: &a{k} {{{a} : 1}}\n");
+            u += &format!("a{k}: &a{k} [{a}, {a}, {a}, {a}]\n");
+        }
+        u += "k: {*a39 : 1}\n";
+        for t in [nested, t, u] {
+            let e = p(&t).unwrap_err().to_string();
+            assert!(e.contains("used as keys"), "{e}");
+        }
     }
 
     #[test]
