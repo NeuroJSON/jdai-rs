@@ -2,6 +2,26 @@
 
 The newest release comes first; the [README](README.md) introduces jdai-rs.
 
+## Not released yet
+
+What the C++ jdai gained after its 0.2.3, and fixes.
+
+- **Documents load 3 to 5 times faster in Python**: the JSON, BJData, UBJSON and MessagePack readers
+  build Python's objects as they read, with no `Value` tree in between. In Rust, `api::load_to` and
+  `api::load_bytes_to` drive any `builder::Builder`, as do the readers' `parse_to`. An annotation is
+  decoded there when its keywords come first in its object, as in the C++ jdai.
+- **Documents save 2 to 5 times faster in Python**: values are converted, and searched for arrays to
+  encode, without the allocations each used to cost.
+- **Memory of large arrays is kept for the next ones**, 256 MiB of it, and arrays are decompressed
+  into it without clearing it first; `set_buffer_cache(bytes)` sets the limit, 0 keeps none.
+- **Chunk indexes of 4-byte offsets** (`_ArrayChunkIndex_`) when all of them fit, half the size;
+  readers take both widths, and do not use an index that is not the one of its chunks.
+- **Fixed**: a volume of mostly constant tiles, saved with lz4 or base64, was refused on loading ("a
+  compressed array declares ... bytes, more than its payload can hold").
+- **Fixed**: text columns were not stored as enumerations in a document with two or more arrays to
+  encode; the files are now those of the C++ jdai.
+- Paths may be `bytes` in Python.
+
 ## jdai-rs 0.2.3 (Darth Maul)
 
 The changes of the C++ jdai 0.2.3, whose version number this release takes (there is no 0.2.1 or

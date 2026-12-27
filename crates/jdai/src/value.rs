@@ -1815,6 +1815,36 @@ impl Value {
         }
     }
 
+    /// The array, or `None` for another value: a test that, unlike
+    /// [`as_ndarray`](Value::as_ndarray), makes no error to throw away.
+    #[inline]
+    pub fn ndarray_ref(&self) -> Option<&NdArray> {
+        match self {
+            Value::Nd(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// A list's items, or `None` for another value (see
+    /// [`ndarray_ref`](Value::ndarray_ref)).
+    #[inline]
+    pub fn items_ref(&self) -> Option<&[Value]> {
+        match self {
+            Value::Array(a) => Some(&a.items),
+            _ => None,
+        }
+    }
+
+    /// An object's members, or `None` for another value (see
+    /// [`ndarray_ref`](Value::ndarray_ref)).
+    #[inline]
+    pub fn members_ref(&self) -> Option<&Members> {
+        match self {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
     /// The error for a value that is not what was asked for.
     fn wrong(&self, want: &str) -> Error {
         Error::Type(format!(

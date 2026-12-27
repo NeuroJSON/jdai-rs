@@ -118,7 +118,7 @@ impl MmapTable {
     /// Read a table from a value; `None` when `v` is not one (an array of
     /// `[string, value]` records with at least one path or an `MmapVersion`).
     pub fn from_value(v: &Value) -> Option<MmapTable> {
-        let items = v.as_array().ok()?;
+        let items = v.items_ref()?;
 
         if items.is_empty() {
             return None;
@@ -128,7 +128,7 @@ impl MmapTable {
         let mut table = false;
 
         for rec in items {
-            let r = rec.as_array().ok()?;
+            let r = rec.items_ref()?;
 
             if r.len() < 2 || !r[0].is_string() {
                 return None;
@@ -169,7 +169,7 @@ impl MmapTable {
 fn locator_numbers(v: &Value, out: &mut Vec<u64>) -> Option<()> {
     out.clear();
 
-    if let Ok(a) = v.as_ndarray() {
+    if let Some(a) = v.ndarray_ref() {
         if a.complex || !(a.dtype.is_integer() || a.dtype.is_float()) {
             return None;
         }
@@ -187,7 +187,7 @@ fn locator_numbers(v: &Value, out: &mut Vec<u64>) -> Option<()> {
         return Some(());
     }
 
-    let items = v.as_array().ok()?;
+    let items = v.items_ref()?;
 
     for x in items {
         if !x.is_number() {
@@ -1144,7 +1144,7 @@ pub fn mmap_lookup<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
 
     for s in &steps {
         v = if s.index {
-            let items = v.as_array().ok()?;
+            let items = v.items_ref()?;
             items.get(s.i as usize)?
         } else {
             v.get(&s.name)?

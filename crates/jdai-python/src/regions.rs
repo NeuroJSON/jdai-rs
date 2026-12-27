@@ -235,7 +235,7 @@ pub fn load_region(
         // the array's size from its _ArraySize_ annotation, when it has one
         if let Some(sz) = jdai::jdata::jdata_field(member.as_ref().unwrap(), "_ArraySize_") {
             if let Ok(s) = jdai::jdata::decode(sz, &d) {
-                if let Ok(items) = s.as_array() {
+                if let Some(items) = s.items_ref() {
                     for x in items {
                         if let Ok(n) = x.as_u64() {
                             size.push(n);
@@ -419,7 +419,7 @@ fn update_region_once(
     boxpy.set_item(subscript(&lo, &hi, &drop, &blo, py)?, values.clone())?;
 
     let nb = py_to_value(&boxpy, py)?;
-    let inplace = if let Ok(nd) = nb.as_ndarray() {
+    let inplace = if let Some(nd) = nb.ndarray_ref() {
         let nd = nd.clone();
         ca.write_tiles(&blo, &nd, &eo).map_err(jdai_err)?.0
     } else {

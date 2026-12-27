@@ -1763,7 +1763,7 @@ fn uniform(items: &[Value], t: &mut DType) -> bool {
 
 /// The members' keys when `v` is an object of at least one member.
 fn keys_of(v: &Value) -> Option<Vec<Key>> {
-    let m = v.as_object().ok()?;
+    let m = v.members_ref()?;
     if m.is_empty() {
         return None;
     }
@@ -1932,7 +1932,7 @@ fn records_of(v: &Value) -> Option<(Vec<&Value>, Vec<u64>)> {
 
     // the extents along the first item of each level
     while cur.is_array() {
-        let items = cur.as_array().ok()?;
+        let items = cur.items_ref()?;
         if items.len() < 2 {
             return None;
         }
@@ -1964,7 +1964,7 @@ fn collect<'a>(v: &'a Value, dims: &[u64], level: usize, recs: &mut Vec<&'a Valu
         return None;
     }
 
-    let items = v.as_array().ok()?;
+    let items = v.items_ref()?;
     for it in items {
         collect(it, dims, level + 1, recs)?;
     }

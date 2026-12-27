@@ -929,7 +929,7 @@ fn uints(w: &Value, out: &mut Vec<u64>) {
         Err(_) => return,
     };
 
-    if let Ok(a) = dv.as_ndarray() {
+    if let Some(a) = dv.ndarray_ref() {
         let cnt = a.numel();
         let mut v = vec![0u8; cnt * 8];
         ndops::convert(a.bytes(), a.dtype, &mut v, DType::Double, cnt);
@@ -938,7 +938,7 @@ fn uints(w: &Value, out: &mut Vec<u64>) {
             let x = f64::from_le_bytes(c.try_into().unwrap());
             out.push(x as u64);
         }
-    } else if let Ok(items) = dv.as_array() {
+    } else if let Some(items) = dv.items_ref() {
         for x in items {
             if let Ok(d) = x.as_double() {
                 out.push(d as u64);

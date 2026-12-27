@@ -1768,3 +1768,13 @@ def test_mostly_constant_volume_loads(codec, fmt):
         for x in (a, np.full_like(a, 7)):
             b = jdai.dumps({"a": x}, format=fmt, compression=codec, chunks={"shape": shape, "constants": True})
             assert np.array_equal(jdai.loads(b, format=fmt)["a"], x)
+
+
+def test_text_columns_beside_several_arrays_are_enumerations():
+    # (the arrays are compressed side by side; the text columns beside them once stayed lists)
+    d = {"a": np.arange(1000.0), "b": np.arange(1000.0) * 2, "t": ["x", "y", "z", "x"] * 50}
+    for fmt in ("bjdata", "json", "msgpack"):
+        s = jdai.dumps(d, format=fmt, compression="zlib")
+        assert b"_EnumKey_" in (s if isinstance(s, bytes) else s.encode())
+        r = jdai.loads(s, format=fmt)
+        assert r["t"] == d["t"] and np.array_equal(r["b"], d["b"])

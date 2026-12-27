@@ -161,7 +161,7 @@ impl Default for EncodeOptions {
 /// The keyword's value in an object, with or without jsonlab's name prefixes
 /// (`x0x5F` for MATLAB, `x` for Octave).
 pub fn jdata_field<'a>(v: &'a Value, keyword: &str) -> Option<&'a Value> {
-    let o = v.as_object().ok()?;
+    let o = v.members_ref()?;
     let kw = keyword.as_bytes();
 
     // the name itself first, then jsonlab's encodevarname forms of a leading
@@ -205,11 +205,11 @@ fn truthy(v: Option<&Value>) -> bool {
         return v.as_bool().unwrap_or(false);
     }
 
-    if let Ok(a) = v.as_ndarray() {
+    if let Some(a) = v.ndarray_ref() {
         return a.numel() > 0 && a.get(0) != 0.0;
     }
 
-    if let Ok(items) = v.as_array() {
+    if let Some(items) = v.items_ref() {
         if items.len() == 1 {
             return truthy(Some(&items[0]));
         }
@@ -230,7 +230,7 @@ fn method_of(v: Option<&Value>) -> String {
         return String::new();
     };
 
-    if let Ok(items) = v.as_array() {
+    if let Some(items) = v.items_ref() {
         let mut m = String::new();
 
         for (k, x) in items.iter().enumerate() {
@@ -263,7 +263,7 @@ fn methods_of(m: &str) -> Vec<String> {
 fn numbers(v: &Value, out: &mut Vec<f64>) -> Result<()> {
     if v.is_number() || v.is_bool() {
         out.push(v.as_double()?);
-    } else if let Ok(a) = v.as_ndarray() {
+    } else if let Some(a) = v.ndarray_ref() {
         let row = if a.order == Order::RowMajor || a.order_free() {
             Cow::Borrowed(a)
         } else {
@@ -275,7 +275,7 @@ fn numbers(v: &Value, out: &mut Vec<f64>) -> Result<()> {
         for k in 0..n {
             out.push(row.get(k));
         }
-    } else if let Ok(items) = v.as_array() {
+    } else if let Some(items) = v.items_ref() {
         for x in items {
             numbers(x, out)?;
         }
@@ -438,7 +438,7 @@ fn exact_ints(v: &Value, sign: bool, out: &mut Vec<u64>) -> Result<()> {
         return Ok(());
     }
 
-    if let Ok(items) = v.as_array() {
+    if let Some(items) = v.items_ref() {
         for x in items {
             exact_ints(x, sign, out)?;
         }
@@ -446,7 +446,7 @@ fn exact_ints(v: &Value, sign: bool, out: &mut Vec<u64>) -> Result<()> {
         return Ok(());
     }
 
-    if let Ok(a) = v.as_ndarray() {
+    if let Some(a) = v.ndarray_ref() {
         let row = if a.order == Order::RowMajor || a.order_free() {
             Cow::Borrowed(a)
         } else {
@@ -544,7 +544,7 @@ impl Payload<'_> {
 }
 
 fn payload_of(z: &Value) -> Result<Payload<'_>> {
-    if let Ok(a) = z.as_ndarray() {
+    if let Some(a) = z.ndarray_ref() {
         if a.dtype.size() == 1 && !a.complex {
             // borrow the array's bytes: no copy of the payload
             return Ok(Payload {
@@ -836,7 +836,7 @@ fn tile_into(
     // a byte string (uint8, or BJData's byte type B as pybj writes bytes) is a
     // compressed chunk; a typed array of any other type is the tile's elements,
     // uncompressed (special chunk)
-    if let Ok(r) = el.as_ndarray() {
+    if let Some(r) = el.ndarray_ref() {
         if r.dtype != DType::UInt8 && r.dtype != DType::Byte && !r.complex {
             if r.numel() * es != bytes {
                 return Err(bad(
@@ -1059,11 +1059,11 @@ impl<'a, 'b> Decoder<'a, 'b> {
     fn collect_here<'v>(v: &'v Value, jobs: &mut Vec<&'v Value>) {
         if Decoder::job_node(v) {
             jobs.push(v);
-        } else if let Ok(m) = v.as_object() {
+        } else if let Some(m) = v.members_ref() {
             for (_, x) in m {
                 Decoder::collect(x, jobs);
             }
-        } else if let Ok(items) = v.as_array() {
+        } else if let Some(items) = v.items_ref() {
             for x in items {
                 Decoder::collect(x, jobs);
             }
@@ -1243,7 +1243,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
     /// The pre-processed elements of `_ArrayData_` as bytes of type `dt`
     /// (row-major); `count` elements.
     fn raw_data(&self, data: &Value, dt: DType, count: usize, dst: &mut [u8]) -> Result<()> {
-        if let Ok(d) = data.as_ndarray() {
+        if let Some(d) = data.ndarray_ref() {
             if !d.complex {
                 if d.numel() != count {
                     return Err(bad("array data have the wrong number of elements"));
@@ -1471,7 +1471,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
 
         if size.is_empty() {
             // no size: the data's own shape
-            if let Some(d) = data.and_then(|d| d.as_ndarray().ok()) {
+            if let Some(d) = data.and_then(|d| d.ndarray_ref()) {
                 size = d.dims.clone();
             } else if let Some(d) = data {
                 let mut v = Vec::new();
@@ -1540,7 +1540,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
                 if big {
                     swap_elements(r.bytes_mut(), count, es);
                 }
-            } else if let Some(d) = data.and_then(|d| d.as_ndarray().ok()) {
+            } else if let Some(d) = data.and_then(|d| d.ndarray_ref()) {
                 let shares = d.dtype == dt
                     && d.numel() == numel as usize
                     && (if d.dims == size {
@@ -1759,7 +1759,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
         // nnz x R row-major: detect by the shape
         let mut transposed = false;
 
-        if let Some(d) = data.and_then(|d| d.as_ndarray().ok()) {
+        if let Some(d) = data.and_then(|d| d.ndarray_ref()) {
             if d.dims.len() == 2
                 && d.dims[0] == nnz as u64
                 && d.dims[1] == r as u64
@@ -1767,9 +1767,9 @@ impl<'a, 'b> Decoder<'a, 'b> {
             {
                 transposed = true;
             }
-        } else if let Some(items) = data.and_then(|d| d.as_array().ok()) {
+        } else if let Some(items) = data.and_then(|d| d.items_ref()) {
             if items.len() == nnz && nnz as u64 != r as u64 && nnz > 0 {
-                if let Ok(inner) = items[0].as_array() {
+                if let Some(inner) = items[0].items_ref() {
                     if inner.len() == r {
                         transposed = true;
                     }
@@ -1998,7 +1998,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
             return Ok(v.clone());
         }
 
-        if let Ok(items) = v.as_array() {
+        if let Some(items) = v.items_ref() {
             let mut out: Option<Vec<Value>> = None;
 
             for (k, x) in items.iter().enumerate() {
@@ -2089,7 +2089,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
             return self.any_members(v, changed);
         }
 
-        if let Ok(a) = v.as_ndarray() {
+        if let Some(a) = v.ndarray_ref() {
             if self.o.order != OrderMode::Keep {
                 let r = self.finish(a.clone());
                 *changed = true;
@@ -2116,9 +2116,9 @@ impl<'a, 'b> Decoder<'a, 'b> {
         let codes = jdata_field(&dv, "_EnumValue_").unwrap_or(c0).clone();
         let mut kv: Vec<Value> = Vec::new();
 
-        if let Ok(items) = keys.as_array() {
+        if let Some(items) = keys.items_ref() {
             kv = items.to_vec();
-        } else if let Ok(a) = keys.as_ndarray() {
+        } else if let Some(a) = keys.ndarray_ref() {
             for k in 0..a.numel() {
                 if a.dtype == DType::Char || a.dtype == DType::Byte {
                     kv.push(Value::string(String::from(a.bytes()[k] as char)));
@@ -2134,7 +2134,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
         let mut c: Vec<u64> = Vec::new();
         let dims;
 
-        if let Ok(a) = codes.as_ndarray() {
+        if let Some(a) = codes.ndarray_ref() {
             let row = if a.order_free() {
                 Cow::Borrowed(a)
             } else {
@@ -2154,7 +2154,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
                     c.push(d as u64);
                 }
             }
-        } else if let Ok(items) = codes.as_array() {
+        } else if let Some(items) = codes.items_ref() {
             for x in items {
                 if !x.is_number() {
                     return Err(bad("_EnumValue_ holds a value that is not a code"));
@@ -2275,6 +2275,8 @@ fn uint_row(d: &[u64]) -> Value {
 /// The encoder: writes NDArrays as annotations where they need one.
 struct Encoder<'a> {
     o: &'a EncodeOptions,
+    /// The annotations made already, in visit order, and how many are used.
+    pre: Option<(&'a [EncSlot], AtomicUsize)>,
 }
 
 impl Encoder<'_> {
@@ -2742,27 +2744,29 @@ impl Encoder<'_> {
 
     /// The arrays of a tree that need an annotation, in the order
     /// [`Encoder::any`] visits them.
-    fn collect<'v>(o: &EncodeOptions, v: &'v Value, jobs: &mut Vec<&'v NdArray>) {
-        crate::stack::guard(|| Self::collect_here(o, v, jobs))
+    fn collect<'v>(&self, v: &'v Value, jobs: &mut Vec<&'v NdArray>) {
+        if v.is_array() || v.is_object() {
+            crate::stack::guard(|| self.collect_here(v, jobs));
+        } else {
+            self.collect_here(v, jobs);
+        }
     }
 
-    fn collect_here<'v>(o: &EncodeOptions, v: &'v Value, jobs: &mut Vec<&'v NdArray>) {
-        let e = Encoder { o };
-
-        if let Ok(a) = v.as_ndarray() {
-            if e.needs(a) {
+    fn collect_here<'v>(&self, v: &'v Value, jobs: &mut Vec<&'v NdArray>) {
+        if let Some(a) = v.ndarray_ref() {
+            if self.needs(a) {
                 jobs.push(a);
             }
-        } else if let Ok(items) = v.as_array() {
+        } else if let Some(items) = v.items_ref() {
             for x in items {
-                Encoder::collect(o, x, jobs);
+                self.collect(x, jobs);
             }
-        } else if let Ok(m) = v.as_object() {
+        } else if let Some(m) = v.members_ref() {
             for (name, x) in m {
                 // a _ByteStream_ member's payload is written as it is, never
                 // annotated: it is not a job (C++ collect skips it too)
                 if !byte_stream_member(name, x) {
-                    Encoder::collect(o, x, jobs);
+                    self.collect(x, jobs);
                 }
             }
         }
@@ -2859,11 +2863,11 @@ impl Encoder<'_> {
     }
 
     fn plain_here(&self, v: &Value) -> bool {
-        if let Ok(a) = v.as_ndarray() {
+        if let Some(a) = v.ndarray_ref() {
             return !self.needs(a);
         }
 
-        if let Ok(arr) = v.as_array() {
+        if let Some(arr) = v.items_ref() {
             if self.o.enums && (arr.len() as u64) >= self.o.enum_min {
                 for x in arr {
                     if x.is_string() {
@@ -2876,11 +2880,11 @@ impl Encoder<'_> {
                 }
             }
 
-            return arr.iter().all(|x| self.plain(x));
+            return arr.iter().all(|x| plain_scalar(x) || self.plain(x));
         }
 
-        if let Ok(m) = v.as_object() {
-            return m.iter().all(|(_, x)| self.plain(x));
+        if let Some(m) = v.members_ref() {
+            return m.iter().all(|(_, x)| plain_scalar(x) || self.plain(x));
         }
 
         true
@@ -2913,9 +2917,18 @@ impl Encoder<'_> {
     }
 
     fn any_here(&self, v: &Value) -> Result<Value> {
-        if let Ok(a) = v.as_ndarray() {
+        if let Some(a) = v.ndarray_ref() {
             if !self.needs(a) {
                 return Ok(v.clone());
+            }
+
+            if let Some((done, next)) = &self.pre {
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                return done[k]
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap_or_else(|| Err(bad("an array was not encoded")));
             }
 
             return self.annotate(a);
@@ -2929,7 +2942,7 @@ impl Encoder<'_> {
 
         // a list or object is built again only from its first changed item:
         // else it is shared as it is
-        if let Ok(arr) = v.as_array() {
+        if let Some(arr) = v.items_ref() {
             let mut items: Option<Vec<Value>> = None;
 
             for (k, x) in arr.iter().enumerate() {
@@ -2945,12 +2958,14 @@ impl Encoder<'_> {
             }
 
             return match items {
+                // (a struct array's mark is kept)
+                Some(items) if v.is_records() => Ok(Value::records(items)),
                 Some(items) => Ok(Value::list(items)),
                 None => Ok(v.clone()),
             };
         }
 
-        if let Ok(obj) = v.as_object() {
+        if let Some(obj) = v.members_ref() {
             let mut m: Option<Vec<(Key, Value)>> = None;
 
             for (k, (name, x)) in obj.iter().enumerate() {
@@ -2993,6 +3008,14 @@ fn byte_stream_member(name: &Key, x: &Value) -> bool {
             .is_ok_and(|a| !a.complex && a.dtype.size() == 1 && a.dtype != DType::Char)
 }
 
+/// Whether a value has nothing inside it to encode.
+fn plain_scalar(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Number(_) | Value::String(_) | Value::Null | Value::Bool(_)
+    )
+}
+
 /// Whether an encoded value is the input itself (shared, not rebuilt): the
 /// payload pointer equal, as C++ `Value::same`.
 fn kept(x: &Value, y: &Value) -> bool {
@@ -3003,6 +3026,10 @@ fn kept(x: &Value, y: &Value) -> bool {
         (Value::Nd(a), Value::Nd(b)) => Arc::ptr_eq(a, b),
         (Value::Ext(a), Value::Ext(b)) => Arc::ptr_eq(a, b),
         (Value::BigNum(a), Value::BigNum(b)) => a.same(b),
+        // (nothing here changes one of these into another)
+        (Value::Null, Value::Null)
+        | (Value::Bool(_), Value::Bool(_))
+        | (Value::Number(_), Value::Number(_)) => true,
         _ => false,
     }
 }
@@ -3285,14 +3312,14 @@ pub fn auto_chunks(dims: &[u64], elem_bytes: usize) -> Vec<u64> {
 ///
 /// When an array cannot be compressed by the chosen method.
 pub fn encode(v: &Value, o: &EncodeOptions) -> Result<Value> {
-    let e = Encoder { o };
+    let mut e = Encoder { o, pre: None };
 
     if e.plain(v) {
         return Ok(v.clone()); // nothing to encode (a document of plain values)
     }
 
     let mut jobs = Vec::new();
-    Encoder::collect(o, v, &mut jobs);
+    e.collect(v, &mut jobs);
 
     if jobs.len() < 2 || threads() < 2 {
         return e.any(v);
@@ -3304,13 +3331,14 @@ pub fn encode(v: &Value, o: &EncodeOptions) -> Result<Value> {
         .map(|_| Arc::new(Mutex::new(None)))
         .collect();
     let fail = AtomicBool::new(false);
+    let one = |k: usize| Encoder { o, pre: None }.annotate(jobs[k]);
 
     on_threads(jobs.len(), 0, |k| {
         if fail.load(Ordering::Relaxed) {
             return;
         }
 
-        let r = e.annotate(jobs[k]);
+        let r = one(k);
 
         if r.is_err() {
             fail.store(true, Ordering::Relaxed);
@@ -3323,77 +3351,8 @@ pub fn encode(v: &Value, o: &EncodeOptions) -> Result<Value> {
         return Err(bad("an array could not be encoded"));
     }
 
-    let at = AtomicUsize::new(0);
-    splice_encoded(v, &done, &at, o)
-}
-
-/// Replace the arrays of `v` with their annotated forms (the parallel encode's
-/// results), in visit order: the nodes that need an annotation take the next
-/// result, the others pass through.
-fn splice_encoded(
-    v: &Value,
-    done: &[Arc<Mutex<Option<Result<Value>>>>],
-    at: &AtomicUsize,
-    o: &EncodeOptions,
-) -> Result<Value> {
-    let e = Encoder { o };
-
-    if let Ok(a) = v.as_ndarray() {
-        if !e.needs(a) {
-            return Ok(v.clone());
-        }
-
-        let k = at.fetch_add(1, Ordering::Relaxed);
-        return done[k]
-            .lock()
-            .unwrap()
-            .take()
-            .unwrap_or_else(|| Err(bad("an array was not encoded")));
-    }
-
-    if let Ok(items) = v.as_array() {
-        let mut out: Option<Vec<Value>> = None;
-
-        for (k, x) in items.iter().enumerate() {
-            let nx = splice_encoded(x, done, at, o)?;
-
-            if out.is_none() && !kept(&nx, x) {
-                out = Some(items[..k].to_vec());
-            }
-
-            if let Some(out) = &mut out {
-                out.push(nx);
-            }
-        }
-
-        return match out {
-            Some(out) => Ok(Value::list(out)),
-            None => Ok(v.clone()),
-        };
-    }
-
-    if let Ok(m) = v.as_object() {
-        let mut out: Option<Vec<(Key, Value)>> = None;
-
-        for (k, (name, x)) in m.iter().enumerate() {
-            let nx = splice_encoded(x, done, at, o)?;
-
-            if out.is_none() && !kept(&nx, x) {
-                out = Some(m[..k].to_vec());
-            }
-
-            if let Some(out) = &mut out {
-                out.push((name.clone(), nx));
-            }
-        }
-
-        return match out {
-            Some(out) => Ok(Value::map(out)),
-            None => Ok(v.clone()),
-        };
-    }
-
-    Ok(v.clone())
+    e.pre = Some((&done, AtomicUsize::new(0)));
+    e.any(v)
 }
 
 /// A decoded sparse array: its size and nonzeros (0-based indices).
@@ -3579,11 +3538,11 @@ mod tests {
     /// The numbers of an NDArray or a list, as u64 (the encoder writes chunk
     /// shapes and sizes as typed NDArrays, jsonlab's readers as lists)
     fn uints(v: &Value) -> Vec<u64> {
-        if let Ok(a) = v.as_ndarray() {
+        if let Some(a) = v.ndarray_ref() {
             return (0..a.numel()).map(|k| a.get(k) as u64).collect();
         }
 
-        if let Ok(items) = v.as_array() {
+        if let Some(items) = v.items_ref() {
             return items.iter().map(|x| x.as_u64().unwrap()).collect();
         }
 

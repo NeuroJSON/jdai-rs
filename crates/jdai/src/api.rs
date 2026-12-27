@@ -1272,7 +1272,7 @@ fn write_save(path: &str, v: &Value, so: &SaveOptions) -> Result<()> {
         && !so.binary.ubjson
         && !so.binary.compact
     {
-        if let Ok(a) = v.as_ndarray() {
+        if let Some(a) = v.ndarray_ref() {
             let in_order = a.order == Order::RowMajor
                 || a.order_free()
                 || (a.order == Order::ColMajor && so.binary.keep_order);
@@ -1707,7 +1707,7 @@ pub fn update(path: &str, target: &str, v: &Value, o: &SaveOptions) -> Result<()
     // (C++ `api.cpp`'s `update_tiles`); otherwise, or when a chunk does not
     // fit, updated below
     if uo.format != Format::Json {
-        if let Ok(a) = v.as_ndarray() {
+        if let Some(a) = v.ndarray_ref() {
             let mut ca = crate::chunks::ChunkedArray::default();
 
             if ca

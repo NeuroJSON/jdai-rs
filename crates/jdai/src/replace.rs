@@ -95,7 +95,7 @@ pub fn stub_ref(v: &Value) -> Result<Option<u64>> {
         return Ok(None);
     }
 
-    let Some((name, r)) = v.as_object().ok().and_then(|m| m.first()) else {
+    let Some((name, r)) = v.members_ref().and_then(|m| m.first()) else {
         return Ok(None);
     };
 
@@ -130,11 +130,11 @@ pub fn replacement_record(v: &Value) -> Option<&str> {
 /// Whether `v` is a JSON-Mmap table as a value: a list of records whose first
 /// is `["MmapVersion", ...]` (C++ `api.cpp`'s `mmap_table_value`).
 pub fn mmap_table_value(v: &Value) -> bool {
-    let Some(items) = v.as_array().ok() else {
+    let Some(items) = v.items_ref() else {
         return false;
     };
 
-    let Some(first) = items.first().and_then(|f| f.as_array().ok()) else {
+    let Some(first) = items.first().and_then(|f| f.items_ref()) else {
         return false;
     };
 
@@ -527,7 +527,7 @@ pub fn resolve_moved(
 /// [`Error::Malformed`](crate::error::Error) when a stub names no record
 /// replacing it, or a record's value is a stub of its own (a chain).
 pub fn jdata_replace(roots: &mut Value) -> Result<bool> {
-    let Some(items) = roots.as_array().ok() else {
+    let Some(items) = roots.items_ref() else {
         return Ok(false);
     };
 
