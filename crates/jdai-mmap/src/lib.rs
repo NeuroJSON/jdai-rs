@@ -256,6 +256,10 @@ impl std::fmt::Debug for ForeignOwner {
 /// 4 KiB base pages).
 const HUGE: usize = 2 << 20;
 
+/// The smallest page there is.
+#[cfg(target_os = "linux")]
+const PAGE: usize = 4096;
+
 /// Zeroed anonymous memory for a large array (C++ value.cpp's
 /// `allocate_bytes` large path): a private anonymous mapping, its usable range
 /// aligned to 2 MiB and advised `MADV_HUGEPAGE` while the kernel has free 2 MiB
@@ -269,20 +273,12 @@ const HUGE: usize = 2 << 20;
 /// needs no direct dependency on `memmap2`.
 pub struct AnonBuf {
     // always Some; an Option only so that Drop can hand the mapping to the
-    // spare slot
+    // cache
     map: Option<memmap2::MmapMut>,
     off: usize,
     len: usize,
 }
 
-/// The largest mapping kept for reuse when its buffer is dropped.
-const SPARE_MAX: usize = 128 << 20;
-
-/// One freed mapping kept for the next large buffer (as glibc's malloc keeps
-/// a freed block for the next allocation of its size): a load after a save,
-/// or one load after another, then reuses memory that is already faulted in
-/// instead of faulting a fresh mapping page by page. At most one mapping of
-/// at most `SPARE_MAX` bytes is held.
 /// The machine's physical memory in bytes, or `None` where it cannot be told
 /// (Windows, WebAssembly).
 ///
@@ -326,9 +322,72 @@ pub fn check_fits_memory(len: usize) -> io::Result<()> {
     }
 }
 
-fn spare() -> &'static Mutex<Option<memmap2::MmapMut>> {
-    static SPARE: OnceLock<Mutex<Option<memmap2::MmapMut>>> = OnceLock::new();
-    SPARE.get_or_init(|| Mutex::new(None))
+/// Freed mappings, kept for the next large buffers (as C++ value.cpp's
+/// `BufferCache`): a load after a save, or one load after another, then reuses
+/// memory that is already faulted in instead of having the system map and clear
+/// new memory page by page.
+struct Cache {
+    /// The latest freed last.
+    spare: Vec<memmap2::MmapMut>,
+    /// The bytes of `spare`.
+    held: usize,
+    /// The most `held` may be.
+    max: usize,
+}
+
+/// The most the cache holds unless [`set_buffer_cache`] says otherwise.
+const CACHE_DEFAULT: usize = if cfg!(target_pointer_width = "64") {
+    256 << 20
+} else {
+    0
+};
+
+static CACHE: Mutex<Cache> = Mutex::new(Cache {
+    spare: Vec::new(),
+    held: 0,
+    max: CACHE_DEFAULT,
+});
+
+impl Cache {
+    /// Take the oldest mappings out until at most `most` bytes are held; the
+    /// caller unmaps them, outside the lock.
+    fn shrink(&mut self, most: usize) -> Vec<memmap2::MmapMut> {
+        let mut k = 0;
+
+        while self.held > most {
+            self.held -= self.spare[k].len();
+            k += 1;
+        }
+
+        self.spare.drain(..k).collect()
+    }
+
+    /// The smallest mapping of `span` to 1.25 `span` bytes, the latest freed
+    /// among equals.
+    fn take(&mut self, span: usize) -> Option<memmap2::MmapMut> {
+        let (k, _) = self
+            .spare
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, m)| m.len() >= span && m.len() - span <= span / 4)
+            .min_by_key(|(_, m)| m.len())?;
+        let m = self.spare.remove(k);
+        self.held -= m.len();
+        Some(m)
+    }
+}
+
+/// The most memory, in bytes, that freed large arrays keep for the next ones
+/// (256 MiB unless set; none on 32-bit systems). Memory held beyond the new
+/// limit is unmapped; 0 unmaps all and keeps none.
+pub fn set_buffer_cache(bytes: usize) {
+    if let Ok(mut c) = CACHE.lock() {
+        c.max = bytes;
+        let old = c.shrink(bytes);
+        drop(c);
+        drop(old);
+    }
 }
 
 impl AnonBuf {
@@ -363,8 +422,8 @@ impl AnonBuf {
         })
     }
 
-    /// `len` bytes, from the spare mapping a dropped buffer left when it is
-    /// large enough (and not more than twice the size), else fresh and zeroed.
+    /// `len` bytes, from a mapping a dropped buffer left when one is large
+    /// enough (and not more than a quarter larger), else fresh and zeroed.
     /// The flag says which: reused bytes hold whatever was there, so a caller
     /// that needs zeros clears them (a caller that overwrites them all does
     /// not).
@@ -378,23 +437,26 @@ impl AnonBuf {
             .checked_add(HUGE)
             .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "size overflows"))?;
 
-        if let Ok(mut slot) = spare().lock() {
-            if slot
-                .as_ref()
-                .is_some_and(|m| m.len() >= span && m.len() <= 2 * span)
-            {
-                let map = slot.take().expect("checked above");
-                let addr = map.as_ptr() as usize;
-                let off = (HUGE - addr % HUGE) % HUGE;
-                return Ok((
-                    AnonBuf {
-                        map: Some(map),
-                        off,
-                        len,
-                    },
-                    false,
-                ));
+        let old = CACHE.lock().ok().and_then(|mut c| c.take(span));
+
+        if let Some(mut map) = old {
+            // the kernel may take back a page given to it (see `drop`) until
+            // the page is written: one write each, and the contents stay
+            #[cfg(target_os = "linux")]
+            for b in map.iter_mut().step_by(PAGE) {
+                *b = 0;
             }
+
+            let addr = map.as_ptr() as usize;
+            let off = (HUGE - addr % HUGE) % HUGE;
+            return Ok((
+                AnonBuf {
+                    map: Some(map),
+                    off,
+                    len,
+                },
+                false,
+            ));
         }
 
         Ok((AnonBuf::zeroed(len)?, true))
@@ -428,16 +490,36 @@ impl AnonBuf {
 }
 
 impl Drop for AnonBuf {
-    /// A mapping of at most `SPARE_MAX` bytes goes to the spare slot
-    /// (replacing what was there, which is unmapped); a larger one is unmapped.
+    /// The mapping goes to the cache, the oldest ones unmapped for it; one
+    /// larger than the whole cache is unmapped.
     fn drop(&mut self) {
-        if let Some(m) = self.map.take() {
-            if m.len() <= SPARE_MAX {
-                if let Ok(mut slot) = spare().lock() {
-                    let old = slot.replace(m);
-                    drop(slot);
-                    drop(old);
-                }
+        let Some(m) = self.map.take() else {
+            return;
+        };
+
+        if CACHE.lock().map_or(true, |c| m.len() > c.max) {
+            return;
+        }
+
+        // the kernel may take its pages back when memory runs short
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: the range is the whole of this private anonymous mapping,
+            // which nothing borrows any more. Its contents are not relied on:
+            // `reuse_or_zeroed` writes every page before it hands them out,
+            // after which the kernel leaves them alone.
+            let _ = unsafe { m.unchecked_advise(memmap2::UncheckedAdvice::Free) };
+        }
+
+        if let Ok(mut c) = CACHE.lock() {
+            // (the limit may have changed since)
+            if m.len() <= c.max {
+                let room = c.max - m.len();
+                let old = c.shrink(room);
+                c.held += m.len();
+                c.spare.push(m);
+                drop(c);
+                drop(old);
             }
         }
     }
@@ -504,26 +586,47 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_mapping_is_reused_once_and_said_to_be() {
-        // (the spare slot is process-wide: other tests may take it between
-        // these steps, so only what this test can rely on is checked)
-        let mut a = AnonBuf::zeroed(6 << 20).unwrap();
-        a.as_mut_bytes()[123] = 9;
+    fn dropped_mappings_are_reused() {
+        // (the cache is process-wide: no other test here frees or takes
+        // mappings of these sizes)
+        let at = |a: &AnonBuf| a.as_bytes().as_ptr() as usize;
+        let mut a = AnonBuf::zeroed(40 << 20).unwrap();
+        let mut b = AnonBuf::zeroed(48 << 20).unwrap();
+        a.as_mut_bytes().fill(9);
+        b.as_mut_bytes().fill(9);
+        let (pa, pb) = (at(&a), at(&b));
         drop(a);
-        let (b, fresh) = AnonBuf::reuse_or_zeroed(6 << 20).unwrap();
-        assert_eq!(b.len(), 6 << 20);
-        assert_eq!(b.as_bytes().as_ptr() as usize % HUGE, 0);
-        if fresh {
-            assert!(b.as_bytes().iter().all(|&x| x == 0), "fresh is zeroed");
-        }
-        // a much smaller request does not take a large spare
         drop(b);
-        let (c, fresh_small) = AnonBuf::reuse_or_zeroed(1 << 20).unwrap();
-        assert!(
-            fresh_small,
-            "a spare more than twice the size is left alone"
-        );
-        assert!(c.as_bytes().iter().all(|&x| x == 0));
+
+        // both are kept, and the smallest that fits is taken
+        let (a, fresh) = AnonBuf::reuse_or_zeroed(39 << 20).unwrap();
+        assert!(!fresh);
+        assert_eq!((at(&a), a.len()), (pa, 39 << 20));
+        let (b, fresh) = AnonBuf::reuse_or_zeroed(39 << 20).unwrap();
+        assert!(!fresh);
+        assert_eq!(at(&b), pb);
+        let (c, fresh) = AnonBuf::reuse_or_zeroed(39 << 20).unwrap();
+        assert!(fresh && at(&c) != pa && at(&c) != pb);
+        assert!(c.as_bytes().iter().all(|&x| x == 0), "fresh is zeroed");
+
+        // a much smaller request does not take a large one
+        drop(c);
+        let (d, fresh) = AnonBuf::reuse_or_zeroed(20 << 20).unwrap();
+        assert!(fresh);
+        assert_eq!(at(&d) % HUGE, 0);
+
+        // the oldest go when the cache is full, all of them at 0
+        set_buffer_cache(100 << 20);
+        drop(a);
+        drop(b);
+        drop(d);
+        assert!(CACHE.lock().unwrap().held <= 100 << 20);
+        assert_ne!(CACHE.lock().unwrap().spare.len(), 0);
+        set_buffer_cache(0);
+        assert_eq!(CACHE.lock().unwrap().held, 0);
+        drop(AnonBuf::zeroed(5 << 20).unwrap());
+        assert_eq!(CACHE.lock().unwrap().spare.len(), 0);
+        set_buffer_cache(CACHE_DEFAULT);
     }
 
     #[test]

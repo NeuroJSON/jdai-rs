@@ -549,6 +549,13 @@ fn set_threads(n: i32) {
     jdai_codecs::parallel::set_threads(n);
 }
 
+/// The most memory, in bytes, that freed large arrays keep for the next ones
+/// (default 256 MiB; 0: none).
+#[pyfunction]
+fn set_buffer_cache(bytes: usize) {
+    ::jdai::set_buffer_cache(bytes);
+}
+
 /// Testing only, as in the C++ binding: whether `save`/`dumps` write BJData
 /// straight from the Python objects or through a jdai tree. This port always
 /// takes the tree path — which writes the same bytes — so the switch is
@@ -576,6 +583,7 @@ fn jdai(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(regions::update_region, m)?)?;
     m.add_function(wrap_pyfunction!(threads, m)?)?;
     m.add_function(wrap_pyfunction!(set_threads, m)?)?;
+    m.add_function(wrap_pyfunction!(set_buffer_cache, m)?)?;
     m.add_function(wrap_pyfunction!(_set_direct, m)?)?;
     Ok(())
 }

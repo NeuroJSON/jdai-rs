@@ -1744,3 +1744,27 @@ def test_half_complex_arrays_own_their_data():
         assert a.dtype == np.complex64 and a.flags["OWNDATA"]
         assert a.tolist() == jdai.loads(doc % ("double", order), format="json").tolist()
         del junk
+
+
+def test_set_buffer_cache():
+    # what freed large arrays keep: any limit, the same values
+    a = np.arange(1 << 20, dtype="f8")
+    b = jdai.dumps({"a": a}, compression="zstd")
+    try:
+        for most in (0, 16 << 20, 256 << 20):
+            jdai.set_buffer_cache(most)
+            for _ in range(3):
+                assert np.array_equal(jdai.loads(b)["a"], a)
+    finally:
+        jdai.set_buffer_cache(256 << 20)
+
+@pytest.mark.parametrize("codec", ["lz4", "zlib", "zstd", "base64"])
+@pytest.mark.parametrize("fmt", ["bjdata", "json", "msgpack"])
+def test_mostly_constant_volume_loads(codec, fmt):
+    # tiles of one value are a number each: they fill the array, not the codec's few bytes
+    a = np.zeros((256, 256, 256), "u1")
+    a[:32, :32, :32] = np.random.default_rng(0).integers(0, 255, (32, 32, 32))
+    for shape in ([32, 32, 32], [32, 32]):
+        for x in (a, np.full_like(a, 7)):
+            b = jdai.dumps({"a": x}, format=fmt, compression=codec, chunks={"shape": shape, "constants": True})
+            assert np.array_equal(jdai.loads(b, format=fmt)["a"], x)

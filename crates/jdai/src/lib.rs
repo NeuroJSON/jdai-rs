@@ -65,4 +65,5 @@ pub mod yaml_events;
 
 pub use dtype::DType;
 pub use error::{Error, Result};
+pub use jdai_mmap::set_buffer_cache;
 pub use value::{FromValue, Owner, Str, ToValue, Value};

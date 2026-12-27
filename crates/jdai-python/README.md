@@ -518,6 +518,7 @@ The module is tested with the C++ module's own test suite, `tests/python/test_jd
 | `repack(path, out=None, slack=16)` | rewrite a file compactly after updates |
 | `moved_fraction(path)` | the share of a file that updates moved or left behind |
 | `threads()`, `set_threads(n)` | the number of threads |
+| `set_buffer_cache(bytes)` | the most memory that freed large arrays keep for the next ones (256 MiB by default; 0: none) |
 | `Extension(type, data)` | a BJData extension value |
 | `JdaiError` | the exception for bad input (a `ValueError`) |
 | `__version__` | the version, e.g. `'0.2.3'` |

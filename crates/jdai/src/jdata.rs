@@ -1515,8 +1515,9 @@ impl<'a, 'b> Decoder<'a, 'b> {
         if !cpx && self.direct(order, &size) {
             // straight into the result's memory; faulted in as it is written
             // when the payload might not fill it (see `loose_size`)
-            let mut r = if loose_size(total, zd, &method) {
-                NdArray::make_lazy(dt, &size, order, false)?
+            let mut r = if zd.is_some() {
+                // (`inflated` writes every byte, or fails)
+                NdArray::make_to_fill(dt, &size, order, loose_size(total, zd, &method))?
             } else {
                 NdArray::make(dt, &size, order, false)?
             };

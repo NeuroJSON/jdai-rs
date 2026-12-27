@@ -237,6 +237,24 @@ impl Buffer {
         Ok(Buffer::Owned(try_zeroed_vec(n)?))
     }
 
+    /// `n` bytes for a caller that writes all of them: what they hold until then
+    /// is arbitrary (a reused buffer's old contents). `lazy`: the pages of new
+    /// memory are faulted in only as they are written, as
+    /// [`Buffer::try_lazy_zeroed`].
+    pub(crate) fn try_to_fill(n: usize, lazy: bool) -> Result<Buffer> {
+        if n >= LARGE {
+            if let Ok((mut a, fresh)) = jdai_mmap::AnonBuf::reuse_or_zeroed(n) {
+                if fresh && !lazy {
+                    touch_pages(a.as_mut_bytes());
+                }
+
+                return Ok(Buffer::Large(a));
+            }
+        }
+
+        Ok(Buffer::Owned(try_zeroed_vec(n)?))
+    }
+
     /// `n` zeroed bytes.
     pub fn zeroed(n: usize) -> Buffer {
         Buffer::large(n, true).unwrap_or_else(|| Buffer::Owned(vec![0u8; n]))
@@ -449,6 +467,23 @@ impl NdArray {
             .ok_or_else(|| Error::OutOfRange("the array is too large".into()))?;
         a.dims = dims.to_vec();
         a.buf = Buffer::try_lazy_zeroed(n)?;
+        Ok(a)
+    }
+
+    /// [`NdArray::make`] for a caller that writes every element: what they hold
+    /// until then is arbitrary (see [`Buffer::try_to_fill`]).
+    pub(crate) fn make_to_fill(
+        dtype: DType,
+        dims: &[u64],
+        order: Order,
+        lazy: bool,
+    ) -> Result<NdArray> {
+        let mut a = NdArray::make(dtype, &[0], order, false)?;
+        let n = NdArray::count(dims)?
+            .checked_mul(dtype.size())
+            .ok_or_else(|| Error::OutOfRange("the array is too large".into()))?;
+        a.dims = dims.to_vec();
+        a.buf = Buffer::try_to_fill(n, lazy)?;
         Ok(a)
     }
 

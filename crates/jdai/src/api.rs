@@ -2980,6 +2980,56 @@ mod tests {
     }
 
     #[test]
+    fn arrays_decoded_into_reused_memory() {
+        // C++ `test_api.cpp`'s `buffer_cache`: the old contents of a freed large buffer never
+        // show, whichever codec, one payload, blocks or tiles, a tile of one value included
+        let dir = std::env::temp_dir().join(format!("jdai-reuse-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.pmat");
+        let p = p.to_str().unwrap();
+        let n = 1usize << 20;
+        let mut a = NdArray::make(DType::Double, &[1024, 1024], Order::RowMajor, false).unwrap();
+        for (k, b) in a.bytes_mut().chunks_exact_mut(8).enumerate() {
+            let x = if k < n / 2 { 0.0 } else { (k / 7) as f64 };
+            b.copy_from_slice(&x.to_le_bytes());
+        }
+
+        for method in ["zlib", "gzip", "zstd", "lz4", "lz4hc", "base64"] {
+            for (shuffle, chunks) in [
+                (0, vec![]),
+                (8, vec![]),
+                (0, vec![256, 256]),
+                (8, vec![512]),
+            ] {
+                let mut so = SaveOptions::default();
+                so.jdata.compression = method.to_string();
+                so.jdata.shuffle = shuffle;
+                so.jdata.chunk_constants = !chunks.is_empty();
+                so.jdata.chunks = chunks.clone();
+                save(
+                    p,
+                    &Value::map(vec![("a".to_string(), Value::nd(a.clone()))]),
+                    &so,
+                )
+                .unwrap();
+
+                for _ in 0..2 {
+                    let mut old =
+                        NdArray::make(DType::Double, &[n as u64], Order::RowMajor, false).unwrap();
+                    old.bytes_mut().fill(0xA5);
+                    drop(old);
+                    let r = load(p, &LoadOptions::default()).unwrap();
+                    let r = r.get("a").unwrap().as_ndarray().unwrap();
+                    let same = r.to_order(Order::RowMajor).bytes() == a.bytes();
+                    assert!(same, "{method} {shuffle} {chunks:?}");
+                }
+            }
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_chunk_index_of_4_or_8_bytes() {
         // C++ `test_more.cpp`'s `chunk_index_of_4_or_8_bytes`: offsets are uint32 when all
         // fit, else (or when a chunk's size is not known first) uint64; both are read, and an
