@@ -2,9 +2,9 @@
 
 The newest release comes first; the [README](README.md) introduces jdai-rs.
 
-## Not released yet
+## jdai-rs 0.3.0 (Count Dooku)
 
-What the C++ jdai gained after its 0.2.3, and fixes.
+The changes of the C++ jdai 0.3.0, whose version number this release takes, and fixes.
 
 - **Documents load 3 to 5 times faster in Python**: the JSON, BJData, UBJSON and MessagePack readers
   build Python's objects as they read, with no `Value` tree in between. In Rust, `api::load_to` and

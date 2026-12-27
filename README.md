@@ -5,7 +5,7 @@
 - **Copyright:** (C) 2026 Qianqian Fang \<q.fang at neu.edu\>
 - **License:** BSD 3-Clause License or GNU General Public License version 3 or later, at your
   choice; see LICENSE_BSD.txt and LICENSE_GPLv3.txt
-- **Version:** 0.2.3 (Darth Maul)
+- **Version:** 0.3.0 (Count Dooku)
 - **URL:** https://neurojson.org/Page/jdai
 - **Github:** https://github.com/NeuroJSON/jdai-rs
 - **Acknowledgement:** This project is part of the [NeuroJSON project](https://neurojson.org)
@@ -45,18 +45,19 @@
 
 ## What's New
 
-jdai-rs 0.2.3 (Darth Maul) catches up with the C++ jdai 0.2.3, whose version number it takes; upgrading
-is recommended for all users. Compared to 0.2.0:
+jdai-rs 0.3.0 (Count Dooku) has the changes of the C++ jdai 0.3.0; upgrading is recommended for all
+users. Compared to 0.2.3:
 
-- **Reading without holding the document**: JSON, BJData, UBJSON, MessagePack and YAML can be read as
-  events, in the memory of the longest string and the nesting depth (`json_events`, `binary_events`,
-  `yaml_events`).
-- **Faster compressed arrays**: large shuffled arrays are stored in blocks; with zstd, 256 MB of
-  doubles load 1.3 times faster, in a file about 4% larger (`chunks=False` keeps the smallest file).
-  Existing files load as before.
-- **Faster YAML**: long documents no longer take time that grows with the square of their length.
-- **Safer with malformed files**: small damaged or hostile BJData, UBJSON and YAML files can no longer
-  ask for gigabytes of memory.
+- **Faster documents in Python**: JSON, BJData, UBJSON and MessagePack documents load 3 to 5 times
+  faster, and save 2 to 5 times faster.
+- **Faster large arrays**: compressed arrays are decompressed into the memory of earlier, freed ones, of
+  which up to 256 MiB is kept (`set_buffer_cache` changes the limit).
+- **Smaller chunk indexes**: half the size when every offset fits in 4 bytes. Existing files load as before.
+- **Fixed**: chunked volumes of mostly constant tiles, saved with lz4 or base64, are no longer refused.
+
+Version 0.2.3 was not published on crates.io. Coming from 0.2.0, there is also: reading a document as
+events, faster loads of large shuffled arrays, faster YAML, and limits on the memory that malformed
+files can ask for.
 
 [CHANGELOG.md](https://github.com/NeuroJSON/jdai-rs/blob/main/CHANGELOG.md) has the details, and the
 changes of earlier releases.
@@ -136,7 +137,7 @@ To use the library in your own Rust project, add it as a dependency:
 
 ```toml
 [dependencies]
-jdai = "0.2"
+jdai = "0.3"
 ```
 
 The library, its codecs (`jdai-codecs`), JSON-Mmap (`jdai-mmap`) and `jdaiconv` are on
@@ -517,7 +518,7 @@ jdai-rs is a port, not a new format: the C++ jdai is the reference for every str
 behaviour, and the two are checked against each other.
 
 - **Files:** for every format, codec, shuffle and tile setting, jdai-rs writes the same bytes
-  as the C++ jdai (0.2.3; earlier versions stored large shuffled arrays in one payload), and reads
+  as the C++ jdai (0.3.0; earlier versions wrote chunk indexes of 8-byte offsets), and reads
   every file the C++ library writes. The test suite compares against reference outputs of the C++ library in both directions. (One exception: `lzip`, and possibly
   `lzma`, at levels 1 to 4, where the two encoders' fast parsers differ; the files still read
   back the same in both libraries.)
@@ -532,19 +533,19 @@ behaviour, and the two are checked against each other.
 
 On the C++ jdai's own benchmark (ported to Rust in `crates/jdai-bench`; 2048 x 2048 arrays of
 random, smooth, zero and integer data, nested documents and JSON-Mmap files, in six formats),
-jdai-rs 0.2.3 saves faster than the C++ jdai 0.2.3 overall, 0.94 s against 1.19 s, and loads as fast,
-0.72 s each (16 cores, files in `/dev/shm`, best of 5 runs). The file sizes match on every row. Summed over the six array cases, in milliseconds:
+jdai-rs 0.3.0 saves faster than the C++ jdai 0.3.0 overall, 0.67 s against 0.90 s, and loads as fast,
+0.70 s each (16 cores, files in `/dev/shm`, best of 15 runs). The file sizes match on every row. Summed over the six array cases, in milliseconds:
 
 | format | save, C++ | save, Rust | load, C++ | load, Rust |
 |---|---:|---:|---:|---:|
-| BJData, uncompressed | 10.0 | 10.2 | 7.0 | 4.4 |
-| zlib | 119.0 | 67.6 | 41.8 | 37.9 |
-| zstd | 81.4 | 65.7 | 18.9 | 17.5 |
-| lz4 | 23.7 | 25.4 | 13.8 | 7.9 |
-| JSON + zstd | 213.3 | 146.4 | 82.0 | 68.0 |
-| MessagePack | 214.1 | 97.4 | 315.1 | 363.6 |
+| BJData, uncompressed |  9.7 |  9.7 | 6.2 | 4.9 |
+| zlib | 119.2 | 68.7 | 33.2 | 36.5 |
+| zstd | 76.1 | 64.2 | 12.2 | 13.7 |
+| lz4 | 19.3 | 23.6 |  6.5 | 6.4 |
+| JSON + zstd | 197.7 | 146.9 | 79.4 | 65.3 |
+| MessagePack | 217.5 | 97.9 | 333.6 | 365.9 |
 
-MessagePack loads are about 15% slower than C++, and lz4 saves about as fast. In MATLAB and Octave, the jdai-rs MEX
+Loads of zlib, zstd and MessagePack are about 10% slower than C++, and lz4 saves about 20% slower. In MATLAB and Octave, the jdai-rs MEX
 runs within about 15% of the C++ MEX. `sh bench/parity.sh` runs both libraries' benchmarks side by
 side on your machine; [bench/README.md](https://github.com/NeuroJSON/jdai-rs/blob/main/bench/README.md) has the details.
 

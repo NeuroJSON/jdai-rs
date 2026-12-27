@@ -7,7 +7,7 @@ and out
 
 - **Copyright:** (C) 2026 Qianqian Fang \<q.fang at neu.edu\>
 - **License:** BSD 3-Clause License or GNU General Public License version 3 or later, at your choice
-- **Version:** 0.2.3 (Darth Maul)
+- **Version:** 0.3.0 (Count Dooku)
 - **URL:** https://neurojson.org/Page/jdai
 - **Github:** https://github.com/NeuroJSON/jdai-rs
 - **Acknowledgement:** This project is part of the [NeuroJSON project](https://neurojson.org)
@@ -89,7 +89,7 @@ export PYTHONPATH=~/pylib
 ```python
 >>> import jdai
 >>> jdai.__version__
-'0.2.3'
+'0.3.0'
 ```
 
 The module needs a Python that PyO3 0.29 supports (3.8 to 3.15; the CI uses 3.12). Prebuilt
@@ -521,7 +521,7 @@ The module is tested with the C++ module's own test suite, `tests/python/test_jd
 | `set_buffer_cache(bytes)` | the most memory that freed large arrays keep for the next ones (256 MiB by default; 0: none) |
 | `Extension(type, data)` | a BJData extension value |
 | `JdaiError` | the exception for bad input (a `ValueError`) |
-| `__version__` | the version, e.g. `'0.2.3'` |
+| `__version__` | the version, e.g. `'0.3.0'` |
 
 Each function's docstring (`help(jdai.save)`) lists its options.
 
