@@ -8,9 +8,10 @@ The MATLAB/Octave binding: the `jdai_mex` MEX file behind jsonlab's
 The MEX is a Rust static library (`libjdai_matlab.a`) behind a small C shim
 (`shim/jdai_mex.c`) compiled by `mex` (MATLAB) or `mkoctfile` (Octave) against
 the host's own `mex.h`. No MEX API is used from Rust: the symbol versioning and
-the complex-array layout come from the host's header, and every `unsafe` lives
-in one module (`src/ffi.rs`, the C-ABI boundary) — `jdai` itself stays
-`#![forbid(unsafe_code)]`. Panics at the boundary are caught and raised as
+the complex-array layout come from the host's header. The `unsafe` code is in
+`src/ffi.rs` (the C-ABI boundary) and where the writers read the shim's structs
+(`src/save.rs`, `jsonsave.rs`, `msgpacksave.rs`, `yamlsave.rs`) — `jdai` itself
+stays `#![forbid(unsafe_code)]`. Panics at the boundary are caught and raised as
 `jdai:panic`; a value or option the gateway leaves to jsonlab's own code raises
 `jdai:unsupported` (see below).
 

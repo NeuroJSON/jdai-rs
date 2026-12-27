@@ -53,7 +53,8 @@ users. Compared to 0.2.3:
 - **Faster large arrays**: compressed arrays are decompressed into the memory of earlier, freed ones, of
   which up to 256 MiB is kept (`set_buffer_cache` changes the limit).
 - **Smaller chunk indexes**: half the size when every offset fits in 4 bytes. Existing files load as before.
-- **Fixed**: chunked volumes of mostly constant tiles, saved with lz4 or base64, are no longer refused.
+- **Fixed**: chunked volumes of mostly constant tiles, saved with lz4 or base64, are no longer refused, and
+  tiles that are all NaN or infinity load from JSON.
 
 Version 0.2.3 was not published on crates.io. Coming from 0.2.0, there is also: reading a document as
 events, faster loads of large shuffled arrays, faster YAML, and limits on the memory that malformed
@@ -105,8 +106,9 @@ The C++ jdai is fast and well tested, and remains the reference. jdai-rs gives t
 features and the same files with guarantees that matter when the data come from elsewhere:
 
 - **Memory safety.** The library crate is `#![forbid(unsafe_code)]`, and the codecs crate has
-  no `unsafe` of its own. The workspace's own `unsafe` is confined to the memory-mapping crate
-  (one `mmap` call, one memory-size query) and to the C, MATLAB and Python boundaries. A file
+  no `unsafe` of its own. The workspace's own `unsafe` is confined to the memory crate, `jdai-mmap`
+  (mapping a file, showing memory that another library owns, asking for the memory size, and giving
+  freed pages back), and to the C, MATLAB and Python boundaries. A file
   cannot make the parser read or write outside its buffers.
 - **Errors, not crashes.** Corrupt input, a size field claiming terabytes, a decompression bomb
   or a truncated stream is reported as an error (an exception in Python, MATLAB and JavaScript).
@@ -122,7 +124,7 @@ jdai-rs builds with a current stable Rust toolchain ([rustup](https://rustup.rs)
 git clone https://github.com/NeuroJSON/jdai-rs.git
 cd jdai-rs
 cargo build --release          # the library, jdaiconv, the C library, the Python module
-cargo test --workspace         # about 500 tests
+cargo test --workspace         # more than 600 tests
 ```
 
 This gives, under `target/release/`:
@@ -207,6 +209,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 by item, and `yaml_events::YamlParser` for YAML. The few parts that have to be read whole first, such
 as column-major arrays and YAML flow collections, are listed in the
 [documentation](https://docs.rs/jdai) of each module.
+
+To build your own data structures from a document that fits in memory, implement `builder::Builder` and
+pass it to `api::load_to` or `api::load_bytes_to`: it is called for each value, with JData annotations
+already decoded, and no `Value` tree is made.
 
 ### The jdata syntax
 

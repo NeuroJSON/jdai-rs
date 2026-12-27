@@ -115,7 +115,7 @@ ann = jdai.encode(obj, compression="zlib")       # the JData-annotated form (pla
 obj = jdai.decode(ann)
 ```
 
-`load` and `save` take a path (`str` or `os.PathLike`) or a file object (binary or text). The
+`load` and `save` take a path (`str`, `bytes` or `os.PathLike`) or a file object (binary or text). The
 recommended way to store numeric arrays is one call:
 
 ```python
@@ -205,10 +205,10 @@ jdai.loads(data, format="auto", decode=True, order="keep", soa="records", keys=N
 
 | option | values | meaning |
 |---|---|---|
-| `path` | `str`, `os.PathLike` or a file object | the file. A path is memory-mapped, not read into a buffer |
+| `path` | `str`, `bytes`, `os.PathLike` or a file object | the file. A path is memory-mapped, not read into a buffer |
 | `data` | `bytes`, `bytearray`, `memoryview`, or `str` (JSON or YAML text) | the document for `loads` |
 | `format` | see [Formats](#formats-and-file-names) | `"auto"`: from the name or the bytes |
-| `decode` | `True` / `False` | turn JData annotations into numpy arrays and numbers (`False`: return the annotations as dicts) |
+| `decode` | `True` / `False` | turn JData annotations into numpy arrays and numbers (`False`: return the annotations as dicts). An annotation's keywords must come first in its object, as every JData writer puts them; an object where they follow another member stays a dict, which `jdai.decode` decodes |
 | `order` | `"keep"`, `"C"`, `"F"` | the memory order of N-D arrays: as stored, row-major or column-major |
 | `soa` | `"records"`, `"columns"` | a structure of arrays as a list of dicts, or as a dict of columns |
 | `keys` | a name, a JSON-Mmap path (`"$.a.b[2]"`), or a list of them | read only these members. One name gives its value, a list gives a dict. Absent ones raise `KeyError` |
@@ -488,15 +488,16 @@ raise `ValueError`, values that cannot be stored `TypeError`, and absent members
 
 The two modules take the same calls and write the same bytes. What differs:
 
-- **The GIL:** the C++ module releases it while it works, so other Python threads run meanwhile;
-  this one holds it. jdai's own threads still compress and decode in parallel; only other
-  Python threads wait.
+- **The GIL:** the C++ module releases it while it works, so other Python threads run meanwhile.
+  This one releases it only while `load` and `loads` decode arrays; other Python threads wait while a
+  document's objects are built, and while it saves. jdai's own threads compress and decode in
+  parallel in any case.
 - **Codecs left out:** the C++ module's CMake options leave codecs out of smaller builds; here
   every codec is built in. A build with the `jdai` crate's `xz` feature off has no `xz`, which
   then raises `ValueError`.
 - **`lzip` and `lzma` at levels 1 to 4** may write different, equally valid streams from the C++
   module's; every file reads back the same with either.
-- **Performance** has not been measured separately from Python; the libraries underneath are on
+- **Performance:** the libraries underneath are on
   par (see the [main README](../../README.md#performance)), and the C++ module's
   [benchmarks](https://github.com/NeuroJSON/jdai/tree/main/bindings/python#performance) compare
   jdai with HDF5, Arrow, Parquet and others.
