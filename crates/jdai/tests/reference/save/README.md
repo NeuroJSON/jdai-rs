@@ -1,6 +1,7 @@
 # Save goldens
 
-The exact bytes the C++ jdai (v0.2.1) writes, checked by
+The exact bytes the C++ jdai (v0.2.1; the `tiles_*` ones after v0.2.3, with chunk
+indexes of 4-byte offsets) writes, checked by
 `crates/jdai/tests/save_xval.rs`. Regenerate them with the probe in
 `crates/jdai/tests/xval/save_probe.cpp` against a built reference library:
 

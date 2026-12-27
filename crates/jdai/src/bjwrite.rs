@@ -328,6 +328,9 @@ struct BjWriter<'a, 'v> {
     /// Where the pending `_ArrayChunkIndex_` entries are written (C++
     /// `BjWriter::index_at`).
     index_at: usize,
+    /// The bytes of each of them: 4 when every offset fits, else 8 (C++
+    /// `BjWriter::index_width`).
+    index_width: usize,
     /// Leave a top-level array's payload out of `cur` (see
     /// [`build_deferred`]): the caller writes it straight from the array's
     /// memory, so a large array is copied to the file once, not twice.
@@ -352,6 +355,7 @@ impl<'a, 'v> BjWriter<'a, 'v> {
             member,
             loc,
             index_at: 0,
+            index_width: 8,
             defer_payload: false,
         }
     }
@@ -1419,7 +1423,7 @@ impl<'a, 'v> BjWriter<'a, 'v> {
         self.level += 1;
         let indexed = self.indexed_chunks(members);
 
-        for (k, val) in members {
+        for (at_member, (k, val)) in members.iter().enumerate() {
             if self.o.align > 1 && aligned_member(k.as_bytes()) {
                 let h = self.payload_header(val);
                 if h != 0 {
@@ -1447,7 +1451,7 @@ impl<'a, 'v> BjWriter<'a, 'v> {
                     self.member = path.clone();
                 }
 
-                self.member_value(k, val, indexed)?;
+                self.member_value(members, at_member, indexed)?;
                 let b = self.at();
 
                 // a payload member deeper down is located only when large
@@ -1456,7 +1460,7 @@ impl<'a, 'v> BjWriter<'a, 'v> {
                     self.locate(&path, a, b);
                 }
             } else {
-                self.member_value(k, val, indexed)?;
+                self.member_value(members, at_member, indexed)?;
             }
         }
 
@@ -1466,7 +1470,7 @@ impl<'a, 'v> BjWriter<'a, 'v> {
     }
 
     /// Whether an annotation is a chunked array with an index to fill in:
-    /// `_ArrayChunkIndex_` (uint64, one more entry than chunks) before an
+    /// `_ArrayChunkIndex_` (uint32 or uint64, one more entry than chunks) before an
     /// `_ArrayZipData_` list (C++ `BjWriter::indexed_chunks`).
     fn indexed_chunks(&self, members: &[(Key, Value)]) -> bool {
         if self.big {
@@ -1488,7 +1492,7 @@ impl<'a, 'v> BjWriter<'a, 'v> {
                 let Ok(items) = val.as_array() else {
                     return false;
                 };
-                return a.dtype == DType::UInt64
+                return matches!(a.dtype, DType::UInt32 | DType::UInt64)
                     && a.dims.len() == 1
                     && a.numel() == items.len() + 1;
             }
@@ -1500,9 +1504,13 @@ impl<'a, 'v> BjWriter<'a, 'v> {
     /// One member of an annotation: the index and the chunk list of a chunked
     /// array written by their special forms, anything else as it lies
     /// (C++ `BjWriter::member_value`).
-    fn member_value(&mut self, name: &Key, v: &'v Value, indexed: bool) -> Result<()> {
+    fn member_value(&mut self, members: &'v [(Key, Value)], k: usize, indexed: bool) -> Result<()> {
+        let (name, v) = &members[k];
+
         if indexed && name == "_ArrayChunkIndex_" {
-            self.chunk_index(v);
+            // (indexed_chunks found the list after the index)
+            let list = members[k + 1..].iter().find(|(n, _)| n == "_ArrayZipData_");
+            self.chunk_index(v, list.map(|(_, l)| l));
         } else if indexed && name == "_ArrayZipData_" {
             self.chunk_list(v)?;
         } else {
@@ -1512,19 +1520,71 @@ impl<'a, 'v> BjWriter<'a, 'v> {
         Ok(())
     }
 
-    /// The index's place: a uint64 typed array, filled in by `chunk_list`
-    /// (C++ `BjWriter::chunk_index`).
-    fn chunk_index(&mut self, v: &Value) {
+    /// The no-op bytes after a chunk of `len` bytes (C++ `BjWriter::slack_of`).
+    fn slack_of(&self, len: usize) -> usize {
+        len.checked_div(self.o.chunk_slack)
+            .map_or(0, |slack| slack.max(64))
+    }
+
+    /// Whether the offsets of `chunk_list`'s chunks all fit 32 bits: from the
+    /// most bytes each can take; false when a chunk is of a kind whose size is
+    /// not known before it is written (C++ `BjWriter::short_offsets`).
+    fn short_offsets(&self, list: &Value) -> bool {
+        let Ok(items) = list.as_array() else {
+            return false;
+        };
+        let most = u64::from(u32::MAX);
+        let mut n = 2u64;
+
+        for it in items {
+            let mut len = 0u64;
+            let mut head = 16u64; // a number, null, or [$U#L and its count
+
+            match it.kind() {
+                Kind::Nd => {
+                    let Ok(a) = it.as_ndarray() else {
+                        return false;
+                    };
+                    len = a.nbytes() as u64;
+                    head += 16 * (a.dims.len() as u64 + 1);
+                }
+                Kind::Null | Kind::Bool | Kind::Number => {}
+                _ => return false,
+            }
+
+            if len > most {
+                return false;
+            }
+
+            n += len + head + self.slack_of(len as usize) as u64;
+
+            if n > most {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    /// The index's place: a typed array (uint32 when every offset fits, else
+    /// uint64) of the offsets of the chunks in `list`, filled in by
+    /// `chunk_list` (C++ `BjWriter::chunk_index`).
+    fn chunk_index(&mut self, v: &Value, list: Option<&Value>) {
         let n = v.as_ndarray().map(|a| a.numel()).unwrap_or(0);
+        self.index_width = if list.is_some_and(|l| self.short_offsets(l)) {
+            4
+        } else {
+            8
+        };
         self.put(b'[');
         self.put(b'$');
-        self.put(b'M');
+        self.put(if self.index_width == 4 { b'm' } else { b'M' });
         self.put(b'#');
         self.count(n as u64);
         self.index_at = self.at();
 
         for _ in 0..n {
-            self.word(0, 8);
+            self.word(0, self.index_width);
         }
     }
 
@@ -1560,20 +1620,27 @@ impl<'a, 'v> BjWriter<'a, 'v> {
                 self.any(it)?;
             }
 
-            if let Some(slack) = len.checked_div(self.o.chunk_slack) {
-                self.cur.extend(std::iter::repeat_n(b'N', (64).max(slack)));
-            }
+            let slack = self.slack_of(len);
+            self.cur.extend(std::iter::repeat_n(b'N', slack));
         }
 
         off[items.len()] = (self.at() - start) as u64;
         self.put(b']');
 
+        let w = self.index_width;
+
+        if w == 4 && off[items.len()] > u64::from(u32::MAX) {
+            return Err(Error::bad(
+                "bjdata: a chunk offset does not fit the chunk index",
+            ));
+        }
+
         // the offsets into the index, over the zeros chunk_index left
         for (k, o) in off.iter().enumerate() {
-            let at = self.index_at + k * 8;
+            let at = self.index_at + k * w;
 
-            if at + 8 <= self.at() {
-                self.patch(at, &o.to_le_bytes());
+            if at + w <= self.at() {
+                self.patch(at, &o.to_le_bytes()[..w]);
             }
         }
 

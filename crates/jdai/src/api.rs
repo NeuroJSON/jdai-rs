@@ -2972,6 +2972,114 @@ mod tests {
     }
 
     #[test]
+    fn a_chunk_index_of_4_or_8_bytes() {
+        // C++ `test_more.cpp`'s `chunk_index_of_4_or_8_bytes`: offsets are uint32 when all
+        // fit, else (or when a chunk's size is not known first) uint64; both are read, and an
+        // index that points out of the list is not used
+        let dir = std::env::temp_dir().join(format!("jdai-index48-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.pmat");
+        let p = p.to_str().unwrap();
+        let mut a = NdArray::make(DType::Int32, &[12, 10], Order::RowMajor, false).unwrap();
+        let at = |k: usize| if k < 40 { 5 } else { k as i32 * 3 - 7 };
+        for k in 0..120usize {
+            a.bytes_mut()[k * 4..k * 4 + 4].copy_from_slice(&at(k).to_le_bytes());
+        }
+        let right = |indexed: bool| {
+            let mut ca = ChunkedArray::default();
+            assert!(ca.open(p, "vol", &LoadOptions::default()).unwrap());
+            assert_eq!(ca.indexed(), indexed);
+            let v = ca.read(&[3, 1], &[9, 4]).unwrap();
+            let r = v.as_ndarray().unwrap().to_order(Order::RowMajor);
+            for k in 0..18usize {
+                assert_eq!(r.get(k), f64::from(at((3 + k / 3) * 10 + 1 + k % 3)));
+            }
+        };
+        let name = b"_ArrayChunkIndex_[$";
+        let find = |b: &[u8]| {
+            b.windows(name.len())
+                .position(|w| w == name)
+                .map(|k| k + name.len())
+                .unwrap()
+        };
+
+        for slack in [0usize, 16] {
+            let mut so = SaveOptions::default();
+            so.jdata.compression = "zlib".to_string();
+            so.jdata.compress_min = 0;
+            so.jdata.chunks = vec![4, 5];
+            so.jdata.chunk_index = true;
+            so.jdata.chunk_constants = true;
+            so.binary.chunk_slack = slack;
+            let doc = Value::map(vec![
+                ("vol".to_string(), Value::nd(a.clone())),
+                ("after".to_string(), Value::string("text")),
+            ]);
+            save(p, &doc, &so).unwrap();
+            let b4 = std::fs::read(p).unwrap();
+            let k = find(&b4);
+            assert_eq!(&b4[k..k + 4], b"m#U\x07");
+            right(true);
+
+            // the last offset out of the list
+            let mut bad = b4.clone();
+            bad[k + 4 + 6 * 4..k + 4 + 7 * 4].fill(0xff);
+            std::fs::write(p, &bad).unwrap();
+            right(false);
+
+            // written again undecoded: a new index for the new places
+            std::fs::write(p, &b4).unwrap();
+            let lo = LoadOptions {
+                decode: false,
+                ..LoadOptions::default()
+            };
+            let raw = load(p, &lo).unwrap();
+            let mut ro = SaveOptions {
+                encode: false,
+                ..SaveOptions::default()
+            };
+            ro.binary.chunk_slack = 4;
+            save(p, &raw, &ro).unwrap();
+            right(true);
+
+            // a chunk that is no byte stream, number or null: uint64
+            let vol = raw.get("vol").unwrap();
+            let members: Vec<(String, Value)> = vol
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(name, v)| {
+                    let name = String::from_utf8(name.as_bytes().to_vec()).unwrap();
+                    let v = if name == "_ArrayZipData_" {
+                        let mut items = v.as_array().unwrap().to_vec();
+                        items[5] = Value::map(vec![("other".to_string(), Value::string("kind"))]);
+                        Value::list(items)
+                    } else {
+                        v.clone()
+                    };
+                    (name, v)
+                })
+                .collect();
+            save(
+                p,
+                &Value::map(vec![("vol".to_string(), Value::map(members))]),
+                &ro,
+            )
+            .unwrap();
+            let b8 = std::fs::read(p).unwrap();
+            let k = find(&b8);
+            assert_eq!(&b8[k..k + 4], b"M#U\x07");
+            right(true);
+            let mut bad = b8;
+            bad[k + 4 + 6 * 8..k + 4 + 7 * 8].copy_from_slice(&(1u64 << 40).to_le_bytes());
+            std::fs::write(p, &bad).unwrap();
+            right(false);
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_chunked_array_reads_regions_and_rewrites_tiles() {
         // a 32x32x16 volume in 16x16x8 tiles, with an index and slack: regions
         // read and tiles rewritten in place (C++ test_more.cpp's

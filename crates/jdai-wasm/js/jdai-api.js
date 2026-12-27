@@ -348,6 +348,10 @@ async function chunkedArray(wasm, r, locators, base, path, co) {
             'jdai: ' + path + ': ' + (index.length - 1) + ' chunks indexed, ' + ntiles + ' expected',
         );
     }
+    // the last entry is the end of the list
+    if (index[ntiles] !== z[1] - 1) {
+        throw new Error('jdai: ' + path + ': the _ArrayChunkIndex_ is not the one of its chunks');
+    }
 
     const cache = new Map(); // tile -> { data } or { value } (a constant tile)
     const limit = co.cacheBytes || (256 << 20);

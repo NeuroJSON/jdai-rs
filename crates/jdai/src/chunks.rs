@@ -836,15 +836,16 @@ impl ChunkedArray {
         if let Some(ix) = ix.filter(|ix| ix.is_ndarray()) {
             let ix = ix.as_ndarray().unwrap();
 
-            if ix.dtype == DType::UInt64 && ix.numel() >= 2 {
+            if matches!(ix.dtype, DType::UInt32 | DType::UInt64) && ix.numel() >= 2 {
                 let q: Vec<u64> = ix
                     .bytes()
-                    .chunks_exact(8)
-                    .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                    .chunks_exact(ix.dtype.size())
+                    .map(le_uint)
                     .collect();
                 let k = q.len();
-                let last_ok = q[k - 1] < (d.z1 - d.z0) as u64
-                    && p.get(d.z0 + q[k - 1] as usize) == Some(&b']');
+                // the last one is the list's end: not so in a file rewritten by
+                // a program that kept an old index
+                let last_ok = q[k - 1] == (d.z1 - d.z0) as u64 - 1 && p[d.z1 - 1] == b']';
                 let ordered = q.windows(2).all(|w| w[0] < w[1]);
 
                 if last_ok && ordered {
