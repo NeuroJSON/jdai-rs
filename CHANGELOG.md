@@ -18,6 +18,8 @@ The changes of the C++ jdai 0.3.0, whose version number this release takes, and 
   readers take both widths, and do not use an index that is not the one of its chunks.
 - **Fixed**: a volume of mostly constant tiles, saved with lz4 or base64, was refused on loading ("a
   compressed array declares ... bytes, more than its payload can hold").
+- **Fixed**: JSON saved with constant tiles could not be loaded when all of a tile was NaN or an
+  infinity (the files are right, and load now), and a tile of -0.0 came back as 0 in every format.
 - **Fixed**: text columns were not stored as enumerations in a document with two or more arrays to
   encode; the files are now those of the C++ jdai.
 - Paths may be `bytes` in Python.

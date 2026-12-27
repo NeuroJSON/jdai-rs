@@ -326,9 +326,29 @@ fn payload_bound(z: &Value) -> u64 {
     }
 }
 
-/// The bytes that the constant tiles of a chunked payload fill: a number, a
-/// boolean or null in the list stands for a whole tile of `_ArrayChunks_`
-/// elements, whatever its own size. At least their bytes (tiles at the array's
+/// The one value that `v` gives a whole tile (a constant chunk, or
+/// `_ArrayFillValue_`): a number, a boolean, or the string that JSON has for NaN
+/// or an infinity (no Base64 text holds a `_`). `None`: `v` is none of them.
+fn constant_value(v: &Value) -> Option<f64> {
+    if v.is_number() {
+        return v.as_double().ok();
+    }
+
+    if v.is_bool() {
+        return v.as_bool().ok().map(|b| b as u8 as f64);
+    }
+
+    match v.as_str().ok()? {
+        "_NaN_" => Some(f64::NAN),
+        "_Inf_" | "+_Inf_" => Some(f64::INFINITY),
+        "-_Inf_" => Some(f64::NEG_INFINITY),
+        _ => None,
+    }
+}
+
+/// The bytes that the constant tiles of a chunked payload fill: one value (see
+/// [`constant_value`]) or null in the list stands for a whole tile of
+/// `_ArrayChunks_` elements, whatever its own size. At least their bytes (tiles at the array's
 /// end may be smaller).
 fn constant_bytes(zd: &Value, chunks: Option<&Value>, size: &[u64], elem: usize) -> Result<u64> {
     let (Value::Array(a), Some(ch)) = (zd, chunks) else {
@@ -338,7 +358,7 @@ fn constant_bytes(zd: &Value, chunks: Option<&Value>, size: &[u64], elem: usize)
     let n = a
         .items
         .iter()
-        .filter(|x| x.is_null() || x.is_number() || x.is_bool())
+        .filter(|x| x.is_null() || constant_value(x).is_some())
         .count() as u64;
 
     if n == 0 {
@@ -785,8 +805,8 @@ fn constant_fill(dst: &mut [u8], n: usize, es: usize, dt: DType, v: f64) {
 }
 
 /// One chunk element of a chunked array into its tile buffer: a compressed byte
-/// stream (or base64 text), or a special chunk: a number (every element that
-/// value; imaginary parts 0), null (every element `_ArrayFillValue_`, else 0),
+/// stream (or base64 text), or a special chunk: one value (see
+/// [`constant_value`]: every element is it; imaginary parts 0), null (every element `_ArrayFillValue_`, else 0),
 /// or a typed array of another type than uint8 (the tile's elements,
 /// uncompressed).
 #[allow(clippy::too_many_arguments)]
@@ -803,27 +823,13 @@ fn tile_into(
     let bytes = dst.len();
     let pb = bytes / planes;
 
-    if el.is_null() || el.is_number() || el.is_bool() {
-        let mut v = 0.0;
+    let constant = if el.is_null() {
+        Some(fill.and_then(constant_value).unwrap_or(0.0))
+    } else {
+        constant_value(el)
+    };
 
-        if el.is_null() {
-            if let Some(f) = fill {
-                if f.is_number() || f.is_bool() {
-                    v = if f.is_bool() {
-                        f.as_bool().unwrap_or(false) as u8 as f64
-                    } else {
-                        f.as_double()?
-                    };
-                }
-            }
-        } else {
-            v = if el.is_bool() {
-                el.as_bool().unwrap_or(false) as u8 as f64
-            } else {
-                el.as_double()?
-            };
-        }
-
+    if let Some(v) = constant {
         constant_fill(dst, pb, es, dt, v);
 
         if planes > 1 {
@@ -2598,7 +2604,10 @@ impl Encoder<'_> {
             return None; // a 64-bit integer a double cannot hold
         }
 
-        Some(if !d.is_nan() && d == d.floor() && d.abs() < 2147483647.0 {
+        // (-0.0 stays a double: the integer 0 has no sign)
+        let negzero = d == 0.0 && d.is_sign_negative();
+
+        Some(if d == d.floor() && d.abs() < 2147483647.0 && !negzero {
             Value::integer(d as i64, DType::Int32)
         } else {
             Value::number(DType::Double, d)
@@ -5107,6 +5116,17 @@ mod tests {
             zb64("zlib", &le_i16(&[7, 8]))
         );
         assert_eq!(djson(&dec(&doc).unwrap()), "[-1,-1,7,8]");
+        // NaN and infinities are strings in JSON, as a constant tile and as the fill value;
+        // -0.0 keeps its sign
+        let v = dec(
+            "{\"_ArrayType_\":\"double\",\"_ArraySize_\":[10],\"_ArrayChunks_\":[2],\"_ArrayFillValue_\":\"-_Inf_\",\"_ArrayZipType_\":\"zlib\",\"_ArrayZipSize_\":[1,10],\"_ArrayZipData_\":[\"_NaN_\",\"_Inf_\",\"+_Inf_\",null,-0.0]}",
+        )
+        .unwrap();
+        let a = v.as_ndarray().unwrap();
+        assert!(a.get(0).is_nan() && a.get(1).is_nan());
+        assert!((2..6).all(|k| a.get(k) == f64::INFINITY));
+        assert!((6..8).all(|k| a.get(k) == f64::NEG_INFINITY));
+        assert!((8..10).all(|k| a.get(k) == 0.0 && a.get(k).is_sign_negative()));
         // errors: more chunk dimensions than the size, a chunk count that does not match, a
         // negative (bit) shuffle, too few numbers, a payload that is not the size declared, a
         // zlib payload given as lz4

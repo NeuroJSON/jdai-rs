@@ -1778,3 +1778,34 @@ def test_text_columns_beside_several_arrays_are_enumerations():
         assert b"_EnumKey_" in (s if isinstance(s, bytes) else s.encode())
         r = jdai.loads(s, format=fmt)
         assert r["t"] == d["t"] and np.array_equal(r["b"], d["b"])
+
+
+@pytest.mark.parametrize("codec", ["lz4", "zlib", "zstd", "base64"])
+@pytest.mark.parametrize("fmt", ["bjdata", "json", "msgpack", "ubjson", "yaml"])
+def test_tiles_of_one_special_value(codec, fmt):
+    # a tile of NaN or an infinity is a string in JSON ("_NaN_"), and -0.0 is not the integer 0
+    values = [np.nan, np.inf, -np.inf, -0.0, 0.0, 3.0, 2.5]
+    for t in ("f4", "f8", "c8", "c16"):
+        mixed = np.zeros((32 * len(values) + 32, 32), t)
+        for k, v in enumerate(values):
+            mixed[32 * k : 32 * k + 32] = v
+        mixed[-32:] = np.arange(1024).reshape(32, 32)
+        for x in [mixed, mixed[:-32], mixed[:128]] + [mixed[32 * k : 32 * k + 32] for k in range(4)] + [
+            np.full((1024, 2048), v, t) for v in (np.nan, -np.inf, -0.0)
+        ]:
+            shape = [32, 32] if x.shape[1] == 32 else [512, 512]
+            for ch in ({"shape": shape, "constants": True}, {"shape": shape, "constants": True, "index": True}):
+                s = jdai.dumps({"a": x}, format=fmt, compression=codec, compress_min=0, chunks=ch)
+                r = jdai.loads(s, format=fmt)["a"]
+                assert r.dtype == x.dtype and np.array_equal(r, x, equal_nan=True), (t, x.shape, ch)
+                assert np.array_equal(np.signbit(r.real), np.signbit(x.real)), (t, x.shape, ch)
+
+
+def test_fill_value_of_a_null_tile():
+    for text, v in (('"_NaN_"', np.nan), ('"_Inf_"', np.inf), ('"-_Inf_"', -np.inf), ("-0.0", -0.0), ("7", 7.0)):
+        s = (
+            '{"_ArrayType_":"double","_ArraySize_":[4],"_ArrayChunks_":[2],"_ArrayFillValue_":%s,'
+            '"_ArrayZipType_":"base64","_ArrayZipSize_":[1,4],"_ArrayZipData_":[null,1.5]}' % text
+        )
+        r = np.asarray(jdai.loads(s, format="json"))
+        assert np.array_equal(r, [v, v, 1.5, 1.5], equal_nan=True) and np.signbit(r[0]) == np.signbit(v)
