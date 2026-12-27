@@ -326,13 +326,47 @@ fn payload_bound(z: &Value) -> u64 {
     }
 }
 
+/// The bytes that the constant tiles of a chunked payload fill: a number, a
+/// boolean or null in the list stands for a whole tile of `_ArrayChunks_`
+/// elements, whatever its own size. At least their bytes (tiles at the array's
+/// end may be smaller).
+fn constant_bytes(zd: &Value, chunks: Option<&Value>, size: &[u64], elem: usize) -> Result<u64> {
+    let (Value::Array(a), Some(ch)) = (zd, chunks) else {
+        return Ok(0);
+    };
+
+    let n = a
+        .items
+        .iter()
+        .filter(|x| x.is_null() || x.is_number() || x.is_bool())
+        .count() as u64;
+
+    if n == 0 {
+        return Ok(0);
+    }
+
+    // N-D tiles may leave out the last dimensions, which they span; one number
+    // is a count of elements
+    let cs = uint_list(Some(ch), "_ArrayChunks_")?;
+    let spanned = if cs.len() < 2 {
+        &[]
+    } else {
+        size.get(cs.len()..).unwrap_or(&[])
+    };
+    Ok(cs
+        .iter()
+        .chain(spanned)
+        .fold(n.saturating_mul(elem as u64), |t, &d| t.saturating_mul(d)))
+}
+
 /// Checks a declared array against what its data can hold, before the array is
 /// allocated: else a few bytes declaring a huge `_ArraySize_` make the decoder
 /// allocate (and fault in) that much memory before it finds the data short.
 /// Uncompressed data must hold the element count (as [`Decoder::raw_data`]
 /// requires anyway); a compressed payload is bounded by its codec's largest
 /// expansion — deflate 1032:1, lz4 255:1, a zstd block at most 128 KiB per
-/// 4 bytes, LZMA far beyond any encoder (2^20:1) — with 1 MiB to spare. Codecs
+/// 4 bytes, LZMA far beyond any encoder (2^20:1) — with 1 MiB to spare, and
+/// `constant` bytes of tiles of one value (see [`constant_bytes`]). Codecs
 /// without such a bound (labelac, chains of codecs) are not checked.
 fn plausible_size(
     total: usize,
@@ -341,6 +375,7 @@ fn plausible_size(
     data: Option<&Value>,
     zd: Option<&Value>,
     method: &str,
+    constant: u64,
 ) -> Result<()> {
     if let Some(z) = zd {
         let ratio: u64 = match method {
@@ -352,7 +387,9 @@ fn plausible_size(
             _ => return Ok(()),
         };
         let n = payload_bound(z);
-        if total as u64 > n.saturating_mul(ratio).saturating_add(1 << 20) {
+        let most = n.saturating_mul(ratio).saturating_add(constant);
+
+        if total as u64 > most.saturating_add(1 << 20) {
             return Err(bad(format!(
                 "a compressed array declares {total} bytes, more than its {n}-byte {method} payload can hold"
             )));
@@ -1462,7 +1499,14 @@ impl<'a, 'b> Decoder<'a, 'b> {
         let es = st.size();
         let count = numel as usize * if cpx { 2 } else { 1 };
         let total = count * es;
-        plausible_size(total, count, dt, data, zd, &method)?;
+        let constant = match zd {
+            Some(z) => {
+                let elem = if cpx { 2 * es } else { es };
+                constant_bytes(z, jdata_field(a, "_ArrayChunks_"), &size, elem)?
+            }
+            None => 0,
+        };
+        plausible_size(total, count, dt, data, zd, &method, constant)?;
 
         if dt == DType::Char {
             return self.chars(a, &size, order, data, zd, &method, &zipsize, big);
