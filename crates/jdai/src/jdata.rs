@@ -550,6 +550,40 @@ fn payload_of(z: &Value) -> Result<Payload<'_>> {
     })
 }
 
+/// The elements of an unsigned integer array, read by one loop for the type;
+/// false (nothing read) for another type.
+fn int_codes(a: &NdArray, out: &mut Vec<u64>) -> bool {
+    if a.complex {
+        return false;
+    }
+
+    let b = &a.bytes()[..a.numel() * a.dtype.size()];
+
+    match a.dtype {
+        DType::UInt8 => out.extend(b.iter().map(|&x| u64::from(x))),
+        DType::UInt16 => out.extend(
+            b.chunks_exact(2)
+                .map(|x| u64::from(u16::from_le_bytes([x[0], x[1]]))),
+        ),
+        DType::UInt32 => out.extend(
+            b.chunks_exact(4)
+                .map(|x| u64::from(u32::from_le_bytes([x[0], x[1], x[2], x[3]]))),
+        ),
+        _ => return false,
+    }
+
+    true
+}
+
+thread_local! {
+    /// The scratch a thread's blocks are decoded in before they are unshuffled:
+    /// one block's after another, so its memory is mapped once.
+    static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The most a thread keeps of [`SCRATCH`] from one block to the next.
+const SCRATCH_KEPT: usize = 4 << 20;
+
 /// Decompress one payload into `dst` (exactly `size` bytes), unshuffling
 /// elements of `shuffle` bytes.
 fn inflate_into(
@@ -635,14 +669,27 @@ fn inflate_into(
             };
         }
 
-        let mut tmp = try_zeroed_vec(size)?;
+        let mut tmp = SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
 
-        if !jdai_codecs::lz4::lz4_decompress_into(&z.p, &mut tmp, size) {
-            return Err(bad("a compressed array has the wrong size or is damaged"));
+        if tmp.len() < size {
+            tmp = try_zeroed_vec(size)?;
         }
 
-        shuffle::unshuffle_bytes(&tmp, dst, size / shuffle_bytes, shuffle_bytes);
-        return Ok(());
+        let ok = jdai_codecs::lz4::lz4_decompress_into(&z.p, &mut tmp[..size], size);
+
+        if ok {
+            shuffle::unshuffle_bytes(&tmp[..size], dst, size / shuffle_bytes, shuffle_bytes);
+        }
+
+        if tmp.len() <= SCRATCH_KEPT {
+            SCRATCH.with(|s| *s.borrow_mut() = tmp);
+        }
+
+        return if ok {
+            Ok(())
+        } else {
+            Err(bad("a compressed array has the wrong size or is damaged"))
+        };
     }
 
     let o = zmat::Options {
@@ -2051,14 +2098,16 @@ impl<'a, 'b> Decoder<'a, 'b> {
 
             dims = row.dims.clone();
 
-            for k in 0..row.numel() {
-                let d = row.get(k);
+            if !int_codes(&row, &mut c) {
+                for k in 0..row.numel() {
+                    let d = row.get(k);
 
-                if d < 0.0 || d.is_nan() || d != d.floor() {
-                    return Err(bad("_EnumValue_ holds a value that is not a code"));
+                    if d < 0.0 || d.is_nan() || d != d.floor() {
+                        return Err(bad("_EnumValue_ holds a value that is not a code"));
+                    }
+
+                    c.push(d as u64);
                 }
-
-                c.push(d as u64);
             }
         } else if let Ok(items) = codes.as_array() {
             for x in items {

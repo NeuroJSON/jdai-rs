@@ -10,6 +10,8 @@
 //! index of a chunked array are written exactly as the C++ jdai writes them, so
 //! a document round-trips byte for byte.
 
+use std::collections::HashMap;
+
 use crate::dtype::{f32_to_half, DType};
 use crate::error::{Error, Result};
 use crate::mmap::{self, MmapEntry, MmapTable};
@@ -232,6 +234,8 @@ struct SoaField {
     arrsize: u64,
     fixedlen: u64,
     dict: Vec<Vec<u8>>,
+    /// The place in `dict` of each row's text.
+    codes: Vec<u32>,
     idxtype: u8,
     sub: Vec<SoaField>,
 }
@@ -258,6 +262,7 @@ impl SoaField {
             arrsize: 0,
             fixedlen: 0,
             dict: Vec::new(),
+            codes: Vec::new(),
             idxtype: b'U',
             sub: Vec::new(),
         }
@@ -1084,10 +1089,9 @@ impl<'a, 'v> BjWriter<'a, 'v> {
                     }
                 }
                 SoaKind::DictString => {
-                    for x in col {
-                        let t: &[u8] = if x.is_null() { &[] } else { str_bytes(x) };
-                        let idx = fd.dict.iter().position(|d| d.as_slice() == t).unwrap_or(0);
-                        le(&mut b, idx as u64, marker_bytes(fd.idxtype));
+                    // (soa_fields found each row's place in the dictionary)
+                    for &code in &fd.codes {
+                        le(&mut b, u64::from(code), marker_bytes(fd.idxtype));
                     }
                 }
                 SoaKind::OffsetString => {
@@ -1171,8 +1175,9 @@ impl<'a, 'v> BjWriter<'a, 'v> {
             if first.is_string() {
                 // text: a text field has no form for null, so a column holding
                 // one keeps the records as objects
-                let mut uniq: Vec<Vec<u8>> = Vec::new();
-                let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+                let mut uniq: Vec<&[u8]> = Vec::new();
+                let mut seen: HashMap<&[u8], u32> = HashMap::new();
+                let mut codes: Vec<u32> = Vec::new();
                 // past this many distinct values a dictionary is ruled out
                 // (the ratio, or the 16-bit index), so counting can stop
                 let dict_max = ((self.o.soa_threshold * col.len() as f64) as usize).min(65535);
@@ -1185,17 +1190,19 @@ impl<'a, 'v> BjWriter<'a, 'v> {
                     }
 
                     // the bytes the string holds, which need not be UTF-8
-                    let s: Vec<u8> = if x.is_null() {
-                        Vec::new()
-                    } else {
-                        str_bytes(x).to_vec()
-                    };
+                    let s = str_bytes(x);
                     maxlen = maxlen.max(s.len() as u64);
                     total += s.len() as u64;
 
-                    if uniq.len() <= dict_max && !seen.contains(&s) {
-                        seen.insert(s.clone());
-                        uniq.push(s);
+                    if uniq.len() <= dict_max {
+                        let next = uniq.len() as u32;
+                        let code = *seen.entry(s).or_insert(next);
+
+                        if code == next {
+                            uniq.push(s);
+                        }
+
+                        codes.push(code);
                     }
                 }
 
@@ -1207,7 +1214,8 @@ impl<'a, 'v> BjWriter<'a, 'v> {
                 {
                     fd.kind = SoaKind::DictString;
                     fd.idxtype = min_uint(uniq.len() as u64);
-                    fd.dict = uniq;
+                    fd.dict = uniq.iter().map(|s| s.to_vec()).collect();
+                    fd.codes = codes;
                 } else if !force_offset && maxlen <= 255 {
                     fd.kind = SoaKind::FixedString;
                     fd.fixedlen = maxlen.max(1);

@@ -491,6 +491,14 @@ pub fn load_bytes(p: &[u8], o: &LoadOptions) -> Result<Value> {
 
             let mut lo = o.clone();
             lo.format = if dj { Format::Json } else { Format::Bjdata };
+
+            // payloads are decoded where they are in the input, not from a copy;
+            // the arrays that stay views of it are copied out at the end
+            if !dj && o.decode && !o.binary.zero_copy && o.binary.input_owner.is_some() {
+                lo.binary.zero_copy = true;
+                return Ok(owned(load_table(p, &t, docbase, &lo, embedded)?));
+            }
+
             return load_table(p, &t, docbase, &lo, embedded);
         }
 
