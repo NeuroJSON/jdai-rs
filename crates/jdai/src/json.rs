@@ -1341,6 +1341,27 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// An error when the tiles of a compressed array (`_ArrayZipData_`) hold NaN
+    /// or an infinity as a tile's one value and these are written as null: null
+    /// there is an empty tile, and reads as 0.
+    fn check_tiles(&self, tiles: &Value) -> Result<()> {
+        if matches!(self.o.nonfinite, NonFinite::JData | NonFinite::Literal) {
+            return Ok(());
+        }
+
+        let lost = |x: &Value| x.is_number() && x.as_double().is_ok_and(|d| !d.is_finite());
+
+        if tiles.items_ref().is_some_and(|t| t.iter().any(lost)) {
+            return Err(Error::bad(
+                "json: a tile of one value is NaN or an infinity: written as null it would read back as an empty \
+                 tile (0); write NaN and infinities as JData strings (nonfinite 'jdata') or literals, or save \
+                 without constant tiles",
+            ));
+        }
+
+        Ok(())
+    }
+
     fn nonfinite(&mut self, d: f64) {
         match self.o.nonfinite {
             NonFinite::Null | NonFinite::Auto => self.ws("null"),
@@ -1623,6 +1644,10 @@ impl<'a> Writer<'a> {
                 for (k, (key, val)) in members.iter().enumerate() {
                     if k != 0 {
                         self.wc(',');
+                    }
+
+                    if key.as_bytes() == b"_ArrayZipData_" {
+                        self.check_tiles(val)?;
                     }
 
                     self.newline(level + 1);

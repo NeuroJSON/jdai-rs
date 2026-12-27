@@ -243,7 +243,7 @@ jdai.dumps(obj, format="bjdata", ...)                  # the same options; retur
 | `annotate` | `True` / `False` | write every array as a JData annotation, also in BJData |
 | `indent` | `None`, an `int` or a `str` | JSON: compact on one line, or indented (`indent=0`: new lines without indentation, as `json.dumps`) |
 | `float_digits` | `int` | JSON: 0 writes the shortest text that reads back exactly; `N` uses `%.Ng` |
-| `nonfinite` | `"jdata"`, `"null"`, `"literal"` | JSON: NaN and infinities as `"_NaN_"`/`"_Inf_"`/`"-_Inf_"` (read back as numbers), as `null`, or as `NaN`/`Infinity` (not valid JSON) |
+| `nonfinite` | `"jdata"`, `"null"`, `"literal"` | JSON: NaN and infinities as `"_NaN_"`/`"_Inf_"`/`"-_Inf_"` (read back as numbers), as `null`, or as `NaN`/`Infinity` (not valid JSON); `"null"` is an error for a constant tile of them (`chunks`), where null is an empty tile |
 | `soa` | `"col"`, `"row"`, `None` | BJData: store lists of dicts with the same keys as a columnar or interleaved structure of arrays, or as lists |
 | `soa_threshold` | `float` (default 0.5) | BJData: a text column of a structure of arrays is stored as a dictionary when distinct/total values are at most this |
 | `compact` | `True` / `False` | BJData: store whole-valued numbers and arrays (floating-point ones too) in the smallest integer type, as jsonlab's `savebj` does. Smaller, but the element type is not kept |

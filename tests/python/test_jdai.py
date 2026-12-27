@@ -1809,3 +1809,34 @@ def test_fill_value_of_a_null_tile():
         )
         r = np.asarray(jdai.loads(s, format="json"))
         assert np.array_equal(r, [v, v, 1.5, 1.5], equal_nan=True) and np.signbit(r[0]) == np.signbit(v)
+
+
+def test_special_tiles_are_not_written_as_null(tmp_path):
+    # null is an empty tile, which reads as 0: an error, not zeros, and the file there before is left alone
+    f = str(tmp_path / "a.json")
+    jdai.save({"b": 1}, f)
+    ch = {"shape": [32, 32], "constants": True}
+    for v in (np.nan, np.inf, -np.inf):
+        x = np.random.default_rng(0).normal(size=(64, 32))
+        x[:32] = v
+        o = dict(compression="zlib", compress_min=0, nonfinite="null")
+        for k in ({}, {"indent": 1}):
+            with pytest.raises(Exception, match="a tile of one value is NaN"):
+                jdai.dumps({"a": x}, format="json", chunks=ch, **o, **k)
+        with pytest.raises(Exception, match="a tile of one value is NaN"):
+            jdai.save({"a": x}, f, chunks=ch, **o)
+        assert jdai.load(f) == {"b": 1}
+        # tiles of several values, tiles without constants, the other settings and other formats keep them
+        y = x.copy()
+        y[0, 0] = 1
+        for a, fmt, k in (
+            (y, "json", dict(o, chunks=ch)),
+            (x, "json", dict(o, chunks={"shape": [32, 32]})),
+            (x, "json", dict(o, chunks=ch, nonfinite="literal")),
+            (x, "json", dict(o, chunks=ch, nonfinite="jdata")),
+            (x, "bjdata", dict(o, chunks=ch)),
+        ):
+            assert np.array_equal(jdai.loads(jdai.dumps({"a": a}, format=fmt, **k), format=fmt)["a"], a, equal_nan=True)
+    # other constant tiles are fine
+    z = np.zeros((64, 32))
+    assert np.array_equal(jdai.loads(jdai.dumps({"a": z}, format="json", chunks=ch, **o), format="json")["a"], z)
