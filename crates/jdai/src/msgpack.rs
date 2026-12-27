@@ -24,8 +24,10 @@
 //! read.
 
 use std::cell::Cell;
+use std::sync::Arc;
 
 use crate::bjdata::ReadOptions;
+use crate::builder::Builder;
 use crate::dtype::{half_to_f32, DType};
 use crate::error::{Error, Result};
 use crate::value::{last_wins, Key, Kind, NdArray, Order, Value};
@@ -477,6 +479,161 @@ impl MpReader<'_> {
             )),
         }
     }
+}
+
+/// The reader's values as events (C++ `MpReader::emit`).
+impl MpReader<'_> {
+    /// The value at the position, given to `b`.
+    fn emit<B: Builder + ?Sized>(&mut self, b: &mut B) -> Result<()> {
+        self.need(1)?;
+        self.depth += 1;
+
+        if self.depth > self.o.max_depth {
+            return Err(Error::malformed(
+                "msgpack: the data are nested too deeply",
+                self.at,
+            ));
+        }
+
+        crate::stack::guard_deep(self.depth, || self.emit_here(b))?;
+        self.depth -= 1;
+        Ok(())
+    }
+
+    /// Text of `len` bytes, where it lies.
+    fn text_here(&mut self, len: u64) -> Result<&[u8]> {
+        self.need(len)?;
+        let at = self.at;
+        self.at += len as usize;
+        Ok(&self.p[at..self.at])
+    }
+
+    /// The length of the text whose marker `c` is at the position, which moves
+    /// past the marker; `None` (nothing read) when `c` is not a text's.
+    fn text_len(&mut self, c: u8) -> Result<Option<u64>> {
+        let nb = match c {
+            0xA0..=0xBF => {
+                self.at += 1;
+                return Ok(Some(u64::from(c & 0x1F)));
+            }
+            0xD9 => 1,
+            0xDA => 2,
+            0xDB => 4,
+            _ => return Ok(None),
+        };
+
+        self.at += 1;
+        Ok(Some(self.be(nb)?))
+    }
+
+    fn emit_list<B: Builder + ?Sized>(&mut self, len: u64, b: &mut B) -> Result<()> {
+        if len > self.p.len() as u64 - self.at as u64 {
+            return Err(Error::malformed(
+                "msgpack: an array longer than the data",
+                self.at,
+            ));
+        }
+
+        b.begin_array(len as usize)?;
+
+        for _ in 0..len {
+            self.emit(b)?;
+        }
+
+        b.end_array()
+    }
+
+    fn emit_map<B: Builder + ?Sized>(&mut self, len: u64, b: &mut B) -> Result<()> {
+        if len > self.p.len() as u64 - self.at as u64 {
+            return Err(Error::malformed(
+                "msgpack: a map longer than the data",
+                self.at,
+            ));
+        }
+
+        b.begin_object(len as usize)?;
+
+        for _ in 0..len {
+            let c = self.peek()?;
+
+            match self.text_len(c)? {
+                Some(n) => b.key(self.text_here(n)?)?,
+                None => b.key(self.map_key()?.as_bytes())?,
+            }
+
+            self.emit(b)?;
+        }
+
+        b.end_object()
+    }
+
+    fn emit_here<B: Builder + ?Sized>(&mut self, b: &mut B) -> Result<()> {
+        let c = self.p[self.at];
+
+        if let Some(n) = self.text_len(c)? {
+            return b.string(self.text_here(n)?);
+        }
+
+        self.at += 1;
+
+        match c {
+            0x00..=0x7F => b.uinteger(u64::from(c), DType::UInt8),
+            0xE0..=0xFF => b.integer(i64::from(c as i8), DType::Int8),
+            0x80..=0x8F => self.emit_map(u64::from(c & 0x0F), b),
+            0x90..=0x9F => self.emit_list(u64::from(c & 0x0F), b),
+            0xC0 => b.null(),
+            0xC2 => b.boolean(false),
+            0xC3 => b.boolean(true),
+            0xCA => b.real(f64::from(f32::from_bits(self.be(4)? as u32)), DType::Single),
+            0xCB => b.real(f64::from_bits(self.be(8)?), DType::Double),
+            0xCC => b.uinteger(self.be(1)?, DType::UInt8),
+            0xCD => b.uinteger(self.be(2)?, DType::UInt16),
+            0xCE => b.uinteger(self.be(4)?, DType::UInt32),
+            0xCF => b.uinteger(self.be(8)?, DType::UInt64),
+            0xD0 => b.integer(i64::from(self.be(1)? as i8), DType::Int8),
+            0xD1 => b.integer(i64::from(self.be(2)? as i16), DType::Int16),
+            0xD2 => b.integer(i64::from(self.be(4)? as i32), DType::Int32),
+            0xD3 => b.integer(self.be(8)? as i64, DType::Int64),
+            0xDC | 0xDD => {
+                let len = self.be(if c == 0xDC { 2 } else { 4 })?;
+                self.emit_list(len, b)
+            }
+            0xDE | 0xDF => {
+                let len = self.be(if c == 0xDE { 2 } else { 4 })?;
+                self.emit_map(len, b)
+            }
+            _ => {
+                // binary, typed arrays, extensions, the 0xc1 forms, and the
+                // error for a byte that starts nothing
+                self.at -= 1;
+
+                match self.value_inner()? {
+                    Value::Nd(a) => b.ndarray(Arc::unwrap_or_clone(a)),
+                    v => b.value(v),
+                }
+            }
+        }
+    }
+}
+
+/// Read a whole buffer into a builder: each root, in turn, at the top level
+/// (C++ `parse_msgpack(p, n, b, o)`; `last_duplicate` does not apply).
+///
+/// # Errors
+///
+/// As [`parse`], and when the builder rejects an event.
+pub fn parse_to<B: Builder + ?Sized>(p: &[u8], b: &mut B, o: &ReadOptions) -> Result<()> {
+    let mut r = MpReader::new(p, o, 0);
+
+    if p.is_empty() {
+        return Err(Error::bad("msgpack: no data"));
+    }
+
+    while r.at < p.len() {
+        r.emit(b)?;
+    }
+
+    Ok(())
 }
 
 /// A number of type `t` from its little-endian bits.

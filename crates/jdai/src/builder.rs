@@ -33,21 +33,15 @@
 //! jdai's threads (as `jdata_decode` does for a tree), instead of one by one
 //! as they are read.
 //!
-//! # What is not ported yet
+//! The parsers that call a builder are [`bjdata::parse_to`](crate::bjdata::parse_to),
+//! [`json::parse_to`](crate::json::parse_to) and
+//! [`msgpack::parse_to`](crate::msgpack::parse_to);
+//! [`api::load_bytes_to`](crate::api::load_bytes_to) and
+//! [`api::load_to`](crate::api::load_to) choose among them, and put a
+//! [`DecodingBuilder`] in between when annotations are to be decoded.
 //!
-//! The C++ streaming entry points `parse_bjdata(p, n, b, o)` and
-//! `parse_json(p, n, b, o)` live inside the format readers
-//! (`src/bjdata_read.cpp`, `src/json.cpp`); in this crate
-//! ([`bjdata`](crate::bjdata), [`json`](crate::json)) the readers still build
-//! a [`Value`] tree only, so wiring a [`Builder`] into them — and a streaming
-//! `load_bytes` that drives one — is left to the streaming phase. This module
-//! ports everything self-contained: the [`Builder`] interface,
-//! [`ValueBuilder`], [`emit`], [`jdata_keyword`] and [`DecodingBuilder`].
-//!
-//! `BjdataStream` (`include/jdai/stream.hpp`, the piece-by-piece *writer*)
-//! also stays for a later phase: it needs the file layer — `SaveOptions`, the
-//! writer's locator support and the JSON-Mmap table bytes — which the
-//! `api.rs` / `fileio` phase brings.
+//! `BjdataStream` (`include/jdai/stream.hpp`, the piece-by-piece *writer*) is
+//! not ported.
 
 use std::sync::{Arc, Mutex};
 
@@ -56,7 +50,7 @@ use jdai_codecs::parallel::on_threads;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::jdata::{self, DecodeOptions, OrderMode};
-use crate::value::{Key, NdArray, Order, Value};
+use crate::value::{Buffer, Key, NdArray, Order, Str, Value};
 
 /// What the parsers call for each value they read (C++ `jdai::Builder`).
 ///
@@ -80,6 +74,11 @@ pub trait Builder {
     fn real(&mut self, v: f64, t: DType) -> Result<()>;
     /// UTF-8 text; the bytes are valid during the call only.
     fn string(&mut self, s: &[u8]) -> Result<()>;
+    /// Text that may come again as the same [`Str`] (an entry of a dictionary
+    /// or an enumeration): a binding can give the same object for it.
+    fn shared_string(&mut self, s: &Str) -> Result<()> {
+        self.string(s)
+    }
     /// A high-precision number (BJData `H`) as its text.
     fn bignum(&mut self, s: &[u8]) -> Result<()>;
     /// A list begins; `hint`: its item count when the format says it (else 0).
@@ -302,7 +301,7 @@ impl Builder for ValueBuilder {
 /// # Errors
 ///
 /// When the target builder rejects an event.
-pub fn emit(v: &Value, b: &mut dyn Builder) -> Result<()> {
+pub fn emit<B: Builder + ?Sized>(v: &Value, b: &mut B) -> Result<()> {
     if v.is_array() || v.is_object() {
         crate::stack::guard(|| emit_here(v, b))
     } else {
@@ -310,7 +309,7 @@ pub fn emit(v: &Value, b: &mut dyn Builder) -> Result<()> {
     }
 }
 
-fn emit_here(v: &Value, b: &mut dyn Builder) -> Result<()> {
+fn emit_here<B: Builder + ?Sized>(v: &Value, b: &mut B) -> Result<()> {
     match v {
         Value::Null => b.null()?,
         Value::Bool(x) => b.boolean(*x)?,
@@ -324,7 +323,7 @@ fn emit_here(v: &Value, b: &mut dyn Builder) -> Result<()> {
                 b.real(n.as_f64(), t)?;
             }
         }
-        Value::String(s) => b.string(s)?,
+        Value::String(s) => b.shared_string(s)?,
         Value::BigNum(s) => b.bignum(s)?,
         Value::Array(items) => {
             b.begin_array(items.items.len())?;
@@ -394,8 +393,8 @@ fn wanted_order(o: &DecodeOptions) -> Option<Order> {
 /// as a [`Value`] (with a [`ValueBuilder`]), decoded with
 /// [`jdata::decode`], and replayed to the target as the
 /// value it stands for.
-pub struct DecodingBuilder<'a> {
-    t: &'a mut dyn Builder,
+pub struct DecodingBuilder<'a, T: Builder + ?Sized = dyn Builder + 'a> {
+    t: &'a mut T,
     o: DecodeOptions,
     cap: ValueBuilder,    // an annotation being gathered
     capdepth: usize,      // its open containers (0: not gathering)
@@ -407,12 +406,13 @@ pub struct DecodingBuilder<'a> {
     infowait: bool,  // read: the next member tells what the object is
     infokey: String, // that member's name, as written
     infoval: Value,  // and its value
+    payloads: bool,  // arrays may be views of the input: none is given to the target
 }
 
-impl<'a> DecodingBuilder<'a> {
+impl<'a, T: Builder + ?Sized> DecodingBuilder<'a, T> {
     /// A builder decoding into `t` with these options (C++'s default
     /// `DecodeOptions()`).
-    pub fn new(t: &'a mut dyn Builder, o: &DecodeOptions) -> DecodingBuilder<'a> {
+    pub fn new(t: &'a mut T, o: &DecodeOptions) -> DecodingBuilder<'a, T> {
         DecodingBuilder {
             t,
             o: *o,
@@ -426,7 +426,21 @@ impl<'a> DecodingBuilder<'a> {
             infowait: false,
             infokey: String::new(),
             infoval: Value::Null,
+            payloads: false,
         }
+    }
+
+    /// The parser gives payloads as views of its input (C++
+    /// `DecodingBuilder::payloads`): what is left of them after decoding is
+    /// copied before the target gets it.
+    pub(crate) fn payloads(&mut self) {
+        self.payloads = true;
+    }
+
+    /// `v` decoded, on its way to the target.
+    fn decoded(v: &Value, o: &DecodeOptions, payloads: bool) -> Result<Value> {
+        let d = jdata::decode(v, o)?;
+        Ok(if payloads { crate::api::owned(d) } else { d })
     }
 
     /// The options this builder decodes with (as given at [`new`](Self::new)).
@@ -437,6 +451,21 @@ impl<'a> DecodingBuilder<'a> {
     /// Whether an annotation is being gathered (C++ `gathering()`).
     fn gathering(&self) -> bool {
         self.capdepth > 0 || self.inforoot
+    }
+
+    /// The number that "_NaN_", "_Inf_", "-_Inf_" or "+_Inf_" stands for (as
+    /// jdata_decode reads them).
+    fn special(&self, s: &[u8]) -> Option<f64> {
+        if !self.o.special_strings || !(s.len() == 5 || s.len() == 6) {
+            return None;
+        }
+
+        match s {
+            b"_NaN_" => Some(f64::NAN),
+            b"_Inf_" | b"+_Inf_" => Some(f64::INFINITY),
+            b"-_Inf_" => Some(f64::NEG_INFINITY),
+            _ => None,
+        }
     }
 
     /// An object begun but not yet given to the target (C++
@@ -476,11 +505,11 @@ impl<'a> DecodingBuilder<'a> {
             .collect();
         let deferred = std::mem::take(&mut self.deferred);
         let refs: Vec<&Value> = deferred.iter().collect();
-        let o = self.o;
+        let (o, payloads) = (self.o, self.payloads);
 
         self.t.heavy(&mut || {
             on_threads(refs.len(), 0, |k| {
-                let r = jdata::decode(refs[k], &o);
+                let r = Self::decoded(refs[k], &o, payloads);
                 if let Ok(mut slot) = done[k].lock() {
                     *slot = Some(r);
                 }
@@ -525,10 +554,10 @@ impl<'a> DecodingBuilder<'a> {
             return self.t.placeholder(id);
         }
 
-        let o = self.o;
+        let (o, payloads) = (self.o, self.payloads);
         let mut r: Result<Value> = Err(Error::bad("the annotation was not decoded"));
         self.t.heavy(&mut || {
-            r = jdata::decode(&v, &o);
+            r = Self::decoded(&v, &o, payloads);
         });
         let d = r?;
         emit(&d, &mut *self.t)
@@ -547,10 +576,10 @@ impl<'a> DecodingBuilder<'a> {
         let key = std::mem::take(&mut self.infokey);
         self.t.key(key.as_bytes())?;
 
-        let o = self.o;
+        let (o, payloads) = (self.o, self.payloads);
         let mut r: Result<Value> = Err(Error::bad("the metadata was not decoded"));
         self.t.heavy(&mut || {
-            r = jdata::decode(&self.infoval, &o);
+            r = Self::decoded(&self.infoval, &o, payloads);
         });
         self.infoval = Value::Null;
         let d = r?;
@@ -575,7 +604,7 @@ macro_rules! gather {
     };
 }
 
-impl Builder for DecodingBuilder<'_> {
+impl<T: Builder + ?Sized> Builder for DecodingBuilder<'_, T> {
     fn null(&mut self) -> Result<()> {
         gather!(self, null());
         self.t.null()
@@ -604,24 +633,21 @@ impl Builder for DecodingBuilder<'_> {
     fn string(&mut self, s: &[u8]) -> Result<()> {
         gather!(self, string(s));
 
-        // "_NaN_", "_Inf_", "-_Inf_", "+_Inf_" are numbers (as jdata_decode
-        // reads them)
-        if self.o.special_strings && (s.len() == 5 || s.len() == 6) {
-            if s == b"_NaN_" {
-                return self.t.real(f64::NAN, DType::Double);
-            }
-            if s == b"_Inf_" {
-                return self.t.real(f64::INFINITY, DType::Double);
-            }
-            if s == b"-_Inf_" {
-                return self.t.real(f64::NEG_INFINITY, DType::Double);
-            }
-            if s == b"+_Inf_" {
-                return self.t.real(f64::INFINITY, DType::Double);
-            }
+        if let Some(x) = self.special(s) {
+            return self.t.real(x, DType::Double);
         }
 
         self.t.string(s)
+    }
+
+    fn shared_string(&mut self, s: &Str) -> Result<()> {
+        gather!(self, value(Value::String(s.clone())));
+
+        if let Some(x) = self.special(s) {
+            return self.t.real(x, DType::Double);
+        }
+
+        self.t.shared_string(s)
     }
 
     fn bignum(&mut self, s: &[u8]) -> Result<()> {
@@ -743,6 +769,10 @@ impl Builder for DecodingBuilder<'_> {
     fn ndarray(&mut self, mut a: NdArray) -> Result<()> {
         gather!(self, ndarray(a));
 
+        if self.payloads && matches!(a.buf, Buffer::View { .. }) {
+            a.buf = Buffer::copy_of(&a.buf);
+        }
+
         if let Some(want) = wanted_order(&self.o) {
             if a.order_free() {
                 a.order = want;
@@ -757,10 +787,10 @@ impl Builder for DecodingBuilder<'_> {
 
     fn value(&mut self, v: Value) -> Result<()> {
         gather!(self, value(v));
-        let o = self.o;
+        let (o, payloads) = (self.o, self.payloads);
         let mut r: Result<Value> = Err(Error::bad("the value was not decoded"));
         self.t.heavy(&mut || {
-            r = jdata::decode(&v, &o);
+            r = Self::decoded(&v, &o, payloads);
         });
         let d = r?;
         emit(&d, &mut *self.t)
@@ -1004,7 +1034,12 @@ mod tests {
 
     /// The events of an annotation object `{"_ArrayType_": .., "_ArraySize_":
     /// [n], "_ArrayData_": [..]}` for a 1-D array of `n` doubles.
-    fn annotation_events(d: &mut DecodingBuilder<'_>, dtype: &[u8], n: i64, vals: &[(f64, DType)]) {
+    fn annotation_events<T: Builder>(
+        d: &mut DecodingBuilder<'_, T>,
+        dtype: &[u8],
+        n: i64,
+        vals: &[(f64, DType)],
+    ) {
         d.begin_object(0).unwrap();
         d.key(b"_ArrayType_").unwrap();
         d.string(dtype).unwrap();

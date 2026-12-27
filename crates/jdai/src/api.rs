@@ -30,6 +30,7 @@ use std::sync::Arc;
 
 use crate::bjdata::{self, ReadOptions};
 use crate::bjwrite::{self, WriteOptions};
+use crate::builder::{Builder, DecodingBuilder};
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::jdata::{self, DecodeOptions, EncodeOptions};
@@ -545,6 +546,147 @@ pub fn load_bytes(p: &[u8], o: &LoadOptions) -> Result<Value> {
     finish(v, o)
 }
 
+/// Where the document that a JSON-Mmap table at the start of `p` describes
+/// begins and ends, and whether it is JSON, when it can be read by itself: no
+/// value of it was moved behind it by an update. `None`: read it as a value.
+fn alone_after_table(p: &[u8], f: Format, o: &LoadOptions) -> Option<(usize, usize, bool)> {
+    let ws = |c: u8| matches!(c, b' ' | b'\t' | b'\n' | b'\r');
+    let mut t = MmapTable::default();
+    let mut docbase = 0;
+    let mut embedded = false;
+    mmap::inline_table(
+        p,
+        json_of(f),
+        &mut t,
+        &mut docbase,
+        Some(&mut embedded),
+        o.binary.input_owner.clone(),
+        &mut None,
+    )
+    .ok()?;
+
+    let json = if o.format != Format::Auto {
+        json_of(f)
+    } else {
+        format_of_bytes(&p[docbase..]) == Format::Json
+    };
+    let doc = t.find("$")?;
+    let end = doc.start.checked_sub(1)?.checked_add(doc.length)?;
+    let docend = docbase.checked_add(usize::try_from(end).ok()?)?;
+    let blank = |c: &u8| if json { ws(*c) } else { *c == b'N' };
+
+    if embedded
+        || t.entries.iter().any(|e| e.start > end)
+        || !p.get(docend..)?.iter().all(blank)
+        || docend <= docbase
+    {
+        return None;
+    }
+
+    Some((docbase, docend, json))
+}
+
+/// Parse bytes into a builder, as [`load_bytes`]: JSON, BJData, UBJSON and
+/// MessagePack straight from the parser, their JData annotations decoded on the
+/// way when [`decode`](LoadOptions::decode) is set (C++ `load_bytes(p, n, b,
+/// o)`); other formats, `keys`, and documents with values moved by an update
+/// through a [`Value`].
+///
+/// `p` must lie in [`input_owner`](crate::bjdata::ReadOptions::input_owner)'s
+/// bytes when that is set; compressed payloads are then decoded where they are.
+///
+/// # Errors
+///
+/// As [`load_bytes`], and when the builder rejects an event.
+pub fn load_bytes_to<B: Builder + ?Sized>(p: &[u8], b: &mut B, o: &LoadOptions) -> Result<()> {
+    let mut f = if o.format != Format::Auto {
+        o.format
+    } else {
+        format_of_bytes(p)
+    };
+    let mut direct = o.keys.is_empty()
+        && match f {
+            Format::Json => !o.json.numeric_arrays && !o.json.last_duplicate,
+            Format::Bjdata | Format::Ubjson | Format::MessagePack => !o.binary.last_duplicate,
+            _ => false,
+        };
+    let mut doc = p;
+
+    if direct && o.mmap && matches!(f, Format::Json | Format::Bjdata) {
+        // a first root that is a list starting with a list may be a JSON-Mmap
+        // table; the document after it goes to the builder
+        let q = if json_of(f) {
+            p.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(p)
+        } else {
+            p
+        };
+        let mut lead = q.iter().filter(|c| {
+            !(if json_of(f) {
+                matches!(c, b' ' | b'\t' | b'\n' | b'\r')
+            } else {
+                **c == b'N'
+            })
+        });
+
+        if lead.next() == Some(&b'[') && lead.next() == Some(&b'[') {
+            match alone_after_table(p, f, o) {
+                Some((from, to, json)) => {
+                    doc = &p[from..to];
+                    f = if json { Format::Json } else { Format::Bjdata };
+                }
+                None => direct = false,
+            }
+        }
+    }
+
+    if !direct {
+        let mut r = Err(Error::bad("the document was not read"));
+        b.heavy(&mut || r = load_bytes(p, o));
+        return crate::builder::emit(&r?, b);
+    }
+
+    if !o.decode {
+        return parse_to(f, doc, b, o);
+    }
+
+    let mut dec = DecodingBuilder::new(b, &o.jdata);
+
+    if o.binary.input_owner.is_some() && !o.binary.zero_copy {
+        dec.payloads();
+    }
+
+    parse_to(f, doc, &mut dec, o)
+}
+
+/// Parse bytes of one of the formats that have events into a builder.
+fn parse_to<B: Builder + ?Sized>(f: Format, p: &[u8], b: &mut B, o: &LoadOptions) -> Result<()> {
+    match f {
+        Format::Json => json::parse_to(p, b, &o.json),
+        Format::MessagePack => msgpack::parse_to(p, b, &o.binary),
+        _ => {
+            let mut r = o.binary.clone();
+            r.ubjson |= f == Format::Ubjson;
+
+            if !o.decode && !r.zero_copy {
+                r.input_owner = None; // nothing decodes the payloads: no views
+            }
+
+            bjdata::parse_to(p, b, &r)
+        }
+    }
+}
+
+/// Read a file into a builder, as [`load`] and [`load_bytes_to`] (C++
+/// `load(path, b, o)`).
+///
+/// # Errors
+///
+/// As [`load`], and when the builder rejects an event.
+pub fn load_to<B: Builder + ?Sized>(path: &str, b: &mut B, o: &LoadOptions) -> Result<()> {
+    let (owner, lo) = mapped(path, o)?;
+    load_bytes_to(owner.bytes(), b, &lo)
+}
+
 /// Whether a format reads its document as JSON text (C++ passes
 /// `f == Format::JSON` to the table readers; YAML has no JSON-Mmap table).
 /// Whether a BJData read with these options parses as the default options do
@@ -570,7 +712,7 @@ fn has_view(v: &Value) -> bool {
 
 /// The value with every view inside it copied into memory of its own (what a
 /// parse without zero copy gives); untouched when it holds none.
-fn owned(v: Value) -> Value {
+pub(crate) fn owned(v: Value) -> Value {
     if !has_view(&v) {
         return v;
     }
@@ -996,6 +1138,13 @@ fn json_options(o: &SaveOptions) -> JsonWriteOptions {
 /// [`Error::Io`](crate::error::Error) when the file cannot be opened or
 /// mapped, else as [`load_bytes`].
 pub fn load(path: &str, o: &LoadOptions) -> Result<Value> {
+    let (owner, lo) = mapped(path, o)?;
+    load_bytes(owner.bytes(), &lo)
+}
+
+/// A file mapped, and the options to read it with: its format, and the mapping
+/// as the owner of its bytes.
+fn mapped(path: &str, o: &LoadOptions) -> Result<(Arc<Owner>, LoadOptions)> {
     let m = jdai_mmap::MappedFile::map(path).map_err(Error::Io)?;
     let mut lo = o.clone();
 
@@ -1014,7 +1163,7 @@ pub fn load(path: &str, o: &LoadOptions) -> Result<Value> {
     // copying the whole document to find there is no table
     let owner = Arc::new(Owner::mapped(m));
     lo.binary.input_owner = Some(Arc::clone(&owner));
-    load_bytes(owner.bytes(), &lo)
+    Ok((owner, lo))
 }
 
 /// Read a file with its typed arrays as views into a read-only mapping of it:

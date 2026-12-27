@@ -8,8 +8,9 @@
 //! different sequence with JDAI_FUZZ_SEED=S, e.g.
 //!   JDAI_FUZZ_RUNS=2000000 cargo test --release -p jdai --test fuzz -- --nocapture
 
-use jdai::api::{load_bytes, save_bytes, Format, LoadOptions, SaveOptions};
-use jdai::value::{NdArray, Order};
+use jdai::api::{load_bytes, load_bytes_to, save_bytes, Format, LoadOptions, SaveOptions};
+use jdai::builder::ValueBuilder;
+use jdai::value::{NdArray, Order, Owner};
 use jdai::{DType, Value};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Mutex;
@@ -381,6 +382,78 @@ fn readers_and_writers_never_panic() {
         eprintln!("{report}");
         panic!("{report}");
     }
+}
+
+/// The document as `load_bytes` gives it, through a builder: every root, or a list of them.
+fn through_events(d: &[u8], o: &LoadOptions, owned: bool) -> jdai::Result<Value> {
+    let mut b = ValueBuilder::default();
+    if owned {
+        // payloads decoded where they are in the input
+        let owner = std::sync::Arc::new(Owner::owned(d.to_vec()));
+        let mut o = o.clone();
+        o.binary.input_owner = Some(owner.clone());
+        load_bytes_to(owner.bytes(), &mut b, &o)?;
+    } else {
+        load_bytes_to(d, &mut b, o)?;
+    }
+    assert!(b.complete());
+    let mut roots = std::mem::take(b.roots_mut());
+    Ok(if roots.len() == 1 {
+        roots.remove(0)
+    } else {
+        Value::list(roots)
+    })
+}
+
+#[test]
+fn events_and_trees_read_the_same() {
+    // every document, whole or damaged: the same value (NaNs by their text), or an error both
+    // ways. Decoded, only the whole ones: an annotation whose keywords come after an ordinary
+    // member is one in a tree only
+    let seeds = seeds();
+    let runs = env_u64("JDAI_FUZZ_RUNS", 20000);
+    let mut r = Rng(env_u64("JDAI_FUZZ_SEED", 0x9E37_79B9_7F4A_7C15) | 1);
+    let mut read = 0;
+    for run in 0..runs as usize {
+        let whole = run < seeds.len();
+        let d = if whole {
+            seeds[run].clone()
+        } else {
+            let i = r.below(seeds.len());
+            mutate(&mut r, &seeds[i])
+        };
+        for f in [
+            Format::Auto,
+            [
+                Format::Json,
+                Format::Bjdata,
+                Format::Ubjson,
+                Format::MessagePack,
+            ][r.below(4)],
+        ] {
+            for decode in [false, true] {
+                if decode && !whole {
+                    continue;
+                }
+                let o = LoadOptions {
+                    format: f,
+                    decode,
+                    ..Default::default()
+                };
+                let tree = load_bytes(&d, &o);
+                for owned in [false, true] {
+                    let same = match (&tree, &through_events(&d, &o, owned)) {
+                        (Ok(a), Ok(b)) => a == b || format!("{a:?}") == format!("{b:?}"),
+                        (Err(_), Err(_)) => true,
+                        _ => false,
+                    };
+                    assert!(same, "{f:?} decode={decode} owned={owned}: {}", hex(&d));
+                }
+                read += usize::from(tree.is_ok());
+            }
+        }
+    }
+    assert!(read > runs as usize / 10, "{read} documents read");
 }
 
 #[test]

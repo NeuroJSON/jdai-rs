@@ -16,6 +16,7 @@
 #![allow(clippy::useless_conversion)]
 
 mod convert;
+mod direct;
 mod options;
 mod regions;
 
@@ -166,19 +167,12 @@ fn load(
             };
 
             let o = options::load_options(fmt, decode, order, soa, false, keys, mmap)?;
-            let v = ::jdai::api::load_bytes(&convert::encode_surrogateescape(s)?, &o)
-                .map_err(convert::jdai_err)?;
-            let v = keyed(v, &o.keys, single)?;
-
-            return convert::value_to_py(&v, py);
+            return load_owned(convert::encode_surrogateescape(s)?, o, single, py);
         }
 
         if let Ok(b) = data.cast::<pyo3::types::PyBytes>() {
             let o = options::load_options(format, decode, order, soa, false, keys, mmap)?;
-            let v = ::jdai::api::load_bytes(b.as_bytes(), &o).map_err(convert::jdai_err)?;
-            let v = keyed(v, &o.keys, single)?;
-
-            return convert::value_to_py(&v, py);
+            return load_owned(b.as_bytes().to_vec(), o, single, py);
         }
 
         return Err(pyo3::exceptions::PyTypeError::new_err(
@@ -188,6 +182,14 @@ fn load(
 
     let path = options::path_arg(path)?;
     let o = options::load_options(format, decode, order, soa, view, keys, mmap)?;
+
+    if o.keys.is_empty() {
+        // straight to Python objects
+        let mut b = direct::PyBuilder::new(py);
+        let r = ::jdai::api::load_to(&path, &mut b, &o);
+        return b.finish(r);
+    }
+
     let v = ::jdai::api::load(&path, &o).map_err(convert::jdai_err)?;
     let v = keyed(v, &o.keys, single)?;
     convert::value_to_py(&v, py)
@@ -223,9 +225,28 @@ fn loads(
     };
 
     let o = options::load_options(format, decode, order, soa, false, keys, mmap)?;
-    let v = ::jdai::api::load_bytes(&bytes, &o).map_err(convert::jdai_err)?;
-    let v = keyed(v, &o.keys, single)?;
-    convert::value_to_py(&v, py)
+    load_owned(bytes, o, single, py)
+}
+
+/// The document in these bytes, as Python objects.
+fn load_owned(
+    bytes: Vec<u8>,
+    mut o: ::jdai::api::LoadOptions,
+    single: bool,
+    py: Python<'_>,
+) -> PyResult<Py<PyAny>> {
+    if !o.keys.is_empty() {
+        let v = ::jdai::api::load_bytes(&bytes, &o).map_err(convert::jdai_err)?;
+        let v = keyed(v, &o.keys, single)?;
+        return convert::value_to_py(&v, py);
+    }
+
+    // straight to Python objects, compressed payloads decoded where they are
+    let owner = std::sync::Arc::new(::jdai::value::Owner::owned(bytes));
+    o.binary.input_owner = Some(std::sync::Arc::clone(&owner));
+    let mut b = direct::PyBuilder::new(py);
+    let r = ::jdai::api::load_bytes_to(owner.bytes(), &mut b, &o);
+    b.finish(r)
 }
 
 /// Write a document. `format`: 'auto' (from the file name; BJData otherwise),

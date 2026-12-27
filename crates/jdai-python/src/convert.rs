@@ -111,7 +111,7 @@ fn jdai_dtype(kind: u8, itemsize: usize) -> Option<(DType, bool)> {
 /// A string is found by its address, and its slot holds the `Arc`: the address
 /// cannot become another string's while the slot has it. A name is found by its
 /// length and end bytes, and compared.
-struct Made {
+pub(crate) struct Made {
     strings: Vec<Option<(Str, Py<PyString>)>>,
     names: Vec<Option<(Key, Py<PyString>)>>,
 }
@@ -121,15 +121,20 @@ const STRING_SLOTS: usize = 4096;
 const NAME_SLOTS: usize = 1024;
 
 impl Made {
-    fn new() -> Made {
+    pub(crate) fn new() -> Made {
         Made {
             strings: Vec::new(),
             names: Vec::new(),
         }
     }
 
+    /// Any value as the Python object it reads as.
+    pub(crate) fn value(&mut self, v: &Value, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        convert(v, py, 0, self)
+    }
+
     /// A string value as a str.
-    fn string(&mut self, s: &Str, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    pub(crate) fn string(&mut self, s: &Str, py: Python<'_>) -> PyResult<Py<PyAny>> {
         // a string nothing else holds is seen once: no slot for it
         let shared = s.exact().filter(|a| std::sync::Arc::strong_count(a) > 1);
         let Some(a) = shared else {
@@ -372,7 +377,7 @@ fn bignum_to_py(v: &Value, py: Python<'_>) -> PyResult<Py<PyAny>> {
 /// rule, a capsule round trip costing more than the copy for a small array.
 const SHARE_MIN: usize = 64 << 10;
 
-fn ndarray_to_py<'py>(
+pub(crate) fn ndarray_to_py<'py>(
     a: &NdArray,
     py: Python<'py>,
     keep: Option<&std::sync::Arc<NdArray>>,

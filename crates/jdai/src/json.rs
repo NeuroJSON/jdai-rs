@@ -11,6 +11,7 @@
 //! The JSON-Mmap locators of C++ jdai's reader and writer belong to the file
 //! layer and come with it.
 
+use crate::builder::Builder;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::mmap::{self, MmapEntry, MmapTable};
@@ -770,6 +771,134 @@ impl<'a> Reader<'a> {
 
         Ok(Value::list(items))
     }
+}
+
+/// The reader's values as events (C++ `JsonReader::emit`).
+impl Reader<'_> {
+    /// The value at `pos` (white space before it skipped), given to `b`; `pos`
+    /// is left at the byte after it.
+    fn emit<B: Builder + ?Sized>(&mut self, pos: &mut usize, b: &mut B) -> Result<()> {
+        let p = self.skip(*pos);
+
+        match self.s.get(p) {
+            Some(b'"') => {
+                *pos = p;
+                let t = self.text(pos)?;
+                b.string(&t)
+            }
+            Some(b'{' | b'[') => {
+                self.depth += 1;
+
+                if self.depth > self.o.max_depth {
+                    return Err(self.bad(p, "the data are nested too deeply"));
+                }
+
+                *pos = p;
+                let object = self.s[p] == b'{';
+                crate::stack::guard_deep(self.depth, || {
+                    if object {
+                        self.emit_object(pos, b)
+                    } else {
+                        self.emit_array(pos, b)
+                    }
+                })?;
+                self.depth -= 1;
+                Ok(())
+            }
+            _ => {
+                // the scalars, and the error for what is none
+                *pos = p;
+                crate::builder::emit(&self.value_at(pos)?, b)
+            }
+        }
+    }
+
+    fn emit_object<B: Builder + ?Sized>(&mut self, pos: &mut usize, b: &mut B) -> Result<()> {
+        b.begin_object(0)?;
+        let mut p = self.skip(*pos + 1);
+
+        if self.s.get(p) == Some(&b'}') {
+            *pos = p + 1;
+            return b.end_object();
+        }
+
+        loop {
+            p = self.skip(p);
+
+            if self.s.get(p) != Some(&b'"') {
+                return Err(self.bad(p, "a member name was expected"));
+            }
+
+            let key = self.text(&mut p)?;
+            p = self.skip(p);
+
+            if self.s.get(p) != Some(&b':') {
+                return Err(self.bad(p, "':' was expected"));
+            }
+
+            p += 1;
+            b.key(&key)?;
+            self.emit(&mut p, b)?;
+            p = self.skip(p);
+
+            match self.s.get(p) {
+                Some(b',') => p += 1,
+                Some(b'}') => {
+                    *pos = p + 1;
+                    return b.end_object();
+                }
+                _ => return Err(self.bad(p, "',' or '}' was expected")),
+            }
+        }
+    }
+
+    fn emit_array<B: Builder + ?Sized>(&mut self, pos: &mut usize, b: &mut B) -> Result<()> {
+        b.begin_array(0)?;
+        let mut p = self.skip(*pos + 1);
+
+        if self.s.get(p) == Some(&b']') {
+            *pos = p + 1;
+            return b.end_array();
+        }
+
+        loop {
+            self.emit(&mut p, b)?;
+            p = self.skip(p);
+
+            match self.s.get(p) {
+                Some(b',') => p += 1,
+                Some(b']') => {
+                    *pos = p + 1;
+                    return b.end_array();
+                }
+                _ => return Err(self.bad(p, "',' or ']' was expected")),
+            }
+        }
+    }
+}
+
+/// JSON text into a builder: each root, in turn, at the top level (C++
+/// `parse_json(p, n, b, o)`; `numeric_arrays` and `last_duplicate` do not
+/// apply).
+///
+/// # Errors
+///
+/// As [`parse_bytes`], and when the builder rejects an event.
+pub fn parse_to<B: Builder + ?Sized>(s: &[u8], b: &mut B, o: &JsonReadOptions) -> Result<()> {
+    let mut r = Reader::new(s, o, 0);
+    // a UTF-8 byte order mark is skipped
+    let mut at = r.skip(if s.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 });
+
+    if at >= s.len() {
+        return Err(Error::bad("json: no data"));
+    }
+
+    while at < s.len() {
+        r.emit(&mut at, b)?;
+        at = r.skip(at);
+    }
+
+    Ok(())
 }
 
 /// Appends `cp` as UTF-8.

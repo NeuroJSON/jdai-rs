@@ -12,6 +12,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
+use crate::builder::Builder;
 use crate::dtype::{half_to_f32, DType};
 use crate::error::{Error, Result};
 use crate::mmap::{mmap_item, mmap_member, MmapEntry, MmapTable};
@@ -252,6 +253,9 @@ pub(crate) struct Reader<'a> {
     table: Option<&'a mut MmapTable>,
     /// The path of the value being read, `$` at the root (recording only).
     path: String,
+    /// Reading a member whose name says its arrays are a payload to decode:
+    /// they are given as views of the input (events only; C++ `zip`).
+    zip: bool,
 }
 
 impl Reader<'_> {
@@ -266,6 +270,7 @@ impl Reader<'_> {
             cut: Cell::new(false),
             table: None,
             path: String::new(),
+            zip: false,
         }
     }
 
@@ -354,14 +359,28 @@ impl Reader<'_> {
 
     /// `nb` bytes at `q` as an unsigned integer in the file's byte order.
     fn word(&self, q: usize, nb: usize) -> u64 {
-        let mut v: u64 = 0;
+        let w = &self.p[q..q + nb];
 
-        for b in 0..nb {
-            let byte = self.p[q + if self.big { nb - 1 - b } else { b }];
-            v |= u64::from(byte) << (8 * b);
+        // one load of the word's width, not a shift per byte
+        match (nb, self.big) {
+            (1, _) => u64::from(w[0]),
+            (2, false) => u64::from(u16::from_le_bytes([w[0], w[1]])),
+            (2, true) => u64::from(u16::from_be_bytes([w[0], w[1]])),
+            (4, false) => u64::from(u32::from_le_bytes([w[0], w[1], w[2], w[3]])),
+            (4, true) => u64::from(u32::from_be_bytes([w[0], w[1], w[2], w[3]])),
+            (8, false) => u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]),
+            (8, true) => u64::from_be_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]),
+            _ => {
+                let mut v: u64 = 0;
+
+                for b in 0..nb {
+                    let byte = w[if self.big { nb - 1 - b } else { b }];
+                    v |= u64::from(byte) << (8 * b);
+                }
+
+                v
+            }
         }
-
-        v
     }
 
     /// An integer of marker `t`, as an i64; a uint64 above i64::MAX wraps and is
@@ -676,7 +695,7 @@ impl Reader<'_> {
 
         // a zero-copy view into the input (C++ bjdata_read.cpp's typed_array:
         // only when the bytes need no reversing and the owner keeps them alive)
-        if self.o.zero_copy && !self.swap && self.o.input_owner.is_some() {
+        if (self.o.zero_copy || self.zip) && !self.swap && self.o.input_owner.is_some() {
             let owner = self.o.input_owner.clone().expect("checked above");
             let buf = if bytes == 0 {
                 Buffer::Owned(Vec::new())
@@ -1565,8 +1584,8 @@ impl Reader<'_> {
         Ok(Value::map(m))
     }
 
-    /// Structure-of-arrays records, from their schema on.
-    fn soa(&mut self, columnar: bool) -> Result<Value> {
+    /// Structure-of-arrays records, read from their schema on.
+    fn soa_read(&mut self, columnar: bool) -> Result<Soa> {
         let mut s = self.soa_head(columnar)?;
 
         // no bytes stand for the rows of `[N, 0]` records, so the data do not
@@ -1579,6 +1598,18 @@ impl Reader<'_> {
         }
 
         self.soa_body(&mut s)?;
+        Ok(s)
+    }
+
+    /// Structure-of-arrays records, from their schema on.
+    fn soa(&mut self, columnar: bool) -> Result<Value> {
+        let s = self.soa_read(columnar)?;
+        self.soa_value(&s)
+    }
+
+    /// Records that were read, as a value.
+    fn soa_value(&self, s: &Soa) -> Result<Value> {
+        let columnar = s.columnar;
 
         if self.o.soa_columns {
             let (fs, dims, order, count) = (&s.fs, &s.dims, s.order, s.count);
@@ -1610,11 +1641,299 @@ impl Reader<'_> {
         let mut records = Vec::with_capacity(s.count as usize);
 
         for e in 0..s.count {
-            records.push(self.soa_record(&s, e)?);
+            records.push(self.soa_record(s, e)?);
         }
 
         Ok(Reader::nest(records, &s.dims, s.order))
     }
+}
+
+/// The reader's values as events (C++ `BjReader::emit`).
+impl Reader<'_> {
+    /// The value at the position, given to `b`.
+    fn emit<B: Builder + ?Sized>(&mut self, b: &mut B) -> Result<()> {
+        self.skip_noop();
+        self.depth += 1;
+
+        if self.depth > self.o.max_depth {
+            return Err(self.bad("the data are nested too deeply"));
+        }
+
+        let m = self.next()?;
+        crate::stack::guard_deep(self.depth, || self.emit_of(m, b))?;
+        self.depth -= 1;
+        Ok(())
+    }
+
+    /// A number of the fixed-size marker `m` at `q` (no bounds check).
+    #[inline]
+    fn number_to<B: Builder + ?Sized>(&self, m: u8, q: usize, b: &mut B) -> Result<()> {
+        match m {
+            b'i' => b.integer(i64::from(self.p[q] as i8), DType::Int8),
+            b'U' => b.uinteger(u64::from(self.p[q]), DType::UInt8),
+            b'B' => b.uinteger(u64::from(self.p[q]), DType::Byte),
+            b'C' => b.string(&self.p[q..q + 1]),
+            b'I' => b.integer(i64::from(self.word(q, 2) as u16 as i16), DType::Int16),
+            b'u' => b.uinteger(self.word(q, 2), DType::UInt16),
+            b'l' => b.integer(i64::from(self.word(q, 4) as u32 as i32), DType::Int32),
+            b'm' => b.uinteger(self.word(q, 4), DType::UInt32),
+            b'L' => b.integer(self.word(q, 8) as i64, DType::Int64),
+            b'M' => b.uinteger(self.word(q, 8), DType::UInt64),
+            b'h' => b.real(f64::from(half_to_f32(self.word(q, 2) as u16)), DType::Half),
+            b'd' => b.real(
+                f64::from(f32::from_bits(self.word(q, 4) as u32)),
+                DType::Single,
+            ),
+            b'D' => b.real(f64::from_bits(self.word(q, 8)), DType::Double),
+            _ => b.null(),
+        }
+    }
+
+    /// A value whose marker `m` was just read, given to `b`.
+    fn emit_of<B: Builder + ?Sized>(&mut self, m: u8, b: &mut B) -> Result<()> {
+        let fs = fixed_size(m);
+
+        if fs != 0 {
+            self.need(fs as u64)?;
+            let q = self.at;
+            self.at += fs;
+            return self.number_to(m, q, b);
+        }
+
+        match m {
+            b'Z' => b.null(),
+            b'T' => b.boolean(true),
+            b'F' => b.boolean(false),
+            b'S' | b'H' => {
+                let (q, end) = self.text_range()?;
+
+                if m == b'S' {
+                    b.string(&self.p[q..end])
+                } else {
+                    b.bignum(&self.p[q..end])
+                }
+            }
+            b'[' => self.emit_array(b),
+            b'{' => self.emit_object(b),
+            // extensions (and the error for an unknown marker)
+            _ => {
+                let v = self.value_of(m)?;
+                b.value(v)
+            }
+        }
+    }
+
+    /// Where a length-prefixed run of bytes lies; the position moves past it.
+    fn text_range(&mut self) -> Result<(usize, usize)> {
+        let len = self.count()?;
+        self.need(len)?;
+        let q = self.at;
+        self.at += len as usize;
+        Ok((q, self.at))
+    }
+
+    fn emit_array<B: Builder + ?Sized>(&mut self, b: &mut B) -> Result<()> {
+        let (count, t) = match self.array_head()? {
+            Head::Soa => return self.emit_soa(false, b),
+            Head::Fixed(t, dims, order) => {
+                return match self.typed_array(t, dims, order)? {
+                    Value::Nd(a) => b.ndarray(Arc::unwrap_or_clone(a)),
+                    v => b.value(v),
+                };
+            }
+            Head::Items(count, t) => (count, t),
+        };
+
+        let Some(k) = count else {
+            b.begin_array(0)?;
+
+            loop {
+                self.skip_noop();
+
+                if self.peek()? == b']' {
+                    self.at += 1;
+                    return b.end_array();
+                }
+
+                self.emit(b)?;
+            }
+        };
+
+        if !matches!(t, b'Z' | b'T' | b'F' | b'N') && k > (self.p.len() - self.at) as u64 {
+            return Err(self.short("a count larger than the data"));
+        }
+
+        b.begin_array(k as usize)?;
+
+        for _ in 0..k {
+            if t != 0 {
+                self.emit_of(t, b)?;
+            } else {
+                self.emit(b)?;
+            }
+        }
+
+        b.end_array()
+    }
+
+    /// A member's name, given to `b`; `typed` as for `member_key`.
+    fn key_to<B: Builder + ?Sized>(&mut self, typed: u8, b: &mut B) -> Result<()> {
+        self.skip_noop();
+        let (q, end) = self.text_range()?;
+        let name = &self.p[q..end];
+        self.zip = self.o.input_owner.is_some()
+            && name.last() == Some(&b'_')
+            && crate::mmap::payload_key_bytes(name);
+        b.key(name)?;
+
+        if typed == 0 {
+            self.value_after_key()?;
+        }
+
+        Ok(())
+    }
+
+    fn emit_object<B: Builder + ?Sized>(&mut self, b: &mut B) -> Result<()> {
+        let (count, t) = match self.object_head()? {
+            Head::Items(count, t) => (count, t),
+            _ => return self.emit_soa(true, b),
+        };
+
+        let Some(k) = count else {
+            b.begin_object(0)?;
+
+            loop {
+                self.skip_noop();
+
+                if self.peek()? == b'}' {
+                    self.at += 1;
+                    return b.end_object();
+                }
+
+                self.key_to(0, b)?;
+                self.emit(b)?;
+            }
+        };
+
+        if k > (self.p.len() - self.at) as u64 {
+            return Err(self.short("a count larger than the data"));
+        }
+
+        b.begin_object(k as usize)?;
+
+        for _ in 0..k {
+            self.key_to(t, b)?;
+
+            if t != 0 {
+                self.emit_of(t, b)?;
+            } else {
+                self.emit(b)?;
+            }
+        }
+
+        b.end_object()
+    }
+
+    /// Structure-of-arrays records: a list's events with no value in between,
+    /// or the whole as a value (columns, N-D records, and records whose names
+    /// may make them JData annotations).
+    fn emit_soa<B: Builder + ?Sized>(&mut self, columnar: bool, b: &mut B) -> Result<()> {
+        let s = self.soa_read(columnar)?;
+
+        if self.o.soa_columns || s.dims.len() != 1 || annotated(&s.fs) {
+            return b.value(self.soa_value(&s)?);
+        }
+
+        b.begin_array(s.count as usize)?;
+
+        for e in 0..s.count {
+            b.begin_object(s.fs.len())?;
+
+            for (k, f) in s.fs.iter().enumerate() {
+                b.key(f.name.as_bytes())?;
+                self.field_to(&s, f, k, e, b)?;
+            }
+
+            b.end_object()?;
+        }
+
+        b.end_array()
+    }
+
+    /// Field `k`, `f`, of record `e`.
+    #[inline]
+    fn field_to<B: Builder + ?Sized>(
+        &self,
+        s: &Soa,
+        f: &Field,
+        k: usize,
+        e: u64,
+        b: &mut B,
+    ) -> Result<()> {
+        let q = f.col + e as usize * f.stride;
+
+        match f.kind {
+            b'f' => self.number_to(f.dt.marker() as u8, q, b),
+            b'T' => b.boolean(self.p[q] == b'T'),
+            b'O' => {
+                let i = self.word(q, f.width);
+
+                if i >= s.count {
+                    return Err(Error::bad("bjdata: a string index out of range"));
+                }
+
+                let t = &s.tables[f.oslot];
+                let (from, to) = (t.off[i as usize], t.off[i as usize + 1]);
+                b.string(&self.p[t.text + from as usize..t.text + to as usize])
+            }
+            b'd' => match f.dict.get(self.word(q, f.width) as usize) {
+                Some(Value::String(t)) => b.shared_string(t),
+                Some(v) => crate::builder::emit(v, b),
+                None => Err(Error::bad("bjdata: a dictionary index out of range")),
+            },
+            _ => {
+                let v = self.record_value(&s.fs, &[k], e, &s.tables, s.count)?;
+                crate::builder::emit(&v, b)
+            }
+        }
+    }
+}
+
+/// Whether a record of these fields, or one inside it, has a member name that
+/// makes a JData annotation.
+fn annotated(fs: &[Field]) -> bool {
+    fs.iter().any(|f| {
+        crate::builder::jdata_keyword(f.name.as_bytes())
+            || f.name.as_bytes().ends_with(b"_DataInfo_")
+            || (!f.sub.is_empty() && crate::stack::guard(|| annotated(&f.sub)))
+    })
+}
+
+/// Read a whole buffer into a builder: each root, in turn, at the top level
+/// (C++ `parse_bjdata(p, n, b, o)`; `last_duplicate` does not apply).
+///
+/// With [`input_owner`](ReadOptions::input_owner) the arrays of JData payloads
+/// (`_ArrayZipData_` and its like) are views of the input, for
+/// [`DecodingBuilder`](crate::builder::DecodingBuilder) to decode in place;
+/// with [`zero_copy`](ReadOptions::zero_copy) all typed arrays are.
+///
+/// # Errors
+///
+/// As [`parse`], and when the builder rejects an event.
+pub fn parse_to<B: Builder + ?Sized>(p: &[u8], b: &mut B, o: &ReadOptions) -> Result<()> {
+    let mut r = Reader::new(p, 0, o);
+    r.skip_noop();
+
+    if r.at >= p.len() {
+        return Err(Error::bad("bjdata: no data"));
+    }
+
+    while r.at < p.len() {
+        r.emit(b)?;
+        r.skip_noop();
+    }
+
+    Ok(())
 }
 
 /// The field at a path of schema indices.
