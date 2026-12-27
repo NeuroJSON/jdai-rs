@@ -439,6 +439,8 @@ impl AnonBuf {
 
         let old = CACHE.lock().ok().and_then(|mut c| c.take(span));
 
+        // (only Linux writes to it here)
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         if let Some(mut map) = old {
             // the kernel may take back a page given to it (see `drop`) until
             // the page is written: one write each, and the contents stay
