@@ -12,7 +12,7 @@
 //! the exception, becoming Python `bytes` / `str` as jdai intends.
 
 use jdai::dtype::DType;
-use jdai::value::{Key, Kind, NdArray, Order, Value};
+use jdai::value::{Key, NdArray, Order, Str, Value};
 use numpy::npyffi::{
     flags::{NPY_ARRAY_OWNDATA, NPY_ARRAY_WRITEABLE},
     types::npy_intp,
@@ -102,89 +102,177 @@ fn jdai_dtype(kind: u8, itemsize: usize) -> Option<(DType, bool)> {
 // jdai values to Python
 // ----------------------------------------------------------------------
 
-/// The string cache of one conversion: copies of a Value share their
-/// string's storage, so a list made of the same few strings (an enumeration
-/// read back) gets the same few str objects. The cache is keyed by the
-/// string's address and holds the `Arc` with it, so an address cannot be
-/// reused by another string while its entry stands (the C++ `ToPython`'s
-/// `string` cache, which keeps its entries for the converter's life).
-type StrCache = std::collections::HashMap<usize, (std::sync::Arc<[u8]>, Py<PyAny>)>;
+/// The strings and names one conversion made lately: copies of a Value share
+/// their string's storage, so a list made of the same few strings (an
+/// enumeration read back) gets the same few str objects, and the records of a
+/// list the same names. Both are small tables of slots, so a document of
+/// strings seen once costs no more than looking at a slot.
+///
+/// A string is found by its address, and its slot holds the `Arc`: the address
+/// cannot become another string's while the slot has it. A name is found by its
+/// length and end bytes, and compared.
+struct Made {
+    strings: Vec<Option<(Str, Py<PyString>)>>,
+    names: Vec<Option<(Key, Py<PyString>)>>,
+}
+
+/// Slots of each table of [`Made`] (powers of two).
+const STRING_SLOTS: usize = 4096;
+const NAME_SLOTS: usize = 1024;
+
+impl Made {
+    fn new() -> Made {
+        Made {
+            strings: Vec::new(),
+            names: Vec::new(),
+        }
+    }
+
+    /// A string value as a str.
+    fn string(&mut self, s: &Str, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        // a string nothing else holds is seen once: no slot for it
+        let shared = s.exact().filter(|a| std::sync::Arc::strong_count(a) > 1);
+        let Some(a) = shared else {
+            return Ok(decode_surrogateescape(s.as_bytes(), py)?
+                .into_any()
+                .unbind());
+        };
+
+        if self.strings.is_empty() {
+            self.strings.resize_with(STRING_SLOTS, || None);
+        }
+
+        let at = (a.as_ptr() as usize >> 4) & (STRING_SLOTS - 1);
+
+        if let Some((t, o)) = &self.strings[at] {
+            if t.same(s) {
+                return Ok(o.clone_ref(py).into_any());
+            }
+        }
+
+        let o = decode_surrogateescape(s.as_bytes(), py)?.unbind();
+        self.strings[at] = Some((s.clone(), o.clone_ref(py)));
+        Ok(o.into_any())
+    }
+
+    /// A member's name as a str: its bytes decode with surrogateescape, the
+    /// mirror of the str -> bytes encoding on the way in.
+    fn name<'py>(&mut self, k: &Key, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        let b = k.as_bytes();
+
+        if self.names.is_empty() {
+            self.names.resize_with(NAME_SLOTS, || None);
+        }
+
+        let end = |k: usize| b.get(k).map_or(0, |&c| c as usize);
+        let at = (b.len()
+            ^ end(0).wrapping_mul(7)
+            ^ end(b.len().wrapping_sub(1)).wrapping_mul(61)
+            ^ end(b.len() / 2).wrapping_mul(151)
+            ^ end(b.len().wrapping_sub(2)).wrapping_mul(397))
+            & (NAME_SLOTS - 1);
+
+        if let Some((t, o)) = &self.names[at] {
+            if std::sync::Arc::ptr_eq(t.shared(), k.shared()) || t.as_bytes() == b {
+                return Ok(o.bind(py).clone());
+            }
+        }
+
+        let o = decode_surrogateescape(b, py)?;
+        self.names[at] = Some((k.clone(), o.clone().unbind()));
+        Ok(o)
+    }
+}
 
 /// A jdai value as the Python object it reads as.
 pub fn value_to_py(v: &Value, py: Python<'_>) -> PyResult<Py<PyAny>> {
-    convert(v, py, 0, &mut std::collections::HashMap::new())
+    convert(v, py, 0, &mut Made::new())
 }
 
-/// [`convert_here`], deep values on a new stack segment when the thread's runs
-/// low (a Python thread may have 512 KiB or less; see `jdai::stack`).
-fn convert(v: &Value, py: Python<'_>, depth: usize, cache: &mut StrCache) -> PyResult<Py<PyAny>> {
-    jdai::stack::guard_deep(depth, || convert_here(v, py, depth, cache))
+/// A scalar as it is; a container by [`convert_here`], deep ones on a new stack
+/// segment when the thread's runs low (a Python thread may have 512 KiB or
+/// less; see `jdai::stack`).
+fn convert(v: &Value, py: Python<'_>, depth: usize, made: &mut Made) -> PyResult<Py<PyAny>> {
+    if depth <= MAX_DEPTH {
+        match v {
+            Value::Null => return Ok(py.None()),
+            Value::Bool(b) => return b.into_py_any(py),
+            Value::Number(_) if v.is_integer() => {
+                return if v.is_unsigned() {
+                    v.as_u64().map_err(jdai_err)?.into_py_any(py)
+                } else {
+                    v.as_i64().map_err(jdai_err)?.into_py_any(py)
+                };
+            }
+            Value::Number(_) => return v.as_double().map_err(jdai_err)?.into_py_any(py),
+            Value::String(s) => return made.string(s, py),
+            _ => {}
+        }
+    }
+
+    jdai::stack::guard_deep(depth, || convert_here(v, py, depth, made))
 }
 
-fn convert_here(
-    v: &Value,
+/// The items of a list as a Python list.
+fn list_to_py(
+    items: &[Value],
     py: Python<'_>,
     depth: usize,
-    cache: &mut StrCache,
+    made: &mut Made,
 ) -> PyResult<Py<PyAny>> {
+    // SAFETY: PyList_New gives a new list of `len` empty places (or null, which
+    // from_owned_ptr_or_err turns into the error it set). Until each is set the
+    // list is held only here, and Python frees and visits a list with empty
+    // places; PyList_SetItem takes the reference `into_ptr` gives up.
+    unsafe {
+        let list: Bound<'_, PyAny> = Bound::from_owned_ptr_or_err(
+            py,
+            pyo3::ffi::PyList_New(items.len() as pyo3::ffi::Py_ssize_t),
+        )?;
+
+        for (k, item) in items.iter().enumerate() {
+            let o = convert(item, py, depth + 1, made)?;
+
+            if pyo3::ffi::PyList_SetItem(list.as_ptr(), k as pyo3::ffi::Py_ssize_t, o.into_ptr())
+                != 0
+            {
+                return Err(PyErr::fetch(py));
+            }
+        }
+
+        Ok(list.unbind())
+    }
+}
+
+fn convert_here(v: &Value, py: Python<'_>, depth: usize, made: &mut Made) -> PyResult<Py<PyAny>> {
     if depth > MAX_DEPTH {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "jdai: nesting deeper than 1024 (a circular reference?)",
         ));
     }
 
-    let out = match v.kind() {
-        Kind::Null => py.None(),
-        Kind::Bool => v.as_bool().map_err(jdai_err)?.into_py_any(py)?,
-        Kind::Number => {
-            if v.is_integer() {
-                if v.is_unsigned() {
-                    v.as_u64().map_err(jdai_err)?.into_py_any(py)?
-                } else {
-                    v.as_i64().map_err(jdai_err)?.into_py_any(py)?
-                }
-            } else {
-                v.as_double().map_err(jdai_err)?.into_py_any(py)?
-            }
+    let out = match v {
+        // (convert has done these)
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            convert(v, py, depth, made)?
         }
-        Kind::String => {
-            if let Value::String(s) = v {
-                interned_str(&s.shared(), py, cache)?.into_any().unbind()
-            } else {
-                decode_surrogateescape(v.as_bytes().map_err(jdai_err)?, py)?
-                    .into_any()
-                    .unbind()
-            }
-        }
-        Kind::BigNum => bignum_to_py(v, py)?,
-        Kind::Array => {
-            let list = pyo3::types::PyList::empty(py);
-            for item in v.as_array().map_err(jdai_err)? {
-                list.append(convert(item, py, depth + 1, cache)?)?;
-            }
-            list.into_any().unbind()
-        }
-        Kind::Object => {
+        Value::BigNum(_) => bignum_to_py(v, py)?,
+        Value::Array(a) => list_to_py(&a.items, py, depth, made)?,
+        Value::Object(_) => {
             let dict = PyDict::new(py);
+
             for (k, val) in v.as_object().map_err(jdai_err)? {
-                // the key's bytes decode with surrogateescape, the mirror of
-                // the str -> bytes encoding on the way in
-                let key = decode_surrogateescape(k.as_bytes(), py)?;
-                dict.set_item(key, convert(val, py, depth + 1, cache)?)?;
+                let val = convert(val, py, depth + 1, made)?;
+                dict.set_item(made.name(k, py)?, val)?;
             }
+
             dict.into_any().unbind()
         }
-        Kind::Nd => {
-            // the Arc, when the value holds one: a shared numpy view keeps
-            // it in a capsule, so jdai's bytes outlive the value tree (the
-            // C++ binding keeps the buffer's owner that way)
-            let keep = match v {
-                Value::Nd(a) => Some(std::sync::Arc::clone(a)),
-                _ => None,
-            };
-            ndarray_to_py(v.as_ndarray().map_err(jdai_err)?, py, keep.as_ref())?.unbind()
-        }
-        Kind::Ext => {
+        // the Arc goes along: a shared numpy view keeps it in a capsule, so
+        // jdai's bytes outlive the value tree (the C++ binding keeps the
+        // buffer's owner that way)
+        Value::Nd(a) => ndarray_to_py(a, py, Some(a))?.unbind(),
+        Value::Ext(_) => {
             let e = v.as_extension().map_err(jdai_err)?;
             crate::Extension::from_jdai(e).into_py_any(py)?
         }
@@ -201,8 +289,6 @@ pub(crate) fn decode_surrogateescape<'py>(
     b: &[u8],
     py: Python<'py>,
 ) -> PyResult<Bound<'py, PyString>> {
-    let errors = std::ffi::CString::new("surrogateescape")
-        .map_err(|_| pyo3::exceptions::PyUnicodeError::new_err("jdai: a bad errors handler"))?;
     // SAFETY: `b` is live for the call and `PyUnicode_DecodeUTF8` reads only
     // its `length` bytes; it returns a new reference to a str, which
     // `from_owned_ptr` takes ownership of below.
@@ -210,7 +296,7 @@ pub(crate) fn decode_surrogateescape<'py>(
         pyo3::ffi::PyUnicode_DecodeUTF8(
             b.as_ptr() as *const std::ffi::c_char,
             b.len() as pyo3::ffi::Py_ssize_t,
-            errors.as_ptr(),
+            c"surrogateescape".as_ptr(),
         )
     };
     if obj.is_null() {
@@ -230,15 +316,21 @@ pub(crate) fn decode_surrogateescape<'py>(
 /// read) goes back to that same byte, so the round trip is exact (as the C++
 /// binding's does). Ordinary text encodes as its UTF-8.
 pub(crate) fn encode_surrogateescape(s: &Bound<'_, PyString>) -> PyResult<Vec<u8>> {
+    // the text's own UTF-8, which Python keeps with it; only text with lone
+    // surrogates has none
+    if let Ok(t) = s.to_str() {
+        return Ok(t.as_bytes().to_vec());
+    }
+
     let py = s.py();
-    let encoding = std::ffi::CString::new("utf-8")
-        .map_err(|_| pyo3::exceptions::PyUnicodeError::new_err("jdai: a bad encoding"))?;
-    let errors = std::ffi::CString::new("surrogateescape")
-        .map_err(|_| pyo3::exceptions::PyUnicodeError::new_err("jdai: a bad errors handler"))?;
     // SAFETY: `s` is a live str; PyUnicode_AsEncodedString returns a new
     // reference to a bytes object, which `from_owned_ptr` takes ownership of.
     let obj = unsafe {
-        pyo3::ffi::PyUnicode_AsEncodedString(s.as_ptr(), encoding.as_ptr(), errors.as_ptr())
+        pyo3::ffi::PyUnicode_AsEncodedString(
+            s.as_ptr(),
+            c"utf-8".as_ptr(),
+            c"surrogateescape".as_ptr(),
+        )
     };
     if obj.is_null() {
         return Err(pyo3::exceptions::PyUnicodeError::new_err(
@@ -251,29 +343,6 @@ pub(crate) fn encode_surrogateescape(s: &Bound<'_, PyString>) -> PyResult<Vec<u8
         .cast_into::<PyBytes>()
         .map_err(|_| pyo3::exceptions::PyUnicodeError::new_err("jdai: not bytes"))?;
     Ok(bytes.as_bytes().to_vec())
-}
-
-/// A string as the Python `str` of its bytes: the same `Arc<[u8]>` gives the
-/// same object within one conversion, so an enumeration read back holds its
-/// keys once each (as the C++ binding's cache does). The bytes are decoded with
-/// `surrogateescape`, so bytes that are not UTF-8 survive the round trip.
-fn interned_str<'py>(
-    s: &std::sync::Arc<[u8]>,
-    py: Python<'py>,
-    cache: &mut StrCache,
-) -> PyResult<Bound<'py, PyString>> {
-    let key = std::sync::Arc::as_ptr(s) as *const u8 as usize;
-
-    if let Some((_, o)) = cache.get(&key) {
-        let b: Bound<'_, PyAny> = o.bind(py).clone();
-        return b.cast_into::<PyString>().map_err(|_| {
-            pyo3::exceptions::PyRuntimeError::new_err("jdai: the string cache lost its object")
-        });
-    }
-
-    let ps = decode_surrogateescape(s, py)?;
-    cache.insert(key, (s.clone(), ps.clone().into_any().unbind()));
-    Ok(ps)
 }
 
 /// A big number (or a JData byte stream) as a Python `int` when it is a whole
@@ -530,7 +599,40 @@ fn half_complex_to_numpy<'py>(a: &NdArray, py: Python<'py>) -> PyResult<Bound<'p
 /// dict, a numpy array (or anything with `__array__` / the buffer protocol) as
 /// a typed N-D array, or an [`Extension`](crate::Extension).
 pub fn py_to_value(ob: &Bound<'_, PyAny>, py: Python<'_>) -> PyResult<Value> {
-    from_py(ob, py, 0)
+    from_py(ob, py, 0, &mut Names::new())
+}
+
+/// The names of members seen lately, by the address of the str: the dicts of a
+/// list have the same few str objects as their keys. A slot holds the str, so
+/// its address cannot become another's.
+struct Names(Vec<Option<(Py<PyString>, Key)>>);
+
+impl Names {
+    fn new() -> Names {
+        Names(Vec::new())
+    }
+
+    fn key(&mut self, ob: &Bound<'_, PyAny>) -> PyResult<Key> {
+        let Ok(s) = ob.cast_exact::<PyString>() else {
+            return key_to_key(ob);
+        };
+
+        if self.0.is_empty() {
+            self.0.resize_with(NAME_SLOTS, || None);
+        }
+
+        let at = (s.as_ptr() as usize >> 4) & (NAME_SLOTS - 1);
+
+        if let Some((t, k)) = &self.0[at] {
+            if t.as_ptr() == s.as_ptr() {
+                return Ok(k.clone());
+            }
+        }
+
+        let k = key_to_key(ob)?;
+        self.0[at] = Some((s.clone().unbind(), k.clone()));
+        Ok(k)
+    }
 }
 
 /// A dict key as jdai's member name, as JSON does and the C++ binding's
@@ -560,26 +662,92 @@ fn key_to_key(ob: &Bound<'_, PyAny>) -> PyResult<Key> {
     )))
 }
 
-/// [`from_py_here`], deep objects on a new stack segment when the thread's
-/// runs low.
-fn from_py(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult<Value> {
-    jdai::stack::guard_deep(depth, || from_py_here(ob, py, depth))
+/// Plain Python scalars as they are; anything else by [`from_py_here`], deep
+/// objects on a new stack segment when the thread's runs low.
+fn from_py(
+    ob: &Bound<'_, PyAny>,
+    py: Python<'_>,
+    depth: usize,
+    names: &mut Names,
+) -> PyResult<Value> {
+    if depth <= MAX_DEPTH {
+        // exactly these types (a subclass may have an __array__): told by one
+        // comparison each, without asking for attributes
+        if let Ok(s) = ob.cast_exact::<PyString>() {
+            return Ok(match s.to_str() {
+                Ok(t) => Value::string(t),
+                Err(_) => Value::string_bytes(encode_surrogateescape(s)?),
+            });
+        }
+        if let Ok(f) = ob.cast_exact::<pyo3::types::PyFloat>() {
+            return Ok(Value::number(DType::Double, f.value()));
+        }
+        if let Ok(i) = ob.cast_exact::<pyo3::types::PyInt>() {
+            return int_to_value(i);
+        }
+        if ob.is_none() {
+            return Ok(Value::Null);
+        }
+        // (bool has no subclasses)
+        if let Ok(b) = ob.cast_exact::<pyo3::types::PyBool>() {
+            return Ok(Value::Bool(b.is_true()));
+        }
+    }
+
+    jdai::stack::guard_deep(depth, || from_py_here(ob, py, depth, names))
 }
 
-fn from_py_here(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult<Value> {
+/// The items of a list.
+fn list_value(
+    list: &Bound<'_, pyo3::types::PyList>,
+    py: Python<'_>,
+    depth: usize,
+    names: &mut Names,
+) -> PyResult<Value> {
+    let mut items = Vec::with_capacity(list.len());
+
+    for item in list.iter() {
+        items.push(from_py(&item, py, depth + 1, names)?);
+    }
+
+    Ok(Value::list(items))
+}
+
+/// The members of a dict.
+fn dict_value(
+    dict: &Bound<'_, PyDict>,
+    py: Python<'_>,
+    depth: usize,
+    names: &mut Names,
+) -> PyResult<Value> {
+    let mut members = Vec::with_capacity(dict.len());
+
+    for (k, val) in dict.iter() {
+        let key = names.key(&k)?;
+        members.push((key, from_py(&val, py, depth + 1, names)?));
+    }
+
+    Ok(Value::map(members))
+}
+
+fn from_py_here(
+    ob: &Bound<'_, PyAny>,
+    py: Python<'_>,
+    depth: usize,
+    names: &mut Names,
+) -> PyResult<Value> {
     if depth > MAX_DEPTH {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "jdai: nesting deeper than 1024 (a circular reference?)",
         ));
     }
 
-    if ob.is_none() {
-        return Ok(Value::Null);
+    // exactly a list or a dict: no need to ask for the attributes of arrays
+    if let Ok(list) = ob.cast_exact::<pyo3::types::PyList>() {
+        return list_value(list, py, depth, names);
     }
-
-    // bool (before int: a bool is an int in Python)
-    if let Ok(b) = ob.cast::<pyo3::types::PyBool>() {
-        return Ok(Value::Bool(b.is_true()));
+    if let Ok(dict) = ob.cast_exact::<PyDict>() {
+        return dict_value(dict, py, depth, names);
     }
 
     // str. jdai stores text as the bytes it was given: a Python str is encoded
@@ -618,7 +786,7 @@ fn from_py_here(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult
                     return ndarray_to_value(arr, py, depth);
                 }
 
-                return from_py(o.as_any(), py, depth);
+                return from_py(o.as_any(), py, depth, names);
             }
             Err(e) => {
                 // a device tensor refuses the capsule: try __array__ only
@@ -653,17 +821,12 @@ fn from_py_here(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult
 
     // list / tuple
     if let Ok(list) = ob.cast::<pyo3::types::PyList>() {
-        let mut items = Vec::with_capacity(list.len());
-        for item in list.iter() {
-            items.push(from_py(&item, py, depth + 1)?);
-        }
-
-        return Ok(Value::list(items));
+        return list_value(list, py, depth, names);
     }
     if let Ok(tuple) = ob.cast::<pyo3::types::PyTuple>() {
         let mut items = Vec::with_capacity(tuple.len());
         for item in tuple.iter() {
-            items.push(from_py(&item, py, depth + 1)?);
+            items.push(from_py(&item, py, depth + 1, names)?);
         }
 
         return Ok(Value::list(items));
@@ -671,13 +834,7 @@ fn from_py_here(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult
 
     // dict
     if let Ok(dict) = ob.cast::<PyDict>() {
-        let mut members = Vec::with_capacity(dict.len());
-        for (k, val) in dict.iter() {
-            let key = key_to_key(&k)?;
-            members.push((key, from_py(&val, py, depth + 1)?));
-        }
-
-        return Ok(Value::map(members));
+        return dict_value(dict, py, depth, names);
     }
 
     // bytes / bytearray: a 1-D uint8 array, as jdai reads binary
@@ -704,7 +861,7 @@ fn from_py_here(ob: &Bound<'_, PyAny>, py: Python<'_>, depth: usize) -> PyResult
     if let Ok(tolist) = ob.getattr("tolist") {
         let l = tolist.call0()?;
         if let Ok(list) = l.cast::<pyo3::types::PyList>() {
-            return from_py(list.as_any(), py, depth + 1);
+            return from_py(list.as_any(), py, depth + 1, names);
         }
     }
 
@@ -798,7 +955,7 @@ fn ndarray_to_value(
             let l = tolist.call0()?;
 
             if let Ok(list) = l.cast::<pyo3::types::PyList>() {
-                return from_py(list.as_any(), py, depth + 1);
+                return from_py(list.as_any(), py, depth + 1, &mut Names::new());
             }
         }
     }

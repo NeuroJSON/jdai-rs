@@ -35,11 +35,15 @@ fn value_error(msg: &str) -> PyErr {
     pyo3::exceptions::PyValueError::new_err(msg.to_string())
 }
 
-/// A path argument: a `str`, or any `os.PathLike` (a `pathlib.Path`, etc.), as
-/// the string jdai opens.
+/// A path argument: a `str`, `bytes`, or any `os.PathLike` (a `pathlib.Path`,
+/// etc.), as the string jdai opens.
 pub fn path_arg(ob: &Bound<'_, PyAny>) -> PyResult<String> {
     if let Ok(s) = ob.cast::<PyString>() {
         return Ok(s.to_str()?.to_string());
+    }
+
+    if let Ok(b) = ob.cast::<pyo3::types::PyBytes>() {
+        return Ok(String::from_utf8_lossy(b.as_bytes()).into_owned());
     }
 
     // os.PathLike: __fspath__() -> str or bytes
@@ -60,7 +64,7 @@ pub fn path_arg(ob: &Bound<'_, PyAny>) -> PyResult<String> {
     }
 
     Err(pyo3::exceptions::PyTypeError::new_err(
-        "expected a path: str or os.PathLike",
+        "expected a path: str, bytes or os.PathLike",
     ))
 }
 

@@ -81,7 +81,7 @@ PLAIN = {
         -(2**63),
     ],
     "floats": [0.5, -1.25, 1e300, math.pi, 1e-310, -0.0],
-    "text": ["", "hello", "héllo wörld", "中文", 'a"b\\c\n\t\u0001', "\U0001F600"],
+    "text": ["", "hello", "héllo wörld", "中文", 'a"b\\c\n\t\u0001', "\U0001f600"],
     "nested": {"a": [1, [2, [3, {"b": None}]]], "c": {}, "d": []},
     "keys": {"": 1, "with space": 2, "é": 3},
 }
@@ -119,51 +119,6 @@ def test_surrogate_escapes_keep_invalid_utf8():
     s = jdai.loads(raw, format="json")
     assert s == "a\udcffb"
     assert jdai.dumps(s, format="json").encode("utf-8", "surrogateescape") == raw
-
-
-def test_invalid_utf8_round_trips_in_every_format():
-    # A string holding bytes that are not UTF-8, as a value and inside an array:
-    # the bytes must survive the round trip exactly, as C++'s std::string keeps
-    # them (a value must never be written as "" or as U+FFFD).
-    val = "a\udcffb"  # holds 0xff
-    arr = ["x\udcfey", "plain"]  # holds 0xfe
-    for fmt in ("bjdata", "ubjson", "msgpack"):
-        out = jdai.dumps(val, format=fmt)
-        assert b"\xff" in out, fmt
-        assert jdai.loads(out, format=fmt) == val
-        out = jdai.dumps(arr, format=fmt)
-        assert b"\xfe" in out, fmt
-        assert jdai.loads(out, format=fmt) == arr
-    # JSON: dumps returns the text, whose raw bytes surrogateescape reveals
-    out = jdai.dumps(val, format="json")
-    assert b"\xff" in out.encode("utf-8", "surrogateescape")
-    assert jdai.loads(out, format="json") == val
-    out = jdai.dumps(arr, format="json")
-    assert b"\xfe" in out.encode("utf-8", "surrogateescape")
-    assert jdai.loads(out, format="json") == arr
-
-
-def test_invalid_utf8_object_keys_round_trip_exactly():
-    # An object key keeps its bytes (as C++'s std::string key does): a key
-    # holding bytes that are not UTF-8 survives the round trip exactly, and two
-    # keys differing only in that byte stay distinct -- a lossy comparison
-    # would make "a\xff" and "a\xfe" equal and collapse them. The Python side
-    # decodes and encodes keys with surrogateescape, the mirror of values.
-    v = {
-        "a\udcff": 1,  # top level, holds 0xff
-        "a\udcfe": 2,  # top level, adjacent, differs only in that byte (0xfe)
-        "n": {"x\udcffy": 3, "xy": 4},  # nested, beside a valid key
-    }
-    for fmt in ("bjdata", "ubjson", "msgpack", "json"):
-        out = jdai.dumps(v, format=fmt)
-        back = jdai.loads(out, format=fmt)
-        assert back == v, fmt
-        assert list(back.keys()) == ["a\udcff", "a\udcfe", "n"], fmt
-        assert back["a\udcff"] == 1 and back["a\udcfe"] == 2, fmt
-        assert back["n"]["x\udcffy"] == 3 and back["n"]["xy"] == 4, fmt
-        # the raw bytes are in the file, not U+FFFD
-        raw = out if isinstance(out, bytes) else out.encode("utf-8", "surrogateescape")
-        assert b"\xff" in raw and b"\xfe" in raw, fmt
 
 
 def test_unpaired_surrogate_escapes_read_as_replacement_characters():
@@ -228,41 +183,12 @@ def test_array_round_trip(fmt, dtype, shape):
 
 
 @pytest.mark.parametrize("fmt", FORMATS)
-@pytest.mark.parametrize(
-    "compression",
-    [
-        "zlib",
-        "gzip",
-        "zstd",
-        "lz4",
-        "lz4hc",
-        "lzma",
-        "lzip",
-    ],
-)
+@pytest.mark.parametrize("compression", ["zlib", "gzip", "zstd", "lz4", "lz4hc", "lzma", "lzip"])
 def test_compressed_round_trip(fmt, compression):
     v = {
         "d": np.random.default_rng(1).standard_normal((40, 30)),
         "i": np.arange(1000, dtype=np.int32).reshape(10, 100),
         "c": (np.arange(500) + 2j).reshape(5, 100),
-    }
-    text = jdai.dumps(v, format=fmt, compression=compression, compress_min=0)
-    same(v, jdai.loads(text, format=fmt))
-
-
-@pytest.mark.parametrize("fmt", FORMATS)
-@pytest.mark.parametrize("compression", ["labelac", "slabelac"])
-def test_label_codec_round_trip(fmt, compression):
-    # label arrays: values that fit the dtype, a few distinct labels (slabelac
-    # wants sparse regions, labelac the neighbours' contexts), element sizes
-    # the codecs take (1, 2, 4 bytes). The round trip is checked against the
-    # original data, not only against the C++ bytes: both sides can be wrong
-    # the same way — C++'s slabelac decodes a stream of 65536 labels to zeros,
-    # which this build refuses to write.
-    v = {
-        "u8": (np.arange(400) % 7).astype(np.uint8).reshape(20, 20),
-        "u16": (np.arange(500) % 5).astype(np.uint16),
-        "i32": (np.arange(1000) % 13).astype(np.int32).reshape(10, 100),
     }
     text = jdai.dumps(v, format=fmt, compression=compression, compress_min=0)
     same(v, jdai.loads(text, format=fmt))
@@ -288,6 +214,28 @@ def test_shuffle_and_chunks():
         )
     with pytest.raises(jdai.JdaiError):
         jdai.dumps(a, compression="zstd", chunks=[16, 64, 2, 2])  # more dimensions than the array
+
+
+def test_shuffled_blocks(tmp_path):
+    # large shuffled arrays are stored in blocks; chunks=False: one payload
+    a = np.cumsum(np.random.default_rng(4).standard_normal((1024, 300)), axis=0)
+    for x in (a, np.asfortranarray(a), a.ravel(), a + 1j * a[::-1], a.astype(np.float32)):
+        kw = {"compression": "zstd", "shuffle": True}
+        assert "_ArrayChunks_" in jdai.encode({"a": x}, **kw)["a"]
+        assert "_ArrayChunks_" not in jdai.encode({"a": x}, chunks=False, **kw)["a"]
+        for ch in (None, False):
+            f = str(tmp_path / "b.pmat")
+            jdai.save({"a": x, "n": 1}, f, chunks=ch, **kw)
+            same(x, jdai.load(f)["a"])
+            same(x, jdai.load(f, keys=["a"])["a"])
+            jdai.update(f, "a", x * 2, **kw)
+            same(x * 2, jdai.load(f)["a"])
+            assert jdai.load(f)["n"] == 1
+    f = str(tmp_path / "r.pmat")
+    jdai.save({"a": a}, f, compression="zstd", shuffle=True)
+    same(a[100:120, 5:9], jdai.load_region(f, "a", (slice(100, 120), slice(5, 9))))
+    with pytest.raises(ValueError):
+        jdai.dumps(a, compression="zstd", chunks=True)
 
 
 def test_shuffle_true_is_by_element_size():
@@ -666,7 +614,17 @@ def test_enum_round_trip(tmp_path):
     plain, coded = jdai.dumps(col, enum=False), jdai.dumps(col)
     assert len(coded) * 5 < len(plain)
     back = jdai.loads(coded)
-    assert back[0] is back[4]  # the same few str objects
+    # the same few str objects: found by the address of the text in a small table, where two of the
+    # words may share a slot by chance (then they are only made again), so one of several loads will do
+    hold = []
+    for k in range(8):
+        hold.append((back, bytearray(5000 * k + 24)))
+        if len({id(x) for x in back}) == 4:
+            break
+        back = jdai.loads(jdai.dumps(col))
+        assert back == col
+    else:
+        raise AssertionError("no load shares its strings")
 
 
 def test_enum_columns_through_the_table(tmp_path):
@@ -838,6 +796,65 @@ DIRECT_CASES = [
         "x": np.arange(5000.0),
         "name": ["n%d" % (i % 2000) for i in range(5000)],
     },
+    # lists of records that are, or turn out not to be, structures of arrays
+    {
+        "late": [{"a": None, "b": 1}] * 5 + [{"a": 2, "b": 3}],
+        "none": [{"a": None}] * 6,
+        "nulltext": [{"a": "x"}] * 5 + [{"a": None}],
+        "mixed": [{"a": 1}] * 5 + [{"a": 1.5}],
+        "bools": [{"a": 1}, {"a": True}],
+        "signs": [{"a": -1}] * 5 + [{"a": 2**64 - 1}],
+        "sub": [{"a": {"b": None, "c": "x"}}] * 5 + [{"a": {"b": 1, "c": "y"}}],
+        "suborder": [{"a": {"b": 1, "c": 2}}] * 5 + [{"a": {"c": 1, "b": 2}}],
+        "lists": [{"a": 1, "b": [1, 2]}] * 6,
+        "enums": [{"a": 1, "b": ["p", "q", None] * 20}] * 6,
+        "arrays": [{"a": np.arange(3)}] * 6,
+        "empty": [{}, {}],
+        "more": [{"a": 1}] * 5 + [{"a": 1, "b": 2}],
+    },
+    # columns of every kind: integer types at their limits, text forms, nested records
+    {
+        "ints%d" % k: [{"i": v} for v in vs]
+        for k, vs in enumerate(
+            [
+                [0, 255],
+                [0, 256],
+                [1, 32768],
+                [1, 65536],
+                [1, 2**31],
+                [1, 2**32],
+                [-128, 127],
+                [-1, 128],
+                [-129, 5],
+                [-1, 40000],
+                [-(2**31), 2**31 - 1],
+                [-1, 2**31],
+                [-(2**63), 2**63 - 1],
+                [None, 7, None],
+                [2**63, 1],
+            ]
+        )
+    },
+    {
+        "dict": [{"t": "ab"[k % 2]} for k in range(12)],
+        "dict300": [{"t": "v%d" % (k % 300)} for k in range(1000)],
+        "fixed": [{"t": "é" * k} for k in range(9)],
+        "offset": [{"t": "z" * (k * 40), "n": k, "s": {"u": "w" * (300 - k)}} for k in range(9)],
+        "blank": [{"t": ""}, {"t": ""}],
+        "surrogates": [{"t": "\udcc3\udca9"}, {"t": "é"}, {"t": "é"}, {"t": "é"}],
+        "sub": [{"a": {"b": {"c": k, "d": None if k else 1.5}}, "e": k > 2} for k in range(7)],
+        "long": [{"i": k, "x": k / 7, "t": "n%d" % k} for k in range(5000)],
+    },
+    [{"a": 1, "b": "x"}, {"a": 2, "b": "y"}],
+    {"n": {1: 2, None: 3, True: 4, 2.5: {7: [1]}}, "l": [{1: 2}, {1: 3}]},
+    # text around the sizes of the writer's buffers
+    {
+        "t": [
+            "x" * n for n in (1, 254, 255, 256, 2047, 2048, 16383, 16384, 70000, 1 << 20, 3 << 20)
+        ],
+        "k" * 300: 1,
+    },
+    [{"i": k, "l": [k, "é" * (k % 200)]} for k in range(20000)],
 ]
 
 
@@ -850,6 +867,8 @@ DIRECT_CASES = [
         {"compression": "zstd", "compress_min": 0, "mmap": True},
         {"soa": None},
         {"soa": "row", "mmap": True},
+        {"soa_threshold": 0},
+        {"soa_threshold": 1, "mmap": True},
         {"enum": False, "mmap": True},
         {"compression": "zlib", "compress_min": 100},
     ],
@@ -865,6 +884,93 @@ def test_direct_bjdata_same_bytes(case, kw):
     finally:
         jdai._set_direct(True)
     assert a == b
+
+
+def test_member_names_alike():
+    # names with the same length and ends, more names than are kept at hand, and odd ones
+    d = {"abcdefgh%06dabcdefgh" % k: k for k in range(5000)}
+    d.update({"": 1, "a": 2, "a\0": 3, "é": 4, "\udc80": 5, "x" * 500: 6})
+    docs = [d, [dict(d), dict(reversed(list(d.items())))]]
+    for x in docs:
+        y = jdai.loads(jdai.dumps(x, soa=None))
+        assert y == x
+    assert list(y[1]) == list(docs[1][1])
+
+
+def test_strings_of_values_at_reused_addresses():
+    # texts of a value freed before the next one is converted: never those of the one before
+    def enum(*w):
+        return {"a": [w[i % len(w)] for i in range(40)]}
+
+    def table(c):
+        return [{"i": i, "t": "%s%d" % (c, i)} for i in range(5)]
+
+    roots = [enum("red", "blue"), enum("cat", "dog"), enum("x", "y", "z")]
+    for fmt, none in (("bjdata", b""), ("json", ""), ("msgpack", b"")):
+        many = none.join(jdai.dumps(r, format=fmt) for r in roots)
+        assert jdai.loads(many, format=fmt) == roots
+    d = [table("a"), 1, table("b"), table("c"), {"z": table("d")}]
+    for decode in (True, False):
+        assert jdai.loads(jdai.dumps(d), decode=decode) == d
+
+
+def test_lists_and_messagepack_straight_to_python():
+    msg = {
+        "n": [
+            0,
+            127,
+            128,
+            255,
+            65535,
+            2**32,
+            2**64 - 1,
+            -1,
+            -32,
+            -33,
+            -129,
+            -40000,
+            -(2**40),
+        ],
+        "x": [1.5, -0.0, float("inf"), None, True, False],
+        "t": ["", "a", "é" * 20, "x" * 31, "x" * 32, "x" * 300, "x" * 70000],
+        "l": [
+            [],
+            [[]],
+            [[1, [2, [3]]], 4],
+            {},
+            [{"a": [1, {"b": []}]}],
+            list(range(20)),
+            [0] * 70000,
+        ],
+        "m": {"k%d" % k: k for k in range(70000)},
+        "e": ["p", "q"] * 40,
+        "a": [np.arange(6.0).reshape(1, 2, 3), 7, [np.arange(3) * 1j, "z"], np.arange(5000)],
+    }
+    for fmt in ("msgpack", "bjdata", "ubjson"):
+        for kw in ({}, {"compression": "zlib", "compress_min": 0}):
+            r = jdai.loads(jdai.dumps(msg, format=fmt, **kw), format=fmt)
+            assert all(r[k] == msg[k] for k in "nxtlme") and r["a"][1] == 7 and r["a"][2][1] == "z"
+            for got, want in (
+                (r["a"][0], msg["a"][0]),
+                (r["a"][2][0], msg["a"][2][0]),
+                (r["a"][3], msg["a"][3]),
+            ):
+                assert np.array_equal(got, want) and got.shape == want.shape
+    # keys that are no text, containers of unknown length, a typed array; roots; nesting; cut data
+    assert jdai.loads(
+        b"\x83\x01\x02\xc0\x03\xcb\x3f\xf8" + bytes(6) + b"\x04", format="msgpack"
+    ) == {"1": 2, "null": 3, "1.5": 4}
+    q = b"\xc1\xc3\x01\xc1\x01\xa1k\x02\xc1\x00\xc1\xcc\x01\x00\x00\x00\x02\x05\x06\xc1\xc2"
+    r = jdai.loads(q, format="msgpack")
+    assert r[:2] == [1, {"k": 2}] and r[2].tolist() == [5, 6]
+    assert jdai.loads(b"\x01\x91\x02", format="msgpack") == [1, [2]]
+    for bad in [q[:k] for k in range(len(q))] + [
+        b"\x91" * 200000 + b"\x01",
+        b"\xdd\xff\xff\xff\xff\x01",
+        b"\xc1\xc2",
+    ]:
+        with pytest.raises(jdai.JdaiError):
+            jdai.loads(bad, format="msgpack")
 
 
 def test_root_list_locates_containers_only(tmp_path):
@@ -960,6 +1066,21 @@ def test_nd_tiles_and_regions(tmp_path):
     assert data[at : at + 1] == b"[" and data[at + int(raw["_ArrayChunkIndex_"][-1])] == ord("]")
     assert all(data[at + int(o)] in b"[lUiIDd" for o in raw["_ArrayChunkIndex_"][:-1])
     assert any(not hasattr(z, "dtype") for z in raw["_ArrayZipData_"])
+    assert raw["_ArrayChunkIndex_"].dtype == np.uint32
+    # saved again undecoded, as a member, deeper and as the root: the index of the new places
+    raw["_ArrayChunkIndex_"] = np.zeros(len(raw["_ArrayChunkIndex_"]), "u8")
+    for doc in ({"img": raw, "z": 1}, {"a": {"img": raw}}, {"a": [1, {"img": raw}]}, raw):
+        for slack in (0, 16):
+            b = jdai.dumps(doc, encode=False, chunks={"shape": [8, 8, 8], "slack": slack})
+            y = jdai.loads(b, decode=False)
+            while "_ArrayChunkIndex_" not in y:
+                y = y["img"] if "img" in y else y["a"][1] if isinstance(y["a"], list) else y["a"]
+            at = b.index(b"U\x0e_ArrayZipData_") + 16
+            ix = [int(o) for o in y["_ArrayChunkIndex_"]]
+            assert (
+                b[at + ix[-1] : at + ix[-1] + 2] == b"]}" and ix[0] == 1 and ix == sorted(set(ix))
+            )
+            assert all(b[at + o] in b"[lUiIDduZ" for o in ix[:-1])
 
 
 def test_update_region_in_place(tmp_path):
@@ -1020,48 +1141,6 @@ def test_update_region_in_place(tmp_path):
         f = str(tmp_path / "plain.pmat")
         jdai.save({"img": np.zeros((4, 4, 4))}, f)
         jdai.update_region(f, "img", (0,), 1)
-
-
-def test_update_region_rewrite_writes_only_the_region(tmp_path):
-    """When a changed tile outgrows its slot, update_region rewrites the member whole with the
-    values in the region only (a block, or a scalar broadcast over it), not over the whole array;
-    and repack=share (as the C++ binding names it) then repacks the file"""
-    g = np.meshgrid(*[np.linspace(0, 3, n) for n in (48, 48, 48)], indexing="ij")
-    noise = np.random.default_rng(2).standard_normal((16, 16, 16)).astype(np.float32) * 1e3
-    for ch in ({"shape": [16, 16, 16]}, {"shape": [16, 16, 16], "index": True, "constants": True}):
-        for value in (noise, np.float32(7)):
-            a = (np.sin(g[0]) * np.cos(g[1]) * 100).astype(np.float32)
-            a[:16, :16, :16] = 0
-            f = str(tmp_path / "w.pmat")
-            jdai.save(
-                {"img": a, "note": "x"},
-                f,
-                compression="zstd",
-                shuffle=-1,
-                compress_min=0,
-                chunks=ch,
-            )
-            b = (slice(0, 16),) * 3
-            a[b] = value
-            if value is noise:
-                assert not jdai.update_region(f, "img", b, value)  # rewritten, not in place
-            else:
-                jdai.update_region(f, "img", b, value)
-            same(a, jdai.load(f)["img"])
-            assert jdai.load(f)["note"] == "x"
-    a = (np.sin(g[0]) * np.cos(g[1]) * 100).astype(np.float32)
-    a[:16, :16, :16] = 0
-    f = str(tmp_path / "r.pmat")
-    jdai.save(
-        {"img": a},
-        f,
-        compression="zstd",
-        shuffle=-1,
-        compress_min=0,
-        chunks={"shape": [16, 16, 16]},
-    )
-    assert not jdai.update_region(f, "img", (slice(0, 16),) * 3, noise, repack=1e-6)
-    assert jdai.moved_fraction(f) == 0  # moved, then repacked
 
 
 def test_repack(tmp_path):
@@ -1294,19 +1373,88 @@ def test_values_with_dlpack_only():
     assert np.array_equal(jdai.loads(jdai.dumps({"t": OnDevice()}))["t"], np.arange(3.0))
 
 
-def test_half_complex_arrays_own_their_data():
-    # half-precision complex arrays come back as complex64, in an array that owns its memory
-    # (they wrapped a buffer freed on return: the first values were garbage)
+def _same(a, b):
+    # (iterative: Python's own == recurses, and stops at its recursion limit)
+    st = [(a, b)]
+    while st:
+        x, y = st.pop()
+        if isinstance(x, dict):
+            if not isinstance(y, dict) or list(x) != list(y):
+                return False
+            st.extend((x[k], y[k]) for k in x)
+        elif isinstance(x, list):
+            if not isinstance(y, list) or len(x) != len(y):
+                return False
+            st.extend(zip(x, y))
+        elif x != y:
+            return False
+    return True
+
+
+def test_deep_nesting_on_a_small_stack_thread():
+    # 1000 levels (the limit is 1024) convert on a 256 KiB thread: past 32 levels a conversion
+    # continues on a new stack, with the GIL, when the thread's own runs low
+    import threading
+
+    def nested(kind, n):
+        v = [1]
+        for _ in range(n):
+            v = {"a": v} if kind == "dict" else [v]
+        return v
+
+    out = []
+
+    def work():
+        try:
+            for kind in ("dict", "list"):
+                v = nested(kind, 1000)
+                for fmt in ("bjdata", "json", "msgpack", "yaml"):
+                    for enc in (True, False):
+                        w = jdai.loads(jdai.dumps(v, format=fmt, encode=enc), format=fmt)
+                        assert _same(w, v), (kind, fmt, enc)
+                assert _same(jdai.decode(jdai.encode(v)), v)
+            with pytest.raises(ValueError, match="deeper than"):
+                jdai.dumps(nested("list", 1030))  # an error raised on the new stack
+            out.append("ok")
+        except BaseException as e:  # (reported by the test thread)
+            out.append(repr(e))
+
+    old = threading.stack_size(256 << 10)
+    try:
+        t = threading.Thread(target=work)
+        t.start()
+        t.join()
+    finally:
+        threading.stack_size(old)
+    assert out == ["ok"]
+
+
+def test_half_complex_arrays():
+    # half-precision complex arrays come back as complex64 with the values of the double ones,
+    # in either order (the widened values overran a float array of n, not 2n, elements)
     for order in ("c", "r"):
         doc = (
             '{"_ArrayType_":"%s","_ArraySize_":[2,3],"_ArrayOrder_":"%s","_ArrayIsComplex_":true,'
             '"_ArrayData_":[[1,2,3,4,5,6],[7,8,9,10,11,12]]}'
         )
         a = jdai.loads(doc % ("half", order), format="json")
-        junk = [bytearray(b"\xaa" * 32) for _ in range(2000)]  # reuse freed memory, if any
-        assert a.dtype == np.complex64 and a.flags["OWNDATA"]
+        junk = [bytearray(b"\xaa" * 32) for _ in range(2000)]
+        assert a.dtype == np.complex64
         assert a.tolist() == jdai.loads(doc % ("double", order), format="json").tolist()
         del junk
+
+
+def test_a_path_like_may_give_bytes(tmp_path):
+    # os.PathLike's __fspath__ may return bytes (str() of them made "b'...'", not the path)
+    p = tmp_path / "x.json"
+    jdai.save({"a": 1}, str(p))
+
+    class BytesPath:
+        def __fspath__(self):
+            return os.fsencode(str(p))
+
+    assert jdai.load(BytesPath()) == {"a": 1}
+    assert jdai.load(os.fsencode(str(p))) == {"a": 1}
 
 
 def test_option_and_argument_errors(tmp_path):
@@ -1476,3 +1624,123 @@ def test_numpy_scalars_big_ints_and_region_updates(tmp_path):
     jdai.save({"a": a}, str(q))
     with pytest.raises(ValueError, match="not an array stored in N-D tiles"):
         jdai.update_region(str(q), "a", (slice(1, 3), slice(2, 4)), np.full((2, 2), -1, np.float32))
+
+
+def test_invalid_utf8_round_trips_in_every_format():
+    # A string holding bytes that are not UTF-8, as a value and inside an array:
+    # the bytes must survive the round trip exactly, as C++'s std::string keeps
+    # them (a value must never be written as "" or as U+FFFD).
+    val = "a\udcffb"  # holds 0xff
+    arr = ["x\udcfey", "plain"]  # holds 0xfe
+    for fmt in ("bjdata", "ubjson", "msgpack"):
+        out = jdai.dumps(val, format=fmt)
+        assert b"\xff" in out, fmt
+        assert jdai.loads(out, format=fmt) == val
+        out = jdai.dumps(arr, format=fmt)
+        assert b"\xfe" in out, fmt
+        assert jdai.loads(out, format=fmt) == arr
+    # JSON: dumps returns the text, whose raw bytes surrogateescape reveals
+    out = jdai.dumps(val, format="json")
+    assert b"\xff" in out.encode("utf-8", "surrogateescape")
+    assert jdai.loads(out, format="json") == val
+    out = jdai.dumps(arr, format="json")
+    assert b"\xfe" in out.encode("utf-8", "surrogateescape")
+    assert jdai.loads(out, format="json") == arr
+
+
+def test_invalid_utf8_object_keys_round_trip_exactly():
+    # An object key keeps its bytes (as C++'s std::string key does): a key
+    # holding bytes that are not UTF-8 survives the round trip exactly, and two
+    # keys differing only in that byte stay distinct -- a lossy comparison
+    # would make "a\xff" and "a\xfe" equal and collapse them. The Python side
+    # decodes and encodes keys with surrogateescape, the mirror of values.
+    v = {
+        "a\udcff": 1,  # top level, holds 0xff
+        "a\udcfe": 2,  # top level, adjacent, differs only in that byte (0xfe)
+        "n": {"x\udcffy": 3, "xy": 4},  # nested, beside a valid key
+    }
+    for fmt in ("bjdata", "ubjson", "msgpack", "json"):
+        out = jdai.dumps(v, format=fmt)
+        back = jdai.loads(out, format=fmt)
+        assert back == v, fmt
+        assert list(back.keys()) == ["a\udcff", "a\udcfe", "n"], fmt
+        assert back["a\udcff"] == 1 and back["a\udcfe"] == 2, fmt
+        assert back["n"]["x\udcffy"] == 3 and back["n"]["xy"] == 4, fmt
+        # the raw bytes are in the file, not U+FFFD
+        raw = out if isinstance(out, bytes) else out.encode("utf-8", "surrogateescape")
+        assert b"\xff" in raw and b"\xfe" in raw, fmt
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+@pytest.mark.parametrize("compression", ["labelac", "slabelac"])
+def test_label_codec_round_trip(fmt, compression):
+    # label arrays: values that fit the dtype, a few distinct labels (slabelac
+    # wants sparse regions, labelac the neighbours' contexts), element sizes
+    # the codecs take (1, 2, 4 bytes). The round trip is checked against the
+    # original data, not only against the C++ bytes: both sides can be wrong
+    # the same way — C++'s slabelac decodes a stream of 65536 labels to zeros,
+    # which this build refuses to write.
+    v = {
+        "u8": (np.arange(400) % 7).astype(np.uint8).reshape(20, 20),
+        "u16": (np.arange(500) % 5).astype(np.uint16),
+        "i32": (np.arange(1000) % 13).astype(np.int32).reshape(10, 100),
+    }
+    text = jdai.dumps(v, format=fmt, compression=compression, compress_min=0)
+    same(v, jdai.loads(text, format=fmt))
+
+
+def test_update_region_rewrite_writes_only_the_region(tmp_path):
+    """When a changed tile outgrows its slot, update_region rewrites the member whole with the
+    values in the region only (a block, or a scalar broadcast over it), not over the whole array;
+    and repack=share (as the C++ binding names it) then repacks the file"""
+    g = np.meshgrid(*[np.linspace(0, 3, n) for n in (48, 48, 48)], indexing="ij")
+    noise = np.random.default_rng(2).standard_normal((16, 16, 16)).astype(np.float32) * 1e3
+    for ch in ({"shape": [16, 16, 16]}, {"shape": [16, 16, 16], "index": True, "constants": True}):
+        for value in (noise, np.float32(7)):
+            a = (np.sin(g[0]) * np.cos(g[1]) * 100).astype(np.float32)
+            a[:16, :16, :16] = 0
+            f = str(tmp_path / "w.pmat")
+            jdai.save(
+                {"img": a, "note": "x"},
+                f,
+                compression="zstd",
+                shuffle=-1,
+                compress_min=0,
+                chunks=ch,
+            )
+            b = (slice(0, 16),) * 3
+            a[b] = value
+            if value is noise:
+                assert not jdai.update_region(f, "img", b, value)  # rewritten, not in place
+            else:
+                jdai.update_region(f, "img", b, value)
+            same(a, jdai.load(f)["img"])
+            assert jdai.load(f)["note"] == "x"
+    a = (np.sin(g[0]) * np.cos(g[1]) * 100).astype(np.float32)
+    a[:16, :16, :16] = 0
+    f = str(tmp_path / "r.pmat")
+    jdai.save(
+        {"img": a},
+        f,
+        compression="zstd",
+        shuffle=-1,
+        compress_min=0,
+        chunks={"shape": [16, 16, 16]},
+    )
+    assert not jdai.update_region(f, "img", (slice(0, 16),) * 3, noise, repack=1e-6)
+    assert jdai.moved_fraction(f) == 0  # moved, then repacked
+
+
+def test_half_complex_arrays_own_their_data():
+    # half-precision complex arrays come back as complex64, in an array that owns its memory
+    # (they wrapped a buffer freed on return: the first values were garbage)
+    for order in ("c", "r"):
+        doc = (
+            '{"_ArrayType_":"%s","_ArraySize_":[2,3],"_ArrayOrder_":"%s","_ArrayIsComplex_":true,'
+            '"_ArrayData_":[[1,2,3,4,5,6],[7,8,9,10,11,12]]}'
+        )
+        a = jdai.loads(doc % ("half", order), format="json")
+        junk = [bytearray(b"\xaa" * 32) for _ in range(2000)]  # reuse freed memory, if any
+        assert a.dtype == np.complex64 and a.flags["OWNDATA"]
+        assert a.tolist() == jdai.loads(doc % ("double", order), format="json").tolist()
+        del junk
