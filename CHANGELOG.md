@@ -2,6 +2,16 @@
 
 The newest release comes first; the [README](README.md) introduces jdai-rs.
 
+## jdai-rs 0.3.1 (Count Dooku)
+
+A bug fix, for programs that read files they do not trust.
+
+- **Fixed**: a file of a few bytes can declare an array without elements but with a billion empty rows
+  (`1000000000 x 0`). To write it as plain lists, in JSON, MessagePack or UBJSON without JData
+  annotations (`--raw`), asked for gigabytes of memory; it is now an error above 2^20 lists, and so it
+  is for the event parsers of BJData, UBJSON and MessagePack. With annotations, and in BJData, such
+  arrays are read and written as before.
+
 ## jdai-rs 0.3.0 (Count Dooku)
 
 The changes of the C++ jdai 0.3.0, whose version number this release takes, and fixes.

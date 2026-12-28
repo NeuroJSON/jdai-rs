@@ -630,7 +630,8 @@ impl<'a, 'v> BjWriter<'a, 'v> {
 
     /// Booleans (no typed form) and UBJSON N-D arrays: nested lists in row-major
     /// order.
-    fn nested(&mut self, a0: &NdArray) {
+    fn nested(&mut self, a0: &NdArray) -> Result<()> {
+        NdArray::check_rows(&a0.dims, "bjdata")?;
         let a = if a0.order == Order::RowMajor || a0.order_free() {
             a0.clone()
         } else {
@@ -639,6 +640,7 @@ impl<'a, 'v> BjWriter<'a, 'v> {
         let dims = a.dims.clone();
         let mut k = 0u64;
         self.nested_level(&a, &dims, 0, &mut k);
+        Ok(())
     }
 
     fn nested_level(&mut self, a: &NdArray, dims: &[u64], level: usize, k: &mut u64) {
@@ -834,15 +836,14 @@ impl<'a, 'v> BjWriter<'a, 'v> {
                 return Ok(());
             }
 
-            self.nested(a);
-            return Ok(());
+            return self.nested(a);
         }
 
         if self.big {
             if a.dims.len() == 1 {
                 self.typed_payload(a, 0, a.numel() as u64);
             } else {
-                self.nested(a);
+                self.nested(a)?;
             }
 
             return Ok(());

@@ -406,6 +406,11 @@ impl From<Vec<u8>> for Buffer {
     }
 }
 
+/// The most empty rows a structure-of-arrays may have, or an array without
+/// elements that is read or written as lists, and the most zero-length elements
+/// a counted UBJSON array may have beyond the bytes left.
+pub(crate) const MAX_EMPTY_ROWS: u64 = 1 << 20;
+
 /// A typed N-D array, as C++ `jdai::NDArray`.
 ///
 /// A complex array holds interleaved `(real, imaginary)` pairs of the element
@@ -548,6 +553,26 @@ impl NdArray {
                 .ok_or_else(|| Error::OutOfRange("the array is too large".into()))?;
         }
         Ok(n)
+    }
+
+    /// An error when an array of these dimensions has no elements and yet stands
+    /// for more than [`MAX_EMPTY_ROWS`] lists (`[1000000000, 0]`), asked before
+    /// `what` ("json") gives them one by one.
+    pub(crate) fn check_rows(dims: &[u64], what: &str) -> Result<()> {
+        if !dims.contains(&0) {
+            return Ok(());
+        }
+        let (mut rows, mut lists) = (1u64, 0u64);
+        for &d in dims.iter().take_while(|&&d| d != 0) {
+            rows = rows.saturating_mul(d);
+            lists = lists.saturating_add(rows);
+        }
+        if lists > MAX_EMPTY_ROWS {
+            return Err(Error::bad(format!(
+                "{what}: an array without elements has too many empty rows ({lists}) for lists"
+            )));
+        }
+        Ok(())
     }
 
     /// The number of elements.
@@ -3330,5 +3355,54 @@ mod members_tests {
         assert_eq!(v, Value::string_bytes(&want));
         assert_eq!(v.as_bytes().unwrap(), want);
         assert_eq!(std::mem::size_of::<Value>(), 24);
+    }
+
+    /// A file of a few bytes can declare 1000000000 x 0: a billion empty rows
+    /// as lists, which is an error; an annotation or a typed array is small.
+    #[test]
+    fn too_many_empty_rows_are_not_written_as_lists() {
+        use crate::value::{NdArray, Order};
+        use crate::{bjdata, bjwrite, jdata, json, msgpack, yaml, DType};
+        let v = bjdata::parse(b"[$U#[l\x00\xCA\x9A\x3BU\x00]", &Default::default()).unwrap();
+        assert_eq!(v.as_ndarray().unwrap().dims, [1_000_000_000, 0]);
+        let text = |v: &Value| json::dump(v, &Default::default());
+        let bj = |v: &Value, ubjson| {
+            bjwrite::dump(
+                v,
+                &bjwrite::WriteOptions {
+                    ubjson,
+                    ..Default::default()
+                },
+            )
+        };
+        let errors = [
+            text(&v).err(),
+            msgpack::dump(&v, false, false).err(),
+            bj(&v, true).err(),
+        ];
+        for e in errors {
+            let e = e.expect("an error").to_string();
+            assert!(e.contains("too many empty rows"), "{e}");
+        }
+        assert!(bj(&v, false).unwrap().len() < 40);
+        assert!(yaml::dump(&v, &Default::default()).unwrap().len() < 100);
+        let notes = jdata::EncodeOptions {
+            annotate: true,
+            ..Default::default()
+        };
+        let e = jdata::encode(&v, &notes).unwrap();
+        assert!(text(&e).unwrap().len() < 100);
+
+        let make = |t, d: &[u64]| Value::nd(NdArray::make(t, d, Order::RowMajor, false).unwrap());
+        // booleans have no typed form in BJData
+        assert!(bj(&make(DType::Bool, &[1_000_000_000, 0]), false).is_err());
+        // the lists of every level count, those after a dimension of 0 do not
+        let u8s = |d: &[u64]| text(&make(DType::UInt8, d));
+        assert!(u8s(&[1024, 1024, 0]).is_err());
+        assert!(u8s(&[u64::from(u32::MAX), u64::from(u32::MAX), 0]).is_err());
+        assert_eq!(u8s(&[0, 1_000_000_000]).unwrap(), "[]");
+        assert_eq!(u8s(&[3, 0, 1_000_000_000]).unwrap(), "[[],[],[]]");
+        assert_eq!(u8s(&[1 << 20, 0]).unwrap().len(), (3 << 20) + 1);
+        assert!(u8s(&[(1 << 20) + 1, 0]).is_err());
     }
 }

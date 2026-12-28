@@ -1587,6 +1587,7 @@ impl<'a> Writer<'a> {
             &a
         };
 
+        NdArray::check_rows(&src.dims, "json")?;
         let mut k = 0usize;
         self.nested(src, 0, level, &mut k);
         Ok(())

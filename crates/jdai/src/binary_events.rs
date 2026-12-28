@@ -36,7 +36,7 @@ use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::json_events::{Event, Step};
 use crate::msgpack::{MpReader, TYPED};
-use crate::value::{Order, Value};
+use crate::value::{NdArray, Order, Value};
 
 /// Why there is no event.
 enum Stop {
@@ -661,6 +661,9 @@ fn open_bjdata(r: &mut Reader, t: u8) -> Result<Opened> {
         }
         Head::Fixed(m, dims, order) => {
             r.product(&dims)?;
+            NdArray::check_rows(&dims, "bjdata").map_err(|_| {
+                r.bad("an array without elements has too many empty rows for lists")
+            })?;
             let hold = order == Order::ColMajor && dims.len() > 1;
             let size = fixed_size(m);
             Ok(block(Block::new(
@@ -720,6 +723,7 @@ fn open_msgpack(r: &mut MpReader) -> Result<Opened> {
                 let dt = TYPED[usize::from(t - 0xCA)];
                 let values = r.at;
                 let (dims, _) = r.typed_dims(dt)?;
+                NdArray::check_rows(&dims, "msgpack")?;
                 if dims.is_empty() {
                     r.at = values;
                     return Ok(Opened::Leaf(r.typed_array(dt)?)); // one number
@@ -869,6 +873,17 @@ mod tests {
         }
     }
 
+    /// An error when an array in `v` is one of too many empty rows, which the
+    /// reader of whole documents takes and the parser does not.
+    fn rows(v: &Value) -> Result<()> {
+        match v {
+            Value::Array(r) => r.items.iter().try_for_each(rows),
+            Value::Object(m) => m.iter().try_for_each(|(_, v)| rows(v)),
+            Value::Nd(a) => NdArray::check_rows(&a.dims, "read"),
+            _ => Ok(()),
+        }
+    }
+
     /// What the reader of whole documents makes of `b`, as events.
     fn read(b: &[u8], f: Fmt) -> Result<Vec<String>> {
         let (mut at, mut out, o) = (0, Vec::new(), options(f));
@@ -879,6 +894,7 @@ mod tests {
                 bjdata::parse_at(&b[at..], &o)?
             };
             at += n;
+            rows(&v)?;
             walk(&mut Vec::new(), &v, &mut out);
         }
         Ok(out)
@@ -1122,6 +1138,18 @@ mod tests {
         for (b, f) in [(b'[', Fmt::Bj), (0x91, Fmt::Mp)] {
             let err = events(&vec![b; 3000], f, 100, false).1.unwrap();
             assert!(err.contains("nested too deeply"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_billion_empty_rows_are_an_error() {
+        for (b, f) in [
+            (&b"[$U#[l\x00\xCA\x9A\x3BU\x00]"[..], Fmt::Bj),
+            (b"\xc1\xCC\x02\x3B\x9A\xCA\x00\x00\x00\x00\x00", Fmt::Mp),
+        ] {
+            let (e, err, _) = events(b, f, 100, false);
+            assert!(e.is_empty(), "{e:?}");
+            assert!(err.unwrap().contains("too many empty rows"));
         }
     }
 }

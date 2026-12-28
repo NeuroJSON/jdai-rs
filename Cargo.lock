@@ -89,7 +89,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jdai"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "jdai-codecs",
  "jdai-mmap",
@@ -99,14 +99,14 @@ dependencies = [
 
 [[package]]
 name = "jdai-bench"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "jdai",
 ]
 
 [[package]]
 name = "jdai-codecs"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "jdai-lzma",
  "memchr",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "jdai-ffi"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "jdai",
  "jdai-codecs",
@@ -128,7 +128,7 @@ version = "0.2301.2"
 
 [[package]]
 name = "jdai-matlab"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "jdai",
  "jdai-codecs",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "jdai-mmap"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "memmap2",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "jdai-python"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "jdai",
  "jdai-codecs",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "jdai-wasm"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "jdai",
  "jdai-codecs",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "jdaiconv"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "jdai",
  "jdai-codecs",

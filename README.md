@@ -5,7 +5,7 @@
 - **Copyright:** (C) 2026 Qianqian Fang \<q.fang at neu.edu\>
 - **License:** BSD 3-Clause License or GNU General Public License version 3 or later, at your
   choice; see LICENSE_BSD.txt and LICENSE_GPLv3.txt
-- **Version:** 0.3.0 (Count Dooku)
+- **Version:** 0.3.1 (Count Dooku)
 - **URL:** https://neurojson.org/Page/jdai
 - **Github:** https://github.com/NeuroJSON/jdai-rs
 - **Acknowledgement:** This project is part of the [NeuroJSON project](https://neurojson.org)
@@ -45,8 +45,12 @@
 
 ## What's New
 
-jdai-rs 0.3.0 (Count Dooku) has the changes of the C++ jdai 0.3.0; upgrading is recommended for all
-users. Compared to 0.2.3:
+jdai-rs 0.3.1 (Count Dooku) is 0.3.0 with one fix: an array without elements but with a billion empty
+rows, which a file of a few bytes can declare, is an error where it would be written as plain lists,
+and no longer takes gigabytes of memory.
+
+Version 0.3.0 has the changes of the C++ jdai 0.3.0; upgrading is recommended for all users. Compared
+to 0.2.3:
 
 - **Faster documents in Python**: JSON, BJData, UBJSON and MessagePack documents load 3 to 5 times
   faster, and save 2 to 5 times faster.

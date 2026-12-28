@@ -935,6 +935,7 @@ impl MpWriter {
         if self.packed {
             self.typed(a)?;
         } else {
+            NdArray::check_rows(&a.dims, "msgpack")?;
             let mut k = 0usize;
             self.nested(a, 0, &mut k);
         }

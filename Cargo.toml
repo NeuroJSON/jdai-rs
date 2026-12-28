@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 rust-version = "1.88"
 license = "BSD-3-Clause OR GPL-3.0-or-later"
@@ -23,9 +23,9 @@ authors = ["Qianqian Fang <q.fang@neu.edu>"]
 repository = "https://github.com/NeuroJSON/jdai-rs"
 
 [workspace.dependencies]
-jdai = { path = "crates/jdai", version = "0.3.0" }
-jdai-codecs = { path = "crates/jdai-codecs", version = "0.3.0" }
-jdai-mmap = { path = "crates/jdai-mmap", version = "0.3.0" }
+jdai = { path = "crates/jdai", version = "0.3.1" }
+jdai-codecs = { path = "crates/jdai-codecs", version = "0.3.1" }
+jdai-mmap = { path = "crates/jdai-mmap", version = "0.3.1" }
 
 # The lints every crate inherits (each crate's Cargo.toml carries
 # `[lints] workspace = true`). chunks_exact_to_as_chunks is new in clippy 1.100

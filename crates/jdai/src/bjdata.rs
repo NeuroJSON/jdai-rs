@@ -16,7 +16,7 @@ use crate::builder::Builder;
 use crate::dtype::{half_to_f32, DType};
 use crate::error::{Error, Result};
 use crate::mmap::{mmap_item, mmap_member, MmapEntry, MmapTable};
-use crate::value::{last_wins, Buffer, Key, NdArray, Order, Owner, Value};
+use crate::value::{last_wins, Buffer, Key, NdArray, Order, Owner, Value, MAX_EMPTY_ROWS};
 
 /// The deepest nesting a document may have, as C++ `ReadOptions::max_depth`.
 pub const MAX_DEPTH: usize = 1024;
@@ -77,10 +77,6 @@ impl ReadOptions {
 /// The most elements an array may have (2^56): room left to multiply by an
 /// element size.
 const MAX_ELEMENTS: u64 = 1 << 56;
-
-/// The most empty rows a structure-of-arrays may have, and the most zero-length
-/// elements a counted UBJSON array may have beyond the bytes left.
-const MAX_EMPTY_ROWS: u64 = 1 << 20;
 
 /// The product of the dimensions, or `None` when it would pass
 /// [`MAX_ELEMENTS`] — C++ `bits::dims_product`.
