@@ -481,11 +481,12 @@ impl NdArray {
         dtype: DType,
         dims: &[u64],
         order: Order,
+        complex: bool,
         lazy: bool,
     ) -> Result<NdArray> {
-        let mut a = NdArray::make(dtype, &[0], order, false)?;
+        let mut a = NdArray::make(dtype, &[0], order, complex)?;
         let n = NdArray::count(dims)?
-            .checked_mul(dtype.size())
+            .checked_mul(dtype.size() * if complex { 2 } else { 1 })
             .ok_or_else(|| Error::OutOfRange("the array is too large".into()))?;
         a.dims = dims.to_vec();
         a.buf = Buffer::try_to_fill(n, lazy)?;

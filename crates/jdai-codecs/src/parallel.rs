@@ -63,15 +63,18 @@ pub fn on_threads_n(items: usize, bytes: usize, nthreads: usize, body: impl Fn(u
     let next = AtomicUsize::new(0);
     let next = &next;
     std::thread::scope(|s| {
-        for _ in 0..nt {
-            s.spawn(move || loop {
-                let k = next.fetch_add(1, Ordering::Relaxed);
-                if k >= items {
-                    break;
-                }
-                body(k);
-            });
+        let work = move || loop {
+            let k = next.fetch_add(1, Ordering::Relaxed);
+            if k >= items {
+                break;
+            }
+            body(k);
+        };
+        // this thread is one of them: one less to start
+        for _ in 1..nt {
+            s.spawn(work);
         }
+        work();
     });
 }
 
@@ -98,6 +101,7 @@ pub fn each_task<T: Send>(tasks: Vec<T>, bytes: usize, body: impl Fn(T) + Sync) 
     let body = &body;
     std::thread::scope(|s| {
         let mut it = tasks.into_iter();
+        let first: Vec<T> = it.by_ref().take(per).collect();
         loop {
             let group: Vec<T> = it.by_ref().take(per).collect();
             if group.is_empty() {
@@ -108,6 +112,10 @@ pub fn each_task<T: Send>(tasks: Vec<T>, bytes: usize, body: impl Fn(T) + Sync) 
                     body(t);
                 }
             });
+        }
+        // this thread is one of them
+        for t in first {
+            body(t);
         }
     });
 }

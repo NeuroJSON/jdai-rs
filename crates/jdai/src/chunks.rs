@@ -22,6 +22,7 @@ use crate::ndops;
 use crate::replace::{self, Roots};
 use crate::value::{NdArray, Order, Value};
 use jdai_codecs::{shuffle, zmat};
+use std::sync::Mutex;
 
 /// The tile grid of a chunked array.
 #[derive(Clone, Debug)]
@@ -38,6 +39,48 @@ pub struct Grid {
     pub es: usize,
     /// Planes per buffer (2 for a complex array).
     pub planes: usize,
+}
+
+/// One dimension of the box that [`Grid::put`] copies.
+struct Axis {
+    /// The box's extent.
+    ext: usize,
+    /// The tile's extent, and where the box starts in it.
+    tile: usize,
+    at: usize,
+    /// The region's extent, and where the box starts in it.
+    region: usize,
+    rat: usize,
+}
+
+/// A row-major array's memory cut along its first dimensions, each strip with
+/// its own lock: tiles interleave in it, and threads put theirs at once.
+pub(crate) struct Strips<'a> {
+    parts: Vec<Mutex<&'a mut [u8]>>,
+    /// Bytes per strip.
+    bytes: usize,
+}
+
+impl<'a> Strips<'a> {
+    /// The memory of an array of `dims`: 64 strips or more when its first
+    /// dimensions allow, never cutting a row.
+    pub(crate) fn new(mem: &'a mut [u8], dims: &[u64]) -> Strips<'a> {
+        let mut n = 1usize;
+
+        for &d in dims.iter().take(dims.len().saturating_sub(1)) {
+            if n >= 64 {
+                break;
+            }
+
+            n *= (d as usize).max(1);
+        }
+
+        let bytes = (mem.len() / n).max(1);
+        Strips {
+            parts: mem.chunks_mut(bytes).map(Mutex::new).collect(),
+            bytes,
+        }
+    }
 }
 
 impl Grid {
@@ -184,6 +227,146 @@ impl Grid {
                 d[t * self.es..t * self.es + len * self.es]
                     .copy_from_slice(&s[off * self.es..off * self.es + len * self.es]);
             });
+        }
+    }
+
+    /// The whole array of complex pairs (`src`) into tile `c`'s buffer: its
+    /// real parts, then its imaginary parts.
+    pub(crate) fn gather_pairs(&self, c: u64, src: &[u8], tile_buf: &mut [u8]) {
+        let (o, e) = self.tile(c);
+        let half = tile_buf.len() / 2;
+        let (re, im) = tile_buf.split_at_mut(half);
+        self.rows(&o, &e, |off, t, len| {
+            let (off, t, n) = (off as usize * self.es, t as usize * self.es, len * self.es);
+            ndops::split_pairs(
+                &src[2 * off..2 * (off + n)],
+                &mut re[t..t + n],
+                &mut im[t..t + n],
+                self.es,
+            );
+        });
+    }
+
+    /// Tile `c`'s buffer into the region `[lo, hi)`, whose memory `out` holds;
+    /// tiles may be put there from several threads at once. Two planes become
+    /// complex pairs.
+    pub(crate) fn put(&self, c: u64, tile_buf: &[u8], lo: &[u64], hi: &[u64], out: &Strips) {
+        let (o, e) = self.tile(c);
+        // the box both have: where it starts in the tile and in the region
+        let mut axes: Vec<Axis> = Vec::with_capacity(o.len().max(1));
+        let mut tn = 1usize;
+
+        for k in 0..o.len() {
+            let a = lo[k].max(o[k]);
+            let b = hi[k].min(o[k] + e[k]);
+
+            if b <= a {
+                return;
+            }
+
+            tn *= e[k] as usize;
+            let x = Axis {
+                ext: (b - a) as usize,
+                tile: e[k] as usize,
+                at: (a - o[k]) as usize,
+                region: (hi[k] - lo[k]) as usize,
+                rat: (a - lo[k]) as usize,
+            };
+
+            // dimensions taken whole are one with the dimension before them
+            match axes.last_mut() {
+                Some(l) if x.ext == x.tile && x.ext == x.region => {
+                    l.ext *= x.ext;
+                    l.tile *= x.ext;
+                    l.at *= x.ext;
+                    l.region *= x.ext;
+                    l.rat *= x.ext;
+                }
+                _ => axes.push(x),
+            }
+        }
+
+        let Some(row) = axes.pop() else {
+            return;
+        };
+
+        // the offsets of the box's first row, and the steps along the other
+        // dimensions (elements)
+        let (mut so, mut ro) = (row.at, row.rat);
+        let (mut ts, mut rs) = (row.tile, row.region);
+        let mut step = vec![(0usize, 0usize); axes.len()];
+
+        for (x, st) in axes.iter().zip(step.iter_mut()).rev() {
+            *st = (ts, rs);
+            so += x.at * ts;
+            ro += x.rat * rs;
+            ts *= x.tile;
+            rs *= x.region;
+        }
+
+        let es = self.es;
+        let n = row.ext * es;
+        let pairs = self.planes == 2;
+        let wide = if pairs { 2 } else { 1 };
+        let mut idx = vec![0usize; axes.len()];
+        let mut held = None;
+
+        loop {
+            // the row may go on from one strip to the next
+            let mut done = 0;
+
+            while done < n {
+                let at = (ro * es + done) * wide;
+                let k = at / out.bytes;
+
+                if !matches!(&held, Some((h, _)) if *h == k) {
+                    drop(held.take()); // never two locks at a time
+                    held = Some((k, out.parts[k].lock().unwrap_or_else(|e| e.into_inner())));
+                }
+
+                let Some((_, strip)) = &mut held else {
+                    return;
+                };
+                let d = &mut strip[at % out.bytes..];
+                let m = (n - done).min(d.len() / wide);
+                let s = so * es + done;
+
+                if pairs {
+                    let im = tn * es + s;
+                    ndops::join_pairs(
+                        &tile_buf[s..s + m],
+                        &tile_buf[im..im + m],
+                        &mut d[..2 * m],
+                        es,
+                    );
+                } else {
+                    d[..m].copy_from_slice(&tile_buf[s..s + m]);
+                }
+
+                done += m;
+            }
+
+            // the next row
+            let mut k = axes.len();
+
+            loop {
+                if k == 0 {
+                    return;
+                }
+
+                k -= 1;
+                idx[k] += 1;
+                so += step[k].0;
+                ro += step[k].1;
+
+                if idx[k] < axes[k].ext {
+                    break;
+                }
+
+                so -= idx[k] * step[k].0;
+                ro -= idx[k] * step[k].1;
+                idx[k] = 0;
+            }
         }
     }
 
@@ -1198,8 +1381,7 @@ fn tiles_write(d: &Impl, blo: &[u64], box0: &NdArray, o: &EncodeOptions) -> Resu
         }
     }
 
-    // the box in the stored element type and order, its planes one after
-    // another
+    // the box in the stored order
     let mut box1 = box0.clone();
     let want = if d.colmajor {
         Order::ColMajor
@@ -1213,17 +1395,7 @@ fn tiles_write(d: &Impl, blo: &[u64], box0: &NdArray, o: &EncodeOptions) -> Resu
 
     let es = d.dt.size();
     let planes = if d.cpx { 2 } else { 1 };
-    let bn = box1.numel();
-    let mut src: &[u8] = box1.bytes();
-    let pl;
-
-    if d.cpx {
-        let mut re = vec![0u8; bn * es];
-        let mut im = vec![0u8; bn * es];
-        ndops::split_complex(box1.bytes(), &mut re, &mut im, bn, es);
-        pl = [re, im].concat();
-        src = &pl;
-    }
+    let src: &[u8] = box1.bytes();
 
     let mut full = d.size.clone();
     let mut cs = d.cs.clone();
@@ -1258,7 +1430,13 @@ fn tiles_write(d: &Impl, blo: &[u64], box0: &NdArray, o: &EncodeOptions) -> Resu
         }
 
         let mut tile = vec![0u8; gb.tile_numel(t as u64) as usize * es * planes];
-        gb.gather(t as u64, src, &mut tile);
+
+        if d.cpx {
+            gb.gather_pairs(t as u64, src, &mut tile);
+        } else {
+            gb.gather(t as u64, src, &mut tile);
+        }
+
         let e = chunk_element(d, &tile, es, planes, o)?;
         let slot_at = d.z0 + d.off[c as usize] as usize;
         let slot = (if c + 1 < d.off.len() as u64 {
@@ -1622,6 +1800,75 @@ mod tests {
                     r * 4 + c
                 );
             }
+        }
+    }
+
+    /// `put` and `gather_pairs` against element-by-element copies, over shapes,
+    /// tiles and regions of one to four dimensions.
+    #[test]
+    fn put_places_tiles_in_regions_and_pairs() {
+        let mut x = 88172645463325252u64;
+        let mut rand = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+
+        for _ in 0..400 {
+            let nd = 1 + rand(4) as usize;
+            let es = [1usize, 2, 4, 8, 16][rand(5) as usize];
+            let full: Vec<u64> = (0..nd).map(|_| 1 + rand(9)).collect();
+            let cs: Vec<u64> = (0..nd).map(|_| 1 + rand(9)).collect();
+            let (mut lo, mut hi) = (vec![0; nd], full.clone());
+
+            if rand(2) == 1 {
+                for k in 0..nd {
+                    lo[k] = rand(full[k]);
+                    hi[k] = lo[k] + 1 + rand(full[k] - lo[k]);
+                }
+            }
+
+            let planes = 1 + rand(2) as usize;
+            let eb = es * planes;
+            let g = Grid::new(&full, &cs, es, planes).unwrap();
+            let n = g.numel() as usize;
+            let whole: Vec<u8> = (0..n * eb).map(|_| rand(256) as u8).collect();
+            let rdims: Vec<u64> = lo.iter().zip(&hi).map(|(a, b)| b - a).collect();
+            let rn = rdims.iter().product::<u64>() as usize;
+            let mut got = vec![0u8; rn * eb];
+
+            {
+                let out = Strips::new(&mut got, &rdims);
+
+                for c in g.meeting(&lo, &hi) {
+                    let mut tile = vec![0u8; g.tile_numel(c) as usize * eb];
+
+                    if planes == 2 {
+                        g.gather_pairs(c, &whole, &mut tile);
+                    } else {
+                        g.gather(c, &whole, &mut tile);
+                    }
+
+                    g.put(c, &tile, &lo, &hi, &out);
+                }
+            }
+
+            let mut want = Vec::with_capacity(got.len());
+
+            for k in 0..rn {
+                let (mut r, mut at, mut stride) = (k as u64, 0, 1);
+
+                for d in (0..nd).rev() {
+                    at += (lo[d] + r % rdims[d]) * stride;
+                    r /= rdims[d];
+                    stride *= full[d];
+                }
+
+                want.extend_from_slice(&whole[at as usize * eb..(at as usize + 1) * eb]);
+            }
+
+            assert!(got == want, "{full:?} {cs:?} {lo:?} {hi:?} {es} {planes}");
         }
     }
 

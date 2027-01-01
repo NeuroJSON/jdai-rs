@@ -19,11 +19,11 @@ use jdai_codecs::parallel::{on_threads, threads};
 use jdai_codecs::zmat;
 use jdai_codecs::{base64, shuffle};
 
-use crate::chunks::Grid;
+use crate::chunks::{Grid, Strips};
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::ndops;
-use crate::value::{try_zeroed_vec, Key, NdArray, Order, Value};
+use crate::value::{try_zeroed_vec, Buffer, Key, NdArray, Order, Value};
 
 /// One node's slot in a parallel decode: the decoded array, or `None` for a
 /// byte stream, once its worker is done (an `Err` carries the failure).
@@ -638,8 +638,35 @@ thread_local! {
     static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// The same for the tiles themselves, which are then copied to their
+    /// places, or were gathered from them.
+    static TILE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The most a thread keeps of [`SCRATCH`] from one block to the next.
 const SCRATCH_KEPT: usize = 4 << 20;
+
+/// `f` with `n` bytes of a thread's scratch, which hold anything.
+fn with_scratch<R>(
+    which: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+    n: usize,
+    f: impl FnOnce(&mut [u8]) -> Result<R>,
+) -> Result<R> {
+    let mut b = which.with(|s| std::mem::take(&mut *s.borrow_mut()));
+
+    if b.len() < n {
+        b = try_zeroed_vec(n)?;
+    }
+
+    let r = f(&mut b[..n]);
+
+    if b.len() <= SCRATCH_KEPT {
+        which.with(|s| *s.borrow_mut() = b);
+    }
+
+    r
+}
 
 /// Decompress one payload into `dst` (exactly `size` bytes), unshuffling
 /// elements of `shuffle` bytes.
@@ -726,27 +753,14 @@ fn inflate_into(
             };
         }
 
-        let mut tmp = SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        return with_scratch(&SCRATCH, size, |tmp| {
+            if !jdai_codecs::lz4::lz4_decompress_into(&z.p, tmp, size) {
+                return Err(bad("a compressed array has the wrong size or is damaged"));
+            }
 
-        if tmp.len() < size {
-            tmp = try_zeroed_vec(size)?;
-        }
-
-        let ok = jdai_codecs::lz4::lz4_decompress_into(&z.p, &mut tmp[..size], size);
-
-        if ok {
-            shuffle::unshuffle_bytes(&tmp[..size], dst, size / shuffle_bytes, shuffle_bytes);
-        }
-
-        if tmp.len() <= SCRATCH_KEPT {
-            SCRATCH.with(|s| *s.borrow_mut() = tmp);
-        }
-
-        return if ok {
+            shuffle::unshuffle_bytes(tmp, dst, size / shuffle_bytes, shuffle_bytes);
             Ok(())
-        } else {
-            Err(bad("a compressed array has the wrong size or is damaged"))
-        };
+        });
     }
 
     let o = zmat::Options {
@@ -863,6 +877,16 @@ fn tile_into(
 
     let z = payload_of(el)?;
     inflate_into(method, &z, dst, bytes, shuffle_bytes, bytes)
+}
+
+/// Complex pairs into `dst` from the two planes that `f` writes.
+fn joined(dst: &mut [u8], es: usize, f: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<()> {
+    let mut two = Buffer::try_to_fill(dst.len(), true)?;
+    let two = two.as_mut_slice();
+    f(two)?;
+    let (re, im) = two.split_at(two.len() / 2);
+    ndops::join_complex(re, im, dst, re.len() / es, es);
+    Ok(())
 }
 
 /// The tile grid of a chunked payload of `total` bytes (C++ `chunk_grid`).
@@ -1121,8 +1145,9 @@ impl<'a, 'b> Decoder<'a, 'b> {
         Ok(shuffle as usize)
     }
 
-    /// The pre-processed array's bytes (row-major), from `_ArrayZipData_` (one
-    /// payload or chunks).
+    /// The array's bytes in its stored order, from `_ArrayZipData_` (one
+    /// payload or chunks): `total` bytes, of complex pairs when `planes` is 2
+    /// (the payloads hold the real parts, then the imaginary parts).
     #[allow(clippy::too_many_arguments)]
     fn inflated(
         &self,
@@ -1140,15 +1165,19 @@ impl<'a, 'b> Decoder<'a, 'b> {
     ) -> Result<()> {
         let shuffle = self.shuffle_of(a)?;
 
-        let Some(ch) = jdata_field(a, "_ArrayChunks_") else {
-            let z = payload_of(zd)?;
-            return inflate_into(method, &z, dst, total, shuffle, total);
-        };
+        let dst = &mut dst[..total];
+        let ch = jdata_field(a, "_ArrayChunks_").filter(|_| zd.is_array());
 
-        if !zd.is_array() {
+        let Some(ch) = ch else {
             let z = payload_of(zd)?;
-            return inflate_into(method, &z, dst, total, shuffle, total);
-        }
+            return if planes == 2 {
+                joined(dst, es, |two| {
+                    inflate_into(method, &z, two, total, shuffle, total)
+                })
+            } else {
+                inflate_into(method, &z, dst, total, shuffle, total)
+            };
+        };
 
         let cs = uint_list(Some(ch), "_ArrayChunks_")?;
         let g = chunk_grid(&cs, total, es, zipsize, dense, colmajor, planes)?;
@@ -1159,27 +1188,50 @@ impl<'a, 'b> Decoder<'a, 'b> {
         }
 
         let fill = jdata_field(a, "_ArrayFillValue_");
-        let ntiles = g.ntiles;
 
-        let tile_bytes = |c: usize| g.tile_numel(c as u64) as usize * es;
+        if planes == 2 && g.planes == 1 {
+            // flat chunks: ranges of both planes, one after the other
+            return joined(dst, es, |two| {
+                self.tiles(&g, items, method, shuffle, two, dt, fill)
+            });
+        }
+
+        self.tiles(&g, items, method, shuffle, dst, dt, fill)
+    }
+
+    /// The tiles `items` of a grid, each decoded on its own thread, into the
+    /// whole array `dst` (complex pairs when the grid has two planes).
+    #[allow(clippy::too_many_arguments)]
+    fn tiles(
+        &self,
+        g: &Grid,
+        items: &[Value],
+        method: &str,
+        shuffle: usize,
+        dst: &mut [u8],
+        dt: DType,
+        fill: Option<&Value>,
+    ) -> Result<()> {
+        let (es, ntiles, total) = (g.es, g.ntiles, dst.len());
+        let tile_bytes = |c: usize| g.tile_numel(c as u64) as usize * es * g.planes;
         let failed = AtomicBool::new(false);
+        let check = |r: Result<()>| {
+            if r.is_err() {
+                failed.store(true, Ordering::Relaxed);
+            }
+        };
 
         if ntiles > 0 && g.contiguous(0) {
-            // each tile is one range of each plane, and they follow one another:
-            // the result is cut into those ranges, and each tile decoded on its
-            // own thread, in place (or, two planes, through a buffer)
-            let mut parts: Vec<Vec<&mut [u8]>> = (0..ntiles).map(|_| Vec::new()).collect();
-            let mut rest = &mut dst[..total];
+            // the tiles are ranges of the array that follow one another: each
+            // is decoded in place, or joined from its two planes
+            let mut parts: Vec<Mutex<&mut [u8]>> = Vec::with_capacity(ntiles);
+            let mut rest = dst;
 
-            for _ in 0..g.planes {
-                for (c, part) in parts.iter_mut().enumerate() {
-                    let (one, more) = rest.split_at_mut(tile_bytes(c));
-                    part.push(one);
-                    rest = more;
-                }
+            for c in 0..ntiles {
+                let (one, more) = rest.split_at_mut(tile_bytes(c));
+                parts.push(Mutex::new(one));
+                rest = more;
             }
-
-            let parts: Vec<Mutex<Vec<&mut [u8]>>> = parts.into_iter().map(Mutex::new).collect();
 
             on_threads(ntiles, total, |c| {
                 if failed.load(Ordering::Relaxed) {
@@ -1188,55 +1240,33 @@ impl<'a, 'b> Decoder<'a, 'b> {
 
                 let mut part = parts[c].lock().unwrap();
                 let el = &items[c];
-                let r = if let [one] = &mut part[..] {
-                    tile_into(el, method, shuffle, one, es, dt, 1, fill)
+                check(if g.planes == 1 {
+                    tile_into(el, method, shuffle, &mut part, es, dt, 1, fill)
                 } else {
-                    try_zeroed_vec(tile_bytes(c) * g.planes).and_then(|mut tile| {
-                        tile_into(el, method, shuffle, &mut tile, es, dt, g.planes, fill)?;
-
-                        for (d, s) in part.iter_mut().zip(tile.chunks_exact(tile_bytes(c).max(1))) {
-                            d.copy_from_slice(s);
-                        }
-
+                    with_scratch(&TILE, part.len(), |tile| {
+                        tile_into(el, method, shuffle, tile, es, dt, 2, fill)?;
+                        let (re, im) = tile.split_at(tile.len() / 2);
+                        ndops::join_pairs(re, im, &mut part, es);
                         Ok(())
                     })
-                };
-
-                if r.is_err() {
-                    failed.store(true, Ordering::Relaxed);
-                }
+                });
             });
         } else {
-            // any other tile is decoded on its own thread into its own buffer,
-            // then the tiles are scattered into the result in order (the C++
-            // scatters on the threads; this crate is `forbid(unsafe_code)`, and
-            // the tiles' ranges interleave)
-            let mut tiles: Vec<Mutex<Vec<u8>>> = Vec::with_capacity(ntiles);
-
-            for c in 0..ntiles {
-                tiles.push(Mutex::new(try_zeroed_vec(tile_bytes(c) * g.planes)?));
-            }
+            // any other tile's rows interleave with those of its neighbours
+            let out = Strips::new(dst, &g.full);
+            let lo = vec![0u64; g.full.len()];
 
             on_threads(ntiles, total, |c| {
                 if failed.load(Ordering::Relaxed) {
                     return;
                 }
 
-                let mut tile = tiles[c].lock().unwrap();
-                let r = tile_into(
-                    &items[c], method, shuffle, &mut tile, es, dt, g.planes, fill,
-                );
-
-                if r.is_err() {
-                    failed.store(true, Ordering::Relaxed);
-                }
+                check(with_scratch(&TILE, tile_bytes(c), |tile| {
+                    tile_into(&items[c], method, shuffle, tile, es, dt, g.planes, fill)?;
+                    g.put(c as u64, tile, &lo, &g.full, &out);
+                    Ok(())
+                }));
             });
-
-            if !failed.load(Ordering::Relaxed) {
-                for (c, slot) in tiles.into_iter().enumerate() {
-                    g.scatter(c as u64, &slot.into_inner().unwrap(), dst);
-                }
-            }
         }
 
         if failed.load(Ordering::Relaxed) {
@@ -1395,44 +1425,68 @@ impl<'a, 'b> Decoder<'a, 'b> {
         }
 
         let rn = product(&rdims)?;
-        let mut buf = try_zeroed_vec(rn as usize * es * planes)?;
-        let need = g.meeting(&lo, &hi);
-        let fill = jdata_field(a, "_ArrayFillValue_");
-
-        for &c in &need {
-            let tb = g.tile_numel(c) as usize * es * planes;
-            let mut tile = try_zeroed_vec(tb)?;
-            let el = if let Some(f) = fetch {
-                f(c)?
-            } else {
-                zd.unwrap().as_array()?[c as usize].clone()
-            };
-
-            tile_into(&el, &method, shuffle, &mut tile, es, dt, planes, fill)?;
-            g.to_region(c, &tile, &lo, &hi, &mut buf);
-        }
-
-        if big {
-            swap_elements(&mut buf, rn as usize * planes, es);
-        }
-
         let order = if colmajor {
             Order::ColMajor
         } else {
             Order::RowMajor
         };
         let mut r = NdArray::make(dt, &rdims, order, cpx)?;
+        let need = g.meeting(&lo, &hi);
+        let fill = jdata_field(a, "_ArrayFillValue_");
 
-        if cpx {
-            let half = rn as usize * es;
-            ndops::join_complex(&buf, &buf[half..], r.bytes_mut(), rn as usize, es);
-        } else {
-            r.bytes_mut().copy_from_slice(&buf);
+        {
+            let mut dims = rdims.clone();
 
-            if dt == DType::Bool {
-                for b in r.bytes_mut() {
-                    *b = u8::from(*b != 0);
+            if colmajor {
+                dims.reverse();
+            }
+
+            let tile_bytes = |c: u64| g.tile_numel(c) as usize * es * planes;
+            let out = Strips::new(r.bytes_mut(), &dims);
+            let problem = Mutex::new(None);
+
+            // the chunks are fetched here, some at a time, and decoded on threads
+            for some in need.chunks(8 * threads().max(1)) {
+                let els: Vec<Cow<Value>> = match fetch {
+                    Some(f) => some
+                        .iter()
+                        .map(|&c| f(c).map(Cow::Owned))
+                        .collect::<Result<_>>()?,
+                    None => {
+                        let items = zd.unwrap().as_array()?;
+                        some.iter()
+                            .map(|&c| Cow::Borrowed(&items[c as usize]))
+                            .collect()
+                    }
+                };
+                let bytes = some.iter().map(|&c| tile_bytes(c)).sum();
+
+                on_threads(some.len(), bytes, |k| {
+                    let c = some[k];
+                    let r = with_scratch(&TILE, tile_bytes(c), |tile| {
+                        tile_into(&els[k], &method, shuffle, tile, es, dt, planes, fill)?;
+                        g.put(c, tile, &lo, &hi, &out);
+                        Ok(())
+                    });
+
+                    if let Err(e) = r {
+                        problem.lock().unwrap().get_or_insert(e);
+                    }
+                });
+
+                if let Some(e) = problem.lock().unwrap().take() {
+                    return Err(e);
                 }
+            }
+        }
+
+        if big {
+            swap_elements(r.bytes_mut(), rn as usize * planes, es);
+        }
+
+        if dt == DType::Bool && !cpx {
+            for b in r.bytes_mut() {
+                *b = u8::from(*b != 0);
             }
         }
 
@@ -1518,12 +1572,12 @@ impl<'a, 'b> Decoder<'a, 'b> {
             return self.chars(a, &size, order, data, zd, &method, &zipsize, big);
         }
 
-        if !cpx && self.direct(order, &size) {
+        if zd.is_some() || (!cpx && self.direct(order, &size)) {
             // straight into the result's memory; faulted in as it is written
             // when the payload might not fill it (see `loose_size`)
             let mut r = if zd.is_some() {
                 // (`inflated` writes every byte, or fails)
-                NdArray::make_to_fill(dt, &size, order, loose_size(total, zd, &method))?
+                NdArray::make_to_fill(dt, &size, order, cpx, loose_size(total, zd, &method))?
             } else {
                 NdArray::make(dt, &size, order, false)?
             };
@@ -1539,7 +1593,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
                     &zipsize,
                     Some(&size),
                     order == Order::ColMajor,
-                    1,
+                    if cpx { 2 } else { 1 },
                     st,
                 )?;
 
@@ -1579,7 +1633,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
                 self.raw_data(d, dt, numel as usize, r.bytes_mut())?;
             }
 
-            if dt == DType::Bool {
+            if dt == DType::Bool && !cpx {
                 for b in r.bytes_mut() {
                     *b = u8::from(*b != 0);
                 }
@@ -1591,25 +1645,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
         // through a buffer: complex planes, or a transpose to come
         let mut pre = try_zeroed_vec(total)?;
 
-        if let Some(zd) = zd {
-            self.inflated(
-                a,
-                zd,
-                &method,
-                &mut pre,
-                total,
-                es,
-                &zipsize,
-                Some(&size),
-                order == Order::ColMajor,
-                if cpx { 2 } else { 1 },
-                st,
-            )?;
-
-            if big {
-                swap_elements(&mut pre, count, es);
-            }
-        } else if let Some(d) = data {
+        if let Some(d) = data {
             self.raw_data(d, st, count, &mut pre)?;
         }
 
@@ -2348,16 +2384,19 @@ impl Encoder<'_> {
             self.o.shuffle as usize
         };
 
-        let shuffled;
-        let data: &[u8] = if shuffle > 1 && n.is_multiple_of(shuffle) {
-            let mut s = try_zeroed_vec(n)?;
-            shuffle::shuffle_bytes(p, &mut s, n / shuffle, shuffle);
-            shuffled = s;
-            &shuffled
-        } else {
-            p
-        };
+        if shuffle > 1 && n.is_multiple_of(shuffle) {
+            return with_scratch(&SCRATCH, n, |s| {
+                shuffle::shuffle_bytes(p, s, n / shuffle, shuffle);
+                self.coded(s, es, nx, ny)
+            });
+        }
 
+        self.coded(p, es, nx, ny)
+    }
+
+    /// [`Encoder::payload`] of bytes shuffled already.
+    fn coded(&self, data: &[u8], es: usize, nx: u64, ny: u64) -> Result<Value> {
+        let n = data.len();
         let o = zmat::Options {
             nthread: self.o.threads,
             ..Default::default()
@@ -2411,13 +2450,19 @@ impl Encoder<'_> {
             return Ok(Value::string_bytes(base64::encode(&z, 1)));
         }
 
-        let mut b = NdArray::make(DType::UInt8, &[z.len() as u64], Order::RowMajor, false)?;
-
-        if !z.is_empty() {
-            b.bytes_mut()[..z.len()].copy_from_slice(&z);
+        // the codec's own buffer, unless much of it is spare
+        if z.capacity() > z.len() + z.len() / 8 {
+            z.shrink_to_fit();
         }
 
-        Ok(Value::nd(b))
+        let n = z.len() as u64;
+        Ok(Value::nd(NdArray::from_bytes(
+            DType::UInt8,
+            vec![n],
+            Order::RowMajor,
+            false,
+            z,
+        )?))
     }
 
     /// Whether an array of n bytes (one plane of a complex one) without a chunk
@@ -2439,7 +2484,8 @@ impl Encoder<'_> {
     }
 
     /// The annotation `m` of array `a`, finished with its chunks (C++
-    /// `chunked`).
+    /// `chunked`). `pre`: the array's own bytes, complex pairs too, except for
+    /// flat chunks (ranges of the real parts, then of the imaginary parts).
     #[allow(clippy::too_many_arguments)]
     fn chunked(
         &self,
@@ -2487,38 +2533,16 @@ impl Encoder<'_> {
         )?;
 
         let ntiles = g.ntiles;
-        let parts: Vec<Arc<Mutex<Option<Value>>>> =
-            (0..ntiles).map(|_| Arc::new(Mutex::new(None))).collect();
+        let parts: Vec<Mutex<Option<Value>>> = (0..ntiles).map(|_| Mutex::new(None)).collect();
         let failed = AtomicBool::new(false);
 
-        // each tile on its own thread: gathered into its own buffer, then
-        // compressed (or stored as a constant) into its own slot
-        let pp = parts.clone();
-
-        on_threads(ntiles, pre.len(), |c| {
-            if failed.load(Ordering::Relaxed) {
-                return;
-            }
-
-            let c = c as u64;
-            let tb = g.tile_numel(c) as usize * es * g.planes;
-            let (src, mut tile);
-
-            if g.planes == 1 && g.contiguous(c) {
-                let off = g.first(c) as usize * es;
-                src = &pre[off..off + tb];
-            } else {
-                // tb is bounded by the real `pre` array being encoded, so this
-                // allocation cannot fail where the array's own could not
-                tile = vec![0u8; tb];
-                g.gather(c, pre, &mut tile);
-                src = &tile;
-            }
+        // one tile's bytes: compressed, or stored as a constant
+        let code = |c: u64, src: &[u8]| -> Result<Value> {
+            let tb = src.len();
 
             if self.o.chunk_constants {
                 if let Some(v) = Encoder::constant_tile(src, tb, es, g.planes, dt) {
-                    *pp[c as usize].lock().unwrap() = Some(v);
-                    return;
+                    return Ok(v);
                 }
             }
 
@@ -2546,11 +2570,37 @@ impl Encoder<'_> {
                 }
             }
 
-            match self.payload(src, tb, es, nx, ny) {
-                Ok(v) => *pp[c as usize].lock().unwrap() = Some(v),
-                Err(_) => {
-                    failed.store(true, Ordering::Relaxed);
-                }
+            self.payload(src, tb, es, nx, ny)
+        };
+
+        // each tile on its own thread, gathered into that thread's buffer
+
+        on_threads(ntiles, pre.len(), |c| {
+            if failed.load(Ordering::Relaxed) {
+                return;
+            }
+
+            let c = c as u64;
+            let tb = g.tile_numel(c) as usize * es * g.planes;
+
+            let r = if g.planes == 1 && g.contiguous(c) {
+                let off = g.first(c) as usize * es;
+                code(c, &pre[off..off + tb])
+            } else {
+                with_scratch(&TILE, tb, |tile| {
+                    if g.planes == 2 {
+                        g.gather_pairs(c, pre, tile);
+                    } else {
+                        g.gather(c, pre, tile);
+                    }
+
+                    code(c, tile)
+                })
+            };
+
+            match r {
+                Ok(v) => *parts[c as usize].lock().unwrap() = Some(v),
+                Err(_) => failed.store(true, Ordering::Relaxed),
             }
         });
 
@@ -2659,26 +2709,25 @@ impl Encoder<'_> {
             a.dtype
         };
 
-        // a complex array's planes are made here; any other array's bytes are
+        // a complex array's planes are made only where both are stored whole
+        // (N-D tiles take theirs from the pairs); any other array's bytes are
         // its own, read in place (C++ shares the buffer): copying a large
         // array to relabel its shape cost a pass over it on every save
-        let planes = if a.complex {
+        let split = || -> Result<Option<NdArray>> {
+            if !a.complex {
+                return Ok(None);
+            }
+
             let mut p = NdArray::make(dt, &[2, numel as u64], Order::RowMajor, false)?;
-            let half = p.bytes_mut().split_at_mut(numel * es);
-            ndops::split_complex(a.bytes(), half.0, half.1, numel, es);
-            Some(p)
-        } else {
-            None
-        };
-        let pre: &[u8] = match &planes {
-            Some(p) => p.bytes(),
-            None => a.bytes(),
+            let (re, im) = p.bytes_mut().split_at_mut(numel * es);
+            ndops::split_complex(a.bytes(), re, im, numel, es);
+            Ok(Some(p))
         };
 
         let zip = !self.o.compression.is_empty() && numel as u64 > self.o.compress_min;
 
         if !zip {
-            let pre = match planes {
+            let pre = match split()? {
                 Some(p) => p,
                 None => {
                     let mut p = (*a).clone();
@@ -2716,6 +2765,12 @@ impl Encoder<'_> {
             block_chunks(&a.dims, es, self.o.block_bytes, keep)
         } else {
             self.o.chunks.clone()
+        };
+
+        let planes = if cs.len() > 1 { None } else { split()? };
+        let pre: &[u8] = match &planes {
+            Some(p) => p.bytes(),
+            None => a.bytes(),
         };
 
         if !cs.is_empty() {
