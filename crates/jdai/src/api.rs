@@ -462,6 +462,10 @@ pub fn load_bytes(p: &[u8], o: &LoadOptions) -> Result<Value> {
         format_of_bytes(p)
     };
 
+    if let Some(r) = load_in_place(p, f, o) {
+        return r;
+    }
+
     // a JSON-Mmap table leads the document: read through it. The format is
     // re-sniffed from the byte after the table (a table and its document can
     // be of different formats, and a table of JSON records sniffs as BJData:
@@ -544,6 +548,62 @@ pub fn load_bytes(p: &[u8], o: &LoadOptions) -> Result<Value> {
         select_keys(&v, &o.keys)
     };
     finish(v, o)
+}
+
+/// [`load_bytes`] for BJData and UBJSON whose compressed payloads are decoded
+/// where they are in `p`, not copied from it first (C++ `load_bytes`'s
+/// `payloads`). `None`: nothing to gain, or the document must be read through
+/// its JSON-Mmap table.
+fn load_in_place(p: &[u8], f: Format, o: &LoadOptions) -> Option<Result<Value>> {
+    if !o.decode
+        || !matches!(f, Format::Bjdata | Format::Ubjson)
+        || o.binary.zero_copy
+        || o.binary.input_owner.is_some()
+    {
+        return None;
+    }
+
+    let table = o.mmap && f == Format::Bjdata;
+    let mut doc = p;
+
+    if table {
+        let mut lead = p.iter().filter(|c| **c != b'N');
+
+        if lead.next() == Some(&b'[') && lead.next() == Some(&b'[') {
+            if !o.keys.is_empty() {
+                return None;
+            }
+
+            match alone_after_table(p, f, o)? {
+                (from, to, false) => doc = &p[from..to],
+                _ => return None,
+            }
+        }
+    }
+
+    let mut r = o.binary.clone();
+    r.ubjson |= f == Format::Ubjson;
+    let mark = Arc::new(Owner::owned(Vec::new()));
+    let (v, several) = match bjdata::parse_in_place(doc, &r, &mark) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+
+    // the first of several roots may be, or hold, a table
+    if several && table && doc.len() == p.len() {
+        return None;
+    }
+
+    let v = if o.keys.is_empty() {
+        v
+    } else {
+        select_keys(&v, &o.keys)
+    };
+    let input = jdata::InPlace {
+        mark: &mark,
+        p: doc,
+    };
+    Some(jdata::decode_in_place(v, &o.jdata, input))
 }
 
 /// Where the document that a JSON-Mmap table at the start of `p` describes
@@ -2370,6 +2430,127 @@ mod tests {
         assert!(one.get("small").is_some() && one.get("big").is_none());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn payloads_decoded_in_the_input_give_what_copied_ones_do() {
+        // noise, so that a payload is large enough to stay in the input
+        let n = 64 * 64 * 32usize;
+        let mut a = NdArray::make(DType::Single, &[64, 64, 32], Order::RowMajor, false).unwrap();
+        let mut x = 1u32;
+        for b in a.bytes_mut() {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *b = (x >> 24) as u8 & 0x3f;
+        }
+        let raw = NdArray::from_buffer(
+            DType::UInt8,
+            vec![4 * n as u64],
+            Order::RowMajor,
+            false,
+            Buffer::copy_of(a.bytes()),
+        );
+        let raw = Value::nd(raw.unwrap());
+        let one = Value::map(vec![("x".to_string(), Value::nd(a))]);
+        let save = |v: &Value, f: Format, table: bool, chunks: &[u64]| {
+            let mut o = SaveOptions {
+                format: f,
+                ..Default::default()
+            };
+            o.jdata.compression = "lz4".into();
+            o.jdata.shuffle = -1;
+            o.jdata.chunks = chunks.to_vec();
+            if table {
+                o.mmap = MmapMode::On;
+            }
+            save_bytes(v, &o).unwrap()
+        };
+        let plain = |v: &Value| bjwrite::dump(v, &WriteOptions::default()).unwrap();
+        let s = |t: &str| Value::string(t);
+        let zip = |data: Value, more: Vec<(String, Value)>| {
+            let mut m = vec![
+                ("_ArrayType_".to_string(), s("uint8")),
+                (
+                    "_ArraySize_".to_string(),
+                    Value::list(vec![Value::number(DType::Double, 4.0 * n as f64)]),
+                ),
+                ("_ArrayZipType_".to_string(), s("base64")),
+                ("_ArrayZipData_".to_string(), data),
+            ];
+            m.extend(more);
+            Value::map(m)
+        };
+        let whole = save(&one, Format::Bjdata, false, &[]);
+        let docs = [
+            whole.clone(),
+            save(&one, Format::Bjdata, false, &[40, 40, 32]),
+            save(&one, Format::Bjdata, true, &[]),
+            save(&one, Format::Ubjson, false, &[]),
+            // two documents, and one after an array of arrays
+            [&whole[..], &whole[..]].concat(),
+            [&b"[[U\x01]]"[..], &whole[..]].concat(),
+            // payloads that no annotated array holds
+            plain(&Value::map(vec![(
+                "_ArrayZipData_".to_string(),
+                raw.clone(),
+            )])),
+            plain(&Value::list(vec![Value::map(vec![
+                (
+                    "_ArrayZipData_".to_string(),
+                    Value::list(vec![raw.clone(), s("a")]),
+                ),
+                ("b".to_string(), one.clone()),
+            ])])),
+            // one in a list without _ArrayChunks_, one in an object, a wrong one
+            plain(&zip(Value::list(vec![raw.clone()]), vec![])),
+            plain(&zip(
+                Value::map(vec![("_ArrayZipData_".to_string(), raw.clone())]),
+                vec![],
+            )),
+            plain(&zip(raw.clone(), vec![])),
+            plain(&Value::map(vec![(
+                "_ByteStream_".to_string(),
+                Value::map(vec![("_ArrayZipData_".to_string(), raw.clone())]),
+            )])),
+            whole[..whole.len() - 9].to_vec(),
+        ];
+        let (mut read, mut left) = (0, 0);
+
+        for (k, z) in docs.iter().enumerate() {
+            let f = if k == 3 {
+                Format::Ubjson
+            } else {
+                Format::Bjdata
+            };
+
+            for keys in [vec![], vec!["x".to_string()], vec!["nothing".to_string()]] {
+                for decode in [true, false] {
+                    let o = LoadOptions {
+                        format: f,
+                        keys: keys.clone(),
+                        decode,
+                        ..Default::default()
+                    };
+                    let mut viewing = o.clone();
+                    // (views of an owner that keeps the input: not `load_in_place`)
+                    let owner = Arc::new(Owner::owned(z.clone()));
+                    viewing.binary.input_owner = Some(Arc::clone(&owner));
+                    let (r, want) = (load_bytes(z, &o), load_bytes(owner.bytes(), &viewing));
+                    left += usize::from(load_in_place(z, f, &o).is_none());
+
+                    match (r, want) {
+                        (Ok(r), Ok(want)) => {
+                            read += 1;
+                            assert!(!has_view(&r), "{k} {keys:?}");
+                            assert!(plain(&r) == plain(&want), "{k} {keys:?}");
+                        }
+                        (Err(r), Err(want)) => assert_eq!(r.to_string(), want.to_string()),
+                        (r, want) => panic!("{k} {keys:?}: {} {}", r.is_ok(), want.is_ok()),
+                    }
+                }
+            }
+        }
+
+        assert!(read > 50 && left < docs.len() * 6 / 4 * 3, "{read} {left}");
     }
 
     #[test]

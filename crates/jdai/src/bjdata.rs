@@ -250,9 +250,15 @@ pub(crate) struct Reader<'a> {
     /// The path of the value being read, `$` at the root (recording only).
     path: String,
     /// Reading a member whose name says its arrays are a payload to decode:
-    /// they are given as views of the input (events only; C++ `zip`).
+    /// they are given as views of the input (C++ `zip`).
     zip: bool,
+    /// [`parse_in_place`]'s mark, the owner of the payloads left in the input.
+    mark: Option<&'a Arc<Owner>>,
 }
+
+/// Payloads from this size on are left in the input by [`parse_in_place`]: a
+/// smaller one costs little to copy.
+const IN_PLACE: usize = 64 << 10;
 
 impl Reader<'_> {
     pub(crate) fn new<'a>(p: &'a [u8], at: usize, o: &'a ReadOptions) -> Reader<'a> {
@@ -267,6 +273,7 @@ impl Reader<'_> {
             table: None,
             path: String::new(),
             zip: false,
+            mark: None,
         }
     }
 
@@ -345,6 +352,7 @@ impl Reader<'_> {
         // the key keeps its bytes: a BJData/UBJSON object key that holds bytes
         // which are not UTF-8 round-trips exactly, as C++'s std::string does
         let key = Key::from(self.text_bytes()?);
+        self.zip = self.mark.is_some() && key.as_bytes() == b"_ArrayZipData_";
 
         if typed == 0 {
             self.value_after_key()?;
@@ -687,6 +695,22 @@ impl Reader<'_> {
             let s = string_at(self.p, self.at, bytes);
             self.at += bytes;
             return Ok(Value::string_bytes(s));
+        }
+
+        // a compressed payload, for the caller to decode where it is
+        if let Some(mark) = self
+            .mark
+            .filter(|_| self.zip && bytes >= IN_PLACE && matches!(dt, DType::UInt8 | DType::Byte))
+        {
+            let buf = Buffer::view(Arc::clone(mark), self.at, bytes);
+            self.at += bytes;
+            return Ok(Value::nd(NdArray {
+                dtype: dt,
+                dims,
+                order,
+                complex: false,
+                buf,
+            }));
         }
 
         // a zero-copy view into the input (C++ bjdata_read.cpp's typed_array:
@@ -1980,7 +2004,27 @@ pub fn parse_at(p: &[u8], o: &ReadOptions) -> Result<(Value, usize)> {
 ///
 /// [`Error::Malformed`] with the byte offset when the bytes are not documents.
 pub fn parse(p: &[u8], o: &ReadOptions) -> Result<Value> {
-    let mut r = Reader::new(p, 0, o);
+    Ok(parse_roots(Reader::new(p, 0, o))?.0)
+}
+
+/// [`parse`] without copying the large compressed payloads (`_ArrayZipData_`):
+/// each is a view of `mark`, which holds no bytes, at the payload's offset in
+/// `p`. Only [`InPlace`](crate::jdata::InPlace) can read them, so the caller
+/// decodes or copies every one before the value goes anywhere else. Also tells
+/// whether there is more than one root.
+pub(crate) fn parse_in_place(
+    p: &[u8],
+    o: &ReadOptions,
+    mark: &Arc<Owner>,
+) -> Result<(Value, bool)> {
+    parse_roots(Reader {
+        mark: Some(mark),
+        ..Reader::new(p, 0, o)
+    })
+}
+
+/// Every root the reader has, a list of them when there are several (the flag).
+fn parse_roots(mut r: Reader<'_>) -> Result<(Value, bool)> {
     let mut docs = Vec::new();
 
     loop {
@@ -1998,9 +2042,9 @@ pub fn parse(p: &[u8], o: &ReadOptions) -> Result<Value> {
     }
 
     Ok(if docs.len() == 1 {
-        docs.pop().expect("one document")
+        (docs.pop().expect("one document"), false)
     } else {
-        Value::list(docs)
+        (Value::list(docs), true)
     })
 }
 

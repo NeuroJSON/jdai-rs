@@ -23,7 +23,7 @@ use crate::chunks::{Grid, Strips};
 use crate::dtype::DType;
 use crate::error::{Error, Result};
 use crate::ndops;
-use crate::value::{try_zeroed_vec, Buffer, Key, NdArray, Order, Value};
+use crate::value::{try_zeroed_vec, Buffer, Key, NdArray, Order, Owner, Value};
 
 /// One node's slot in a parallel decode: the decoded array, or `None` for a
 /// byte stream, once its worker is done (an `Err` carries the failure).
@@ -563,12 +563,88 @@ impl Payload<'_> {
     }
 }
 
-fn payload_of(z: &Value) -> Result<Payload<'_>> {
+/// The input that a document's large compressed payloads were left in (see
+/// [`parse_in_place`](crate::bjdata::parse_in_place)).
+#[derive(Clone, Copy)]
+pub(crate) struct InPlace<'a> {
+    /// The owner that marks such a payload.
+    pub(crate) mark: &'a Arc<Owner>,
+    /// The bytes that were parsed.
+    pub(crate) p: &'a [u8],
+}
+
+impl<'a> InPlace<'a> {
+    /// The bytes of a payload left in the input; `None` for any other array.
+    fn bytes(&self, a: &NdArray) -> Option<&'a [u8]> {
+        match &a.buf {
+            Buffer::View { owner, off, len } if Arc::ptr_eq(owner, self.mark) => {
+                Some(&self.p[*off..*off + *len])
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a payload in `v` was left in the input; `strays`: only those
+    /// that no annotated array holds, which decoding will not read.
+    fn any(&self, v: &Value, strays: bool) -> bool {
+        crate::stack::guard(|| match v {
+            Value::Nd(a) => self.bytes(a).is_some(),
+            Value::Array(l) => l.items.iter().any(|x| self.any(x, strays)),
+            Value::Object(m) => {
+                !(strays && Decoder::job_node(v)) && m.iter().any(|(_, x)| self.any(x, strays))
+            }
+            _ => false,
+        })
+    }
+
+    /// `v` with the payloads left in the input copied from it (`strays` as for
+    /// [`any`](Self::any)).
+    pub(crate) fn copied(&self, v: Value, strays: bool) -> Value {
+        if self.any(&v, strays) {
+            self.copy(v, strays)
+        } else {
+            v
+        }
+    }
+
+    fn copy(&self, v: Value, strays: bool) -> Value {
+        if strays && Decoder::job_node(&v) {
+            return v;
+        }
+
+        crate::stack::guard(|| match v {
+            Value::Nd(a) => {
+                let mut a = Arc::unwrap_or_clone(a);
+                if let Some(b) = self.bytes(&a) {
+                    a.buf = Buffer::copy_of(b);
+                }
+                Value::Nd(Arc::new(a))
+            }
+            Value::Array(l) => {
+                let mut l = Arc::unwrap_or_clone(l);
+                for x in &mut l.items {
+                    *x = self.copy(std::mem::take(x), strays);
+                }
+                Value::Array(Arc::new(l))
+            }
+            Value::Object(m) => {
+                let mut m = Arc::unwrap_or_clone(m);
+                for (_, x) in m.iter_mut() {
+                    *x = self.copy(std::mem::take(x), strays);
+                }
+                Value::Object(Arc::new(m))
+            }
+            other => other,
+        })
+    }
+}
+
+fn payload_of<'v>(z: &'v Value, input: Option<InPlace<'v>>) -> Result<Payload<'v>> {
     if let Some(a) = z.ndarray_ref() {
         if a.dtype.size() == 1 && !a.complex {
             // borrow the array's bytes: no copy of the payload
             return Ok(Payload {
-                p: Cow::Borrowed(a.bytes()),
+                p: Cow::Borrowed(input.and_then(|i| i.bytes(a)).unwrap_or_else(|| a.bytes())),
                 text: false,
             });
         }
@@ -594,7 +670,11 @@ fn payload_of(z: &Value) -> Result<Payload<'_>> {
 
     if !z.is_null() {
         let mut d = Vec::new();
-        numbers(z, &mut d)?;
+        match input {
+            // (a list may hold payloads left in the input)
+            Some(i) if i.any(z, false) => numbers(&i.copied(z.clone(), false), &mut d)?,
+            _ => numbers(z, &mut d)?,
+        }
         return Ok(Payload {
             p: Cow::Owned(d.iter().map(|&x| (x as i64 & 0xFF) as u8).collect()),
             text: false,
@@ -833,6 +913,7 @@ fn tile_into(
     dt: DType,
     planes: usize,
     fill: Option<&Value>,
+    input: Option<InPlace<'_>>,
 ) -> Result<()> {
     let bytes = dst.len();
     let pb = bytes / planes;
@@ -875,7 +956,7 @@ fn tile_into(
         }
     }
 
-    let z = payload_of(el)?;
+    let z = payload_of(el, input)?;
     inflate_into(method, &z, dst, bytes, shuffle_bytes, bytes)
 }
 
@@ -1044,6 +1125,8 @@ fn text_of_chars(u: &[f64], from: usize, n: usize, step: usize) -> String {
 /// The decoder: turns annotated nodes back into native values.
 struct Decoder<'a, 'b> {
     o: &'a DecodeOptions,
+    /// Where payloads were left, when they were not copied.
+    input: Option<InPlace<'a>>,
     /// Arrays decoded ahead, in parallel, in the order `any` meets them (C++
     /// `Decoder::pre`, mutable there as here): the next result for each job
     /// node, taken as the walk reaches it. `None`: decode inline.
@@ -1169,7 +1252,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
         let ch = jdata_field(a, "_ArrayChunks_").filter(|_| zd.is_array());
 
         let Some(ch) = ch else {
-            let z = payload_of(zd)?;
+            let z = payload_of(zd, self.input)?;
             return if planes == 2 {
                 joined(dst, es, |two| {
                     inflate_into(method, &z, two, total, shuffle, total)
@@ -1213,6 +1296,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
         fill: Option<&Value>,
     ) -> Result<()> {
         let (es, ntiles, total) = (g.es, g.ntiles, dst.len());
+        let input = self.input;
         let tile_bytes = |c: usize| g.tile_numel(c as u64) as usize * es * g.planes;
         let failed = AtomicBool::new(false);
         let check = |r: Result<()>| {
@@ -1241,10 +1325,10 @@ impl<'a, 'b> Decoder<'a, 'b> {
                 let mut part = parts[c].lock().unwrap();
                 let el = &items[c];
                 check(if g.planes == 1 {
-                    tile_into(el, method, shuffle, &mut part, es, dt, 1, fill)
+                    tile_into(el, method, shuffle, &mut part, es, dt, 1, fill, input)
                 } else {
                     with_scratch(&TILE, part.len(), |tile| {
-                        tile_into(el, method, shuffle, tile, es, dt, 2, fill)?;
+                        tile_into(el, method, shuffle, tile, es, dt, 2, fill, input)?;
                         let (re, im) = tile.split_at(tile.len() / 2);
                         ndops::join_pairs(re, im, &mut part, es);
                         Ok(())
@@ -1262,7 +1346,9 @@ impl<'a, 'b> Decoder<'a, 'b> {
                 }
 
                 check(with_scratch(&TILE, tile_bytes(c), |tile| {
-                    tile_into(&items[c], method, shuffle, tile, es, dt, g.planes, fill)?;
+                    tile_into(
+                        &items[c], method, shuffle, tile, es, dt, g.planes, fill, input,
+                    )?;
                     g.put(c as u64, tile, &lo, &g.full, &out);
                     Ok(())
                 }));
@@ -1444,6 +1530,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
             let tile_bytes = |c: u64| g.tile_numel(c) as usize * es * planes;
             let out = Strips::new(r.bytes_mut(), &dims);
             let problem = Mutex::new(None);
+            let input = self.input;
 
             // the chunks are fetched here, some at a time, and decoded on threads
             for some in need.chunks(8 * threads().max(1)) {
@@ -1464,7 +1551,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
                 on_threads(some.len(), bytes, |k| {
                     let c = some[k];
                     let r = with_scratch(&TILE, tile_bytes(c), |tile| {
-                        tile_into(&els[k], &method, shuffle, tile, es, dt, planes, fill)?;
+                        tile_into(&els[k], &method, shuffle, tile, es, dt, planes, fill, input)?;
                         g.put(c, tile, &lo, &hi, &out);
                         Ok(())
                     });
@@ -1777,7 +1864,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
             v.resize(total / 8, 0.0);
 
             let mut buf = try_zeroed_vec(total)?;
-            let z = payload_of(zd)?;
+            let z = payload_of(zd, self.input)?;
             inflate_into(method, &z, &mut buf, total, 0, total)?;
 
             if big {
@@ -1992,7 +2079,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
         } else {
             Value::Null
         };
-        let z = payload_of(if inner { &dec } else { b })?;
+        let z = payload_of(if inner { &dec } else { b }, self.input)?;
         let mut r = NdArray::make(DType::Byte, &[z.n() as u64], Order::RowMajor, false)?;
 
         if z.n() != 0 {
@@ -3105,8 +3192,20 @@ fn kept(x: &Value, y: &Value) -> bool {
 ///
 /// When an annotated node is damaged.
 pub fn decode(v: &Value, o: &DecodeOptions) -> Result<Value> {
+    decode_from(v, o, None)
+}
+
+/// [`decode`] for a value whose large payloads were left in the input; the
+/// result holds none of them.
+pub(crate) fn decode_in_place(v: Value, o: &DecodeOptions, input: InPlace<'_>) -> Result<Value> {
+    let v = input.copied(v, true);
+    Ok(input.copied(decode_from(&v, o, Some(input))?, false))
+}
+
+fn decode_from(v: &Value, o: &DecodeOptions, input: Option<InPlace<'_>>) -> Result<Value> {
     let d = Decoder {
         o,
+        input,
         pre: Cell::new(None),
         next_pre: Cell::new(0),
     };
@@ -3131,6 +3230,7 @@ pub fn decode(v: &Value, o: &DecodeOptions) -> Result<Value> {
 
         let dk = Decoder {
             o,
+            input,
             pre: Cell::new(None),
             next_pre: Cell::new(0),
         };
@@ -3201,6 +3301,7 @@ pub fn decode_many(nodes: &[&Value], o: &DecodeOptions) -> Result<(Vec<Value>, V
 
         let d = Decoder {
             o,
+            input: None,
             pre: Cell::new(None),
             next_pre: Cell::new(0),
         };
@@ -3244,6 +3345,7 @@ pub fn decode_array(v: &Value, o: &DecodeOptions) -> Result<Option<Value>> {
 
     Decoder {
         o,
+        input: None,
         pre: Cell::new(None),
         next_pre: Cell::new(0),
     }
@@ -3272,6 +3374,7 @@ pub fn decode_region(
 
     Decoder {
         o,
+        input: None,
         pre: Cell::new(None),
         next_pre: Cell::new(0),
     }

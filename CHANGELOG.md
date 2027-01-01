@@ -9,6 +9,11 @@ The speed-ups made in the C++ jdai after its 0.3.1.
 - **Compressed arrays save and load faster**: zstd compresses 2.5 to 4 times faster at levels 1 to 3
   and decompresses 1.2 to 1.8 times faster, lz4 decompresses 1.2 to 6 times faster, and the byte
   shuffle takes a third to a sixth of its time.
+- **BJData loads from memory** (`load_bytes`) decode large compressed arrays where they are in the
+  input, without copying them first, and a loaded array's memory is ready for the next one: with the
+  faster copies of the decoders, 16 MB arrays load 1.8 to 2.7 times faster (8 threads) and tiled
+  volumes 1.2 to 1.4 times. Up to 64 MiB of freed array memory is not offered back to the system
+  until another large array is freed (`set_buffer_cache(0)` keeps none).
 - **Complex arrays** are split and joined chunk by chunk: they save 2 to 4 times and load 4 to 5
   times faster.
 - **Arrays in N-D tiles** load 1.7 to 2.3 times faster: threads place the tiles as they decode them,
