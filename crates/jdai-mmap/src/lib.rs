@@ -331,12 +331,25 @@ pub fn check_fits_memory(len: usize) -> io::Result<()> {
 /// new memory page by page.
 struct Cache {
     /// The latest freed last.
-    spare: Vec<memmap2::MmapMut>,
+    spare: Vec<Spare>,
     /// The bytes of `spare`.
     held: usize,
     /// The most `held` may be.
     max: usize,
 }
+
+/// A freed mapping.
+struct Spare {
+    map: memmap2::MmapMut,
+    /// Whether the kernel was told that it may take the pages back (Linux):
+    /// then each must be written before the mapping is used again.
+    given: bool,
+}
+
+/// The latest freed mapping up to this size is not given to the kernel until
+/// another is freed, so a program that loads one array after another finds its
+/// memory ready.
+const KEPT: usize = 64 << 20;
 
 /// The most the cache holds unless [`set_buffer_cache`] says otherwise.
 const CACHE_DEFAULT: usize = if cfg!(target_pointer_width = "64") {
@@ -354,11 +367,11 @@ static CACHE: Mutex<Cache> = Mutex::new(Cache {
 impl Cache {
     /// Take the oldest mappings out until at most `most` bytes are held; the
     /// caller unmaps them, outside the lock.
-    fn shrink(&mut self, most: usize) -> Vec<memmap2::MmapMut> {
+    fn shrink(&mut self, most: usize) -> Vec<Spare> {
         let mut k = 0;
 
         while self.held > most {
-            self.held -= self.spare[k].len();
+            self.held -= self.spare[k].map.len();
             k += 1;
         }
 
@@ -367,17 +380,49 @@ impl Cache {
 
     /// The smallest mapping of `span` to 1.25 `span` bytes, the latest freed
     /// among equals.
-    fn take(&mut self, span: usize) -> Option<memmap2::MmapMut> {
+    fn take(&mut self, span: usize) -> Option<Spare> {
         let (k, _) = self
             .spare
             .iter()
             .enumerate()
             .rev()
-            .filter(|(_, m)| m.len() >= span && m.len() - span <= span / 4)
-            .min_by_key(|(_, m)| m.len())?;
+            .filter(|(_, m)| m.map.len() >= span && m.map.len() - span <= span / 4)
+            .min_by_key(|(_, m)| m.map.len())?;
         let m = self.spare.remove(k);
-        self.held -= m.len();
+        self.held -= m.map.len();
         Some(m)
+    }
+
+    /// Keep a mapping, and give the one freed before it to the kernel, or this
+    /// one when it is large.
+    fn keep(&mut self, map: memmap2::MmapMut) {
+        if let Some(last) = self.spare.last_mut() {
+            last.give();
+        }
+
+        let mut m = Spare { map, given: false };
+
+        if m.map.len() > KEPT {
+            m.give();
+        }
+
+        self.held += m.map.len();
+        self.spare.push(m);
+    }
+}
+
+impl Spare {
+    /// Let the kernel take the pages back when memory runs short.
+    fn give(&mut self) {
+        #[cfg(target_os = "linux")]
+        if !self.given {
+            self.given = true;
+            // SAFETY: the range is the whole of this private anonymous mapping,
+            // which nothing borrows any more. Its contents are not relied on:
+            // `reuse_or_zeroed` writes every page before it hands them out,
+            // after which the kernel leaves them alone.
+            let _ = unsafe { self.map.unchecked_advise(memmap2::UncheckedAdvice::Free) };
+        }
     }
 }
 
@@ -444,13 +489,17 @@ impl AnonBuf {
 
         // (only Linux writes to it here)
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        if let Some(mut map) = old {
-            // the kernel may take back a page given to it (see `drop`) until
+        if let Some(Spare { mut map, given }) = old {
+            // the kernel may take back a page given to it (see `give`) until
             // the page is written: one write each, and the contents stay
             #[cfg(target_os = "linux")]
-            for b in map.iter_mut().step_by(PAGE) {
-                *b = 0;
+            if given {
+                for b in map.iter_mut().step_by(PAGE) {
+                    *b = 0;
+                }
             }
+            #[cfg(not(target_os = "linux"))]
+            let _ = given;
 
             let addr = map.as_ptr() as usize;
             let off = (HUGE - addr % HUGE) % HUGE;
@@ -506,23 +555,12 @@ impl Drop for AnonBuf {
             return;
         }
 
-        // the kernel may take its pages back when memory runs short
-        #[cfg(target_os = "linux")]
-        {
-            // SAFETY: the range is the whole of this private anonymous mapping,
-            // which nothing borrows any more. Its contents are not relied on:
-            // `reuse_or_zeroed` writes every page before it hands them out,
-            // after which the kernel leaves them alone.
-            let _ = unsafe { m.unchecked_advise(memmap2::UncheckedAdvice::Free) };
-        }
-
         if let Ok(mut c) = CACHE.lock() {
             // (the limit may have changed since)
             if m.len() <= c.max {
                 let room = c.max - m.len();
                 let old = c.shrink(room);
-                c.held += m.len();
-                c.spare.push(m);
+                c.keep(m);
                 drop(c);
                 drop(old);
             }
@@ -602,6 +640,14 @@ mod tests {
         let (pa, pb) = (at(&a), at(&b));
         drop(a);
         drop(b);
+
+        // only the latest is not given to the kernel
+        let given = |p: usize| {
+            let c = CACHE.lock().unwrap();
+            let at = |m: &Spare| p.wrapping_sub(m.map.as_ptr() as usize) < HUGE;
+            c.spare.iter().find(|m| at(m)).unwrap().given
+        };
+        assert!(!cfg!(target_os = "linux") || (given(pa) && !given(pb)));
 
         // both are kept, and the smallest that fits is taken
         let (a, fresh) = AnonBuf::reuse_or_zeroed(39 << 20).unwrap();
