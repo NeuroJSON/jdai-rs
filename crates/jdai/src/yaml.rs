@@ -2530,7 +2530,7 @@ pub fn dump(v: &Value, o: &YamlWriteOptions) -> Result<String> {
 /// Write a YAML file.
 pub fn save(path: &str, v: &Value, o: &YamlWriteOptions) -> Result<()> {
     let text = dump(v, o)?;
-    Ok(std::fs::write(path, text)?)
+    crate::api::write_pieces(path, &[text.as_bytes()])
 }
 
 // ----------------------------------------------------------------------

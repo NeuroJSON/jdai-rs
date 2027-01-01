@@ -465,9 +465,9 @@ fn multi_frame_parallel_shape() {
 
     // and the parallel decoder really took the stream: the serial fallback
     // writes the same bytes, so only the counter tells the two apart
-    let before = super::decode::PARALLEL_DECODES.load(std::sync::atomic::Ordering::Relaxed);
+    let before = super::decode::PARALLEL_DECODES.get();
     assert_eq!(zstd_decompress(&stream, 0).unwrap(), want);
-    let after = super::decode::PARALLEL_DECODES.load(std::sync::atomic::Ordering::Relaxed);
+    let after = super::decode::PARALLEL_DECODES.get();
     assert_eq!(
         after - before,
         1,
@@ -493,9 +493,9 @@ fn decompress_into_unshuffles_in_parallel() {
     stream.extend_from_slice(&zstd_compress(&shuffled[half..], 3));
 
     let mut dst = vec![0u8; data.len()];
-    let before = super::decode::PARALLEL_DECODES.load(std::sync::atomic::Ordering::Relaxed);
+    let before = super::decode::PARALLEL_DECODES.get();
     assert!(zstd_decompress_into(&stream, &mut dst, es));
-    let after = super::decode::PARALLEL_DECODES.load(std::sync::atomic::Ordering::Relaxed);
+    let after = super::decode::PARALLEL_DECODES.get();
     assert_eq!(
         after - before,
         1,

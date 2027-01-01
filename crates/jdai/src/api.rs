@@ -1201,7 +1201,8 @@ pub fn load_zero_copy(path: &str, o: &LoadOptions) -> Result<Value> {
 }
 
 /// Write a value to a file: the format from `o.format`, else the path
-/// extension, else BJData (C++ `jdai::save`, written with `std::fs`).
+/// extension, else BJData (C++ `jdai::save`). A file that is there already is
+/// replaced in one step: when the save fails, it is unchanged.
 ///
 /// A JSON-Mmap table leads the document when [`SaveOptions::mmap`] is
 /// [`MmapMode::On`], or — by default — for the
@@ -1234,26 +1235,15 @@ pub fn save(path: &str, v: &Value, o: &SaveOptions) -> Result<()> {
         MmapMode::Off
     };
 
-    // A file this process has mapped is replaced through a temporary file and
-    // a rename, never truncated or rewritten in place: the live zero-copy view
-    // keeps the old inode — stable, never faulting, never silently changed —
-    // and the path gets the new bytes in one step. C++ `save` truncates in
-    // place, which would fault the mapping's pages past the new end.
-    let mapped = jdai_mmap::is_mapped(std::path::Path::new(path));
-    let tmp = format!("{path}.save-tmp");
-    let out: &str = if mapped { tmp.as_str() } else { path };
+    write_save(path, v, &so)
+}
 
-    let r = write_save(out, v, &so);
-    match r {
-        Ok(()) if mapped => std::fs::rename(&tmp, path).map_err(Error::Io),
-        Ok(()) => Ok(()),
-        Err(e) => {
-            if mapped {
-                let _ = std::fs::remove_file(&tmp);
-            }
-            Err(e)
-        }
-    }
+/// Write `pieces` as the file `path`, over an old one through a new file and a
+/// rename: a save that fails leaves the old file, and live zero-copy views of
+/// it keep their bytes.
+pub(crate) fn write_pieces(path: &str, pieces: &[&[u8]]) -> Result<()> {
+    let threads = jdai_codecs::parallel::threads();
+    jdai_mmap::write_file(std::path::Path::new(path), pieces, threads).map_err(Error::Io)
 }
 
 /// The bytes of `save`, written to `path`: a top-level native array's payload
@@ -1288,11 +1278,7 @@ fn write_save(path: &str, v: &Value, so: &SaveOptions) -> Result<()> {
 
             if in_order && untransformed && a.numel() > 0 {
                 let header = bjwrite::dump_header_only(v, &so.binary)?;
-                let mut f = std::fs::File::create(path).map_err(Error::Io)?;
-                std::io::Write::write_all(&mut f, &header).map_err(Error::Io)?;
-                std::io::Write::write_all(&mut f, a.bytes()).map_err(Error::Io)?;
-
-                return Ok(());
+                return write_pieces(path, &[&header, a.bytes()]);
             }
         }
     }
@@ -1311,17 +1297,13 @@ fn write_save(path: &str, v: &Value, so: &SaveOptions) -> Result<()> {
         } else {
             Vec::new()
         };
-        let mut f = std::fs::File::create(path).map_err(Error::Io)?;
-        std::io::Write::write_all(&mut f, &head).map_err(Error::Io)?;
-        for piece in &pieces {
-            std::io::Write::write_all(&mut f, piece.bytes()).map_err(Error::Io)?;
-        }
-        return Ok(());
+        let mut all: Vec<&[u8]> = Vec::with_capacity(pieces.len() + 1);
+        all.push(&head);
+        all.extend(pieces.iter().map(|p| p.bytes()));
+        return write_pieces(path, &all);
     }
 
-    std::fs::write(path, save_bytes(v, so)?)?;
-
-    Ok(())
+    write_pieces(path, &[&save_bytes(v, so)?])
 }
 
 /// Replace the value at `target` in a JSON-Mmap file with `v`, returning the
@@ -1749,9 +1731,7 @@ pub fn update(path: &str, target: &str, v: &Value, o: &SaveOptions) -> Result<()
     }
 
     let bytes = std::fs::read(path)?;
-    std::fs::write(path, update_bytes(&bytes, target, v, &uo)?)?;
-
-    Ok(())
+    write_pieces(path, &[&update_bytes(&bytes, target, v, &uo)?])
 }
 
 /// The share of a file's bytes after its document (values and chunks moved by

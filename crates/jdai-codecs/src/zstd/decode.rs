@@ -26,12 +26,15 @@ fn corrupt(what: &str) -> BadData {
     BadData(format!("zstd: {}", what))
 }
 
-/// How many streams the parallel frame decoder took as a whole. The serial
-/// fallback writes the same bytes, so only a counter tells the two paths
-/// apart; tests read it to prove the fast path really runs.
 #[cfg(test)]
-pub static PARALLEL_DECODES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    /// How many streams the parallel frame decoder took as a whole. The serial
+    /// fallback writes the same bytes, so only a counter tells the two paths
+    /// apart; tests read it to prove the fast path really runs.
+    /// (each test runs on a thread of its own, so they do not count each
+    /// other's)
+    pub static PARALLEL_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// A decoding state for sequences: the code's value base and extra bits, and
 /// the next state.
@@ -858,7 +861,7 @@ fn decode_frames(p: &[u8], tasks: Vec<(usize, &mut [u8])>, total: usize) -> bool
     }
 
     #[cfg(test)]
-    PARALLEL_DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PARALLEL_DECODES.set(PARALLEL_DECODES.get() + 1);
 
     let ok = std::sync::atomic::AtomicBool::new(true);
     let tasks = std::sync::Mutex::new(tasks.into_iter());

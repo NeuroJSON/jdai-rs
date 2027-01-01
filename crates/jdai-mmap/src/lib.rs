@@ -17,9 +17,9 @@
 //! `#![forbid(unsafe_code)]` and reach such memory only through this safe API.
 //!
 //! A mapping is only sound while the file it maps is not truncated, so jdai's
-//! in-place writes keep their hands off mapped files: `save` replaces a mapped
-//! path through a temporary file and a rename (the mapping keeps the old,
-//! still-valid inode), `update` truncates and rewrites and so **refuses a path
+//! in-place writes keep their hands off mapped files: `save` replaces a file
+//! through a temporary file and a rename ([`write_file`]; the mapping keeps the
+//! old, still-valid inode), `update` truncates and rewrites and so **refuses a path
 //! that has a live mapping in this process** — [`is_mapped`] is what it
 //! checks. A mapping that replaces its file through a temporary file and rename
 //! (`repack`) leaves the mapped inode intact, so it stays sound and is not
@@ -38,6 +38,9 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+
+mod save;
+pub use save::write_file;
 
 /// The live mappings of this process, by canonical file path: how many
 /// [`MappedFile`]s map it right now. An entry lives from the first mapping's

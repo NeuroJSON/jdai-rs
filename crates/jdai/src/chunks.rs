@@ -1609,7 +1609,7 @@ fn tiles_write(d: &Impl, blo: &[u64], box0: &NdArray, o: &EncodeOptions) -> Resu
         out[d.tstart..d.tstart + tb.len()].copy_from_slice(&tb);
     }
 
-    std::fs::write(&d.path, &out)?;
+    crate::api::write_pieces(&d.path, &[&out])?;
     Ok((true, w))
 }
 
