@@ -16,7 +16,9 @@ use jdai::yaml_events::YamlParser;
 use jdai::{jdata, msgpack, yaml, Result};
 use libfuzzer_sys::fuzz_target;
 
-/// Whether all of `data` is read, or None when it has too many events to tell.
+/// Whether all of `data` is read, or None when it has too many events to tell,
+/// or an array without elements but with more rows than events are made for: an
+/// error here only, as the reader of whole documents keeps it as an array.
 fn drain(
     data: &[u8],
     by: usize,
@@ -31,6 +33,12 @@ fn drain(
                 fed = (fed + by).min(data.len());
             }
             Ok(Step::End) => return Some(true),
+            Err(e)
+                if e.to_string()
+                    .contains("without elements has too many empty rows") =>
+            {
+                return None
+            }
             Err(_) => return Some(false),
         }
     }
