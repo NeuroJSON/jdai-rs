@@ -2,6 +2,27 @@
 
 The newest release comes first; the [README](README.md) introduces jdai-rs.
 
+## Unreleased
+
+The speed-ups made in the C++ jdai after its 0.3.1.
+
+- **Compressed arrays save and load faster**: zstd compresses 2.5 to 4 times faster at levels 1 to 3
+  and decompresses 1.2 to 1.8 times faster, lz4 decompresses 1.2 to 6 times faster, and the byte
+  shuffle takes a third to a sixth of its time.
+- **Complex arrays** are split and joined chunk by chunk: they save 2 to 4 times and load 4 to 5
+  times faster.
+- **Arrays in N-D tiles** load 1.7 to 2.3 times faster: threads place the tiles as they decode them,
+  for a region of an array too.
+- **A save that fails or is interrupted leaves the old file as it was**: the bytes go to a new file
+  beside it, which then takes its name, permissions and owner. A file with several names, an access
+  control list or user attributes, or in a folder that takes no new files, is still written in place.
+  On Windows, files are written in place as before.
+- **Large files are written on threads** on ext4 and XFS, from 16 MiB: 256 MiB to an SSD in 30 ms
+  instead of 52, and with lz4 in 34 ms instead of 87.
+- zstd streams of levels 1 to 3 differ from those of 0.3.1, as the C++ library's do (very regular data
+  can take a little more room); a few of the higher levels do where 0.3.1 broke a tie the other way
+  than C++. Any zstd decoder reads them all.
+
 ## jdai-rs 0.3.1 (Count Dooku)
 
 A bug fix, for programs that read files they do not trust.
