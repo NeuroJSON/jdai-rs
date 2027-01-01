@@ -116,7 +116,7 @@ pub(crate) fn decode_block(src: &[u8], dst: &mut [u8]) -> Option<usize> {
                         break;
                     }
                 } else {
-                    dst[op..op + length].copy_from_slice(&src[ip..ip + length]);
+                    wide_copy(&mut dst[op..], &src[ip..], length);
                     ip += length;
                     op += length;
                 }

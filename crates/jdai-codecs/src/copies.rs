@@ -11,10 +11,30 @@ pub(crate) fn wide_copy(dst: &mut [u8], src: &[u8], n: usize) {
     if let (Some(d), Some(s)) = (dst.first_chunk_mut::<16>(), src.first_chunk::<16>()) {
         *d = *s;
         if n > 16 {
-            dst[16..n].copy_from_slice(&src[16..n]);
+            wide_rest(dst, src, n);
         }
     } else {
         dst[..n].copy_from_slice(&src[..n]);
+    }
+}
+
+/// Runs up to this size are copied 16 bytes at a time in line: calling
+/// `memmove` costs more.
+const SHORT: usize = 128;
+
+/// [`wide_copy`] from the 16th byte on.
+#[inline]
+fn wide_rest(dst: &mut [u8], src: &[u8], n: usize) {
+    let room = n.next_multiple_of(16);
+    if n <= SHORT && room <= dst.len() && room <= src.len() {
+        for (d, s) in dst[16..room]
+            .chunks_exact_mut(16)
+            .zip(src[16..room].chunks_exact(16))
+        {
+            d.copy_from_slice(s);
+        }
+    } else {
+        dst[16..n].copy_from_slice(&src[16..n]);
     }
 }
 
@@ -27,7 +47,16 @@ pub(crate) fn match_copy(out: &mut [u8], d: usize, ml: usize, off: usize) {
     if off >= 16 && d + 16 <= out.len() {
         out.copy_within(s..s + 16, d);
         if ml > 16 {
-            match_rest(out, d, 16, ml, off);
+            let room = ml.next_multiple_of(16);
+            if ml <= SHORT && d + room <= out.len() {
+                // (each 16 bytes may repeat the 16 before them)
+                let w = &mut out[s..d + room];
+                for i in (16..room).step_by(16) {
+                    w.copy_within(i..i + 16, off + i);
+                }
+            } else {
+                match_rest(out, d, 16, ml, off);
+            }
         }
     } else {
         match_rest(out, d, 0, ml, off);
@@ -45,6 +74,26 @@ fn match_rest(out: &mut [u8], d: usize, mut i: usize, ml: usize, off: usize) {
     if off >= ml {
         out.copy_within(s + i..s + ml, d + i);
         return;
+    }
+    if let (1..=15, Some(w)) = (off, out[s..].first_chunk::<16>()) {
+        if d + ml + 16 <= out.len() {
+            // a short period: 16 bytes of it, written at every multiple of it
+            let mut p = u128::from_le_bytes(*w) & (u128::MAX >> (128 - 8 * off));
+            let mut have = off;
+            while have < 16 {
+                p |= p << (8 * have);
+                have *= 2;
+            }
+            let p = p.to_le_bytes();
+            let step = 16 / off * off;
+            let to = &mut out[d..d + ml + 16];
+            let mut k = 0;
+            while k < ml {
+                to[k..k + 16].copy_from_slice(&p);
+                k += step;
+            }
+            return;
+        }
     }
     if off < 16 {
         // a short period: byte by byte until a multiple of it is 16 or more

@@ -61,6 +61,27 @@ pub(crate) struct Strips<'a> {
     bytes: usize,
 }
 
+/// Copy a tile's row: in line when it is short, where calling `memmove` takes
+/// as long as the copy.
+#[inline]
+fn copy_row(d: &mut [u8], s: &[u8]) {
+    if s.len() > 512 {
+        d.copy_from_slice(s);
+        return;
+    }
+
+    let (d16, dr) = d.as_chunks_mut::<16>();
+    let (s16, sr) = s.as_chunks::<16>();
+
+    for (x, y) in d16.iter_mut().zip(s16) {
+        *x = *y;
+    }
+
+    for (x, y) in dr.iter_mut().zip(sr) {
+        *x = *y;
+    }
+}
+
 impl<'a> Strips<'a> {
     /// The memory of an array of `dims`: 64 strips or more when its first
     /// dimensions allow, never cutting a row.
@@ -330,6 +351,24 @@ impl Grid {
                 let d = &mut strip[at % out.bytes..];
                 let m = (n - done).min(d.len() / wide);
                 let s = so * es + done;
+
+                if let (false, 0, true, Some(x), Some(st)) =
+                    (pairs, done, m == n, axes.last(), step.last())
+                {
+                    // this row and those after it in the same strip
+                    let (from, to) = (st.0 * es, st.1 * es);
+                    let last = axes.len() - 1;
+                    let rows = (x.ext - idx[last]).min((d.len() - n) / to + 1);
+
+                    for (d, s) in d.chunks_mut(to).zip(tile_buf[s..].chunks(from)).take(rows) {
+                        copy_row(&mut d[..n], &s[..n]);
+                    }
+
+                    idx[last] += rows - 1;
+                    so += (rows - 1) * st.0;
+                    ro += (rows - 1) * st.1;
+                    break;
+                }
 
                 if pairs {
                     let im = tn * es + s;

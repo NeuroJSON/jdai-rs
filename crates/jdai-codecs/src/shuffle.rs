@@ -71,30 +71,28 @@ fn unzip_halves(x: &[u8], out: &mut [u8], half: usize) {
 /// Shuffle the whole runs of [`RUN`] elements; returns how many elements.
 fn shuffle_runs(src: &[u8], dst: &mut [u8], count: usize, es: usize) -> usize {
     let n = RUN * es;
+    let half = es / 2;
     let (mut x, mut y) = ([0u8; ROOM], [0u8; ROOM]);
     let (x, y) = (&mut x[..n], &mut y[..n]);
+    // the planes of the low and of the high half of each element
+    let (low, high) = dst.split_at_mut(half * count);
     for (r, block) in src.chunks_exact(n).enumerate() {
         // the passes of the unshuffle backwards: apart, half by half
-        let planes: &[u8] = match es {
-            2 => {
-                unzip_halves(block, x, 1);
-                x
-            }
+        let last: &[u8] = match es {
+            2 => block,
             4 => {
                 unzip_halves(block, y, 1);
-                unzip_halves(y, x, 2);
-                x
+                y
             }
             _ => {
                 unzip_halves(block, x, 1);
                 unzip_halves(x, y, 2);
-                unzip_halves(y, x, 4);
-                x
+                y
             }
         };
-        for (b, p) in planes.chunks_exact(RUN).enumerate() {
-            let at = b * count + r * RUN;
-            dst[at..at + RUN].copy_from_slice(p);
+        for (k, two) in last.chunks_exact(2 * RUN).enumerate() {
+            let at = k * count + r * RUN;
+            unzip(two, &mut low[at..at + RUN], &mut high[at..at + RUN]);
         }
     }
     count / RUN * RUN
@@ -104,20 +102,25 @@ fn shuffle_runs(src: &[u8], dst: &mut [u8], count: usize, es: usize) -> usize {
 /// elements.
 fn unshuffle_runs<'a>(plane: &impl Fn(usize) -> &'a [u8], dst: &mut [u8], es: usize) -> usize {
     let n = RUN * es;
+    let half = es / 2;
     let (mut x, mut y) = ([0u8; ROOM], [0u8; ROOM]);
     let (x, y) = (&mut x[..n], &mut y[..n]);
     for (r, block) in dst.chunks_exact_mut(n).enumerate() {
-        for (b, p) in x.chunks_exact_mut(RUN).enumerate() {
-            p.copy_from_slice(&plane(b)[r * RUN..r * RUN + RUN]);
-        }
+        let at = r * RUN..r * RUN + RUN;
+        // plane k with plane k + half
+        let first = |out: &mut [u8]| {
+            for (k, o) in out.chunks_exact_mut(2 * RUN).enumerate() {
+                zip(&plane(k)[at.clone()], &plane(k + half)[at.clone()], o);
+            }
+        };
         match es {
-            2 => zip_halves(x, block, 1),
+            2 => first(block),
             4 => {
-                zip_halves(x, y, 2);
+                first(y);
                 zip_halves(y, block, 1);
             }
             _ => {
-                zip_halves(x, y, 4);
+                first(y);
                 zip_halves(y, x, 2);
                 zip_halves(x, block, 1);
             }
