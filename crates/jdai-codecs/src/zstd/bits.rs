@@ -189,30 +189,6 @@ impl BackWriter {
         }
     }
 
-    /// A writer whose output has room for `n` bytes up front.
-    pub fn with_capacity(n: usize) -> BackWriter {
-        BackWriter {
-            out: Vec::with_capacity(n),
-            buf: 0,
-            cnt: 0,
-        }
-    }
-
-    /// `n` bits of a code `v` that already fits in them (a Huffman code: no
-    /// mask, and a zero-length code adds nothing by itself), the literal
-    /// stream's hot path.
-    #[inline]
-    pub fn put_code(&mut self, v: u64, n: i32) {
-        self.buf |= v << self.cnt; // v < 2^n, n <= 32 and cnt < 32: fits
-        self.cnt += n;
-        if self.cnt >= 32 {
-            let lo = self.buf as u32;
-            self.out.extend_from_slice(&lo.to_le_bytes());
-            self.buf >>= 32;
-            self.cnt -= 32;
-        }
-    }
-
     #[inline]
     pub fn put(&mut self, v: u64, n: i32) {
         if n == 0 {
@@ -229,6 +205,7 @@ impl BackWriter {
     }
 
     /// The end mark, then the bits held.
+    #[cfg(test)]
     pub fn finish(&mut self) {
         self.put(1, 1);
         self.flush();
@@ -243,6 +220,49 @@ impl BackWriter {
         }
         self.buf = 0;
         self.cnt = 0;
+    }
+}
+
+/// Bits written first to last into memory the caller has sized: 8 bytes more
+/// than the bits need (the C++ `BitOut`). At most 56 bits between two calls of
+/// [`BitOut::flush`]. A [`BackReader`] reads them in reverse.
+pub struct BitOut<'a> {
+    out: &'a mut [u8],
+    at: usize,
+    buf: u64,
+    cnt: u32,
+}
+
+impl<'a> BitOut<'a> {
+    pub fn new(out: &'a mut [u8]) -> BitOut<'a> {
+        BitOut {
+            out,
+            at: 0,
+            buf: 0,
+            cnt: 0,
+        }
+    }
+
+    /// Add `n` bits; `v` has no others set.
+    #[inline(always)]
+    pub fn add(&mut self, v: u64, n: u32) {
+        self.buf |= v << (self.cnt & 63);
+        self.cnt += n;
+    }
+
+    #[inline(always)]
+    pub fn flush(&mut self) {
+        self.out[self.at..self.at + 8].copy_from_slice(&self.buf.to_le_bytes());
+        self.at += (self.cnt >> 3) as usize;
+        self.buf >>= self.cnt & 56;
+        self.cnt &= 7;
+    }
+
+    /// The end mark and the last byte; returns the stream's size.
+    pub fn finish(mut self) -> usize {
+        self.add(1, 1);
+        self.flush();
+        self.at + usize::from(self.cnt > 0)
     }
 }
 

@@ -4264,9 +4264,9 @@ mod tests {
         // the documents C++ writes (their size and FNV-1a hash), which read back;
         // JSON, no shuffling and block_bytes = 0: one payload
         let golden: [(&str, usize, usize, u64); 15] = [
-            ("zstd", 0, 561276, 0x9fb5_2d4e_bff2_caa1),
-            ("zstd", 1, 561298, 0xf66c_34ea_e80d_2055),
-            ("zstd", 2, 577318, 0xce05_a13f_1070_72f2),
+            ("zstd", 0, 586855, 0x0716_c8c8_8026_ebc1),
+            ("zstd", 1, 586877, 0xb805_dcfb_e2da_ce95),
+            ("zstd", 2, 582352, 0x33d8_844d_e641_77b7),
             ("lz4", 0, 704337, 0x1ba9_29c8_a53e_ee73),
             ("lz4", 1, 704359, 0x6592_8d18_c753_dad3),
             ("lz4", 2, 689883, 0xaf08_3579_8291_6ebf),

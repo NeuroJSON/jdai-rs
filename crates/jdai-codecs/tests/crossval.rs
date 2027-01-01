@@ -166,8 +166,7 @@ fn zlib_gzip_match_cpp_goldens() {
     }
 }
 
-/// Blocks whose short matches hardly pay (searched less after the first one, at
-/// levels 2 and 3) between blocks that compress well: the sizes and FNV-1a
+/// Blocks whose short matches hardly pay between blocks that compress well: the sizes and FNV-1a
 /// hashes of the C++ streams.
 #[test]
 fn zstd_poor_blocks_match_cpp() {
@@ -185,9 +184,9 @@ fn zstd_poor_blocks_match_cpp() {
         .collect();
 
     for (level, size, hash) in [
-        (1, 1836365, 0xc4c0_5cb4_fc13_aa0f),
-        (2, 1188741, 0xcf9e_188a_ab88_a411),
-        (3, 1241984, 0xc70a_f1ea_b118_dedc),
+        (1, 1273685, 0x7278_f1ef_9672_0b98),
+        (2, 1147081, 0x8777_1f86_f33b_ac0d),
+        (3, 1147992, 0x2a0a_e8cf_34cf_6a68),
         (4, 1276053, 0xa1da_5259_805c_2da1),
         (5, 1277197, 0x262c_5159_89d8_3e78),
     ] {

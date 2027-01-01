@@ -6,7 +6,7 @@
 //! with FSE tables fitted to the block, and the frame/chunk splitting that
 //! makes large payloads compress on several threads.
 
-use super::bits::{highbit32, put_le, BackWriter};
+use super::bits::{highbit32, put_le, rd32, rd64, BackWriter, BitOut};
 use super::decode::MAGIC;
 use super::fse::{
     build_fse, LL_BASE, LL_BITS, LL_DEFAULT, ML_BASE, ML_BITS, ML_DEFAULT, OF_DEFAULT,
@@ -113,7 +113,14 @@ pub struct FseEnc {
     norm: Vec<i32>,
     first: Vec<u16>,
     states: Vec<u16>,
+    /// Per symbol: `(state + 2^log + width) >> 16` is the bits to write.
+    width: [u32; SYMBOLS],
+    /// Per symbol: where its states start, less its count.
+    base: [i32; SYMBOLS],
 }
+
+/// More symbols than any table here has (53 match-length codes), a power of two.
+const SYMBOLS: usize = 64;
 
 impl FseEnc {
     fn new(counts: &[i32], lg: i32) -> Result<FseEnc> {
@@ -134,31 +141,39 @@ impl FseEnc {
             fill[e.symbol as usize] += 1;
         }
 
+        let mut width = [0u32; SYMBOLS];
+        let mut base = [0i32; SYMBOLS];
+
+        for (s, &n) in norm.iter().enumerate() {
+            if n > 0 {
+                // k bits for the states of n << k and above, one fewer for
+                // those below
+                let c = n as u32;
+                let k = if c > 1 { lg - highbit32(c - 1) } else { lg } as u32;
+                width[s] = (k << 16).wrapping_sub(c << k);
+                base[s] = first[s] as i32 - n;
+            }
+        }
+
         Ok(FseEnc {
             log: lg,
             norm,
             first,
             states,
+            width,
+            base,
         })
     }
 
-    /// The state that encodes symbol `s` and moves to state `t`; the bits to
-    /// write and their count.
-    fn step(&self, s: usize, t: u32) -> (u16, u32, i32) {
-        let n = self.norm[s] as u32;
+    /// The state that encodes symbol `s` and moves to state `t`; the bits it
+    /// takes go to `bw`.
+    #[inline(always)]
+    fn step(&self, s: usize, t: u32, bw: &mut BitOut) -> u32 {
+        let s = s & (SYMBOLS - 1);
         let x = t + (1u32 << self.log);
-        let mut k = highbit32(x) - highbit32(n);
-        let mut c = x >> k;
-        if c < n {
-            k -= 1;
-            c = x >> k;
-        }
-        let bits = x - (c << k);
-        (
-            self.states[self.first[s] as usize + c as usize - n as usize],
-            bits,
-            k,
-        )
+        let k = x.wrapping_add(self.width[s]) >> 16;
+        bw.add((x & ((1u32 << k) - 1)) as u64, k);
+        self.states[(self.base[s] + (x >> k) as i32) as usize] as u32
     }
 
     /// A first state for symbol `s`: its smallest counter (most bits on the
@@ -210,12 +225,9 @@ pub fn normalize(hist: &[u32], total: u32, log: i32) -> Vec<i32> {
 
     while sum > size as i64 {
         // take from the largest count (forced minimums overfilled the table)
-        let big = norm
-            .iter()
-            .enumerate()
-            .max_by_key(|&(_, &v)| v)
-            .map(|(i, _)| i)
-            .unwrap();
+        // (the first of them, as C++'s max_element; max_by_key gives the last)
+        let most = norm.iter().copied().max().unwrap_or(0);
+        let big = norm.iter().position(|&v| v == most).unwrap_or(0);
         norm[big] -= 1;
         sum -= 1;
     }
@@ -274,13 +286,14 @@ pub fn write_fse(norm: &[i32], log: i32) -> Vec<u8> {
 /// Huffman code lengths (two-queue construction); package-merge when they
 /// exceed the limit.
 pub fn code_lengths(freq: &[u32], limit: i32) -> Vec<i32> {
-    let mut leaf: Vec<(u64, i32)> = Vec::new();
+    // the weight, then the symbol in the low 9 bits
+    let mut leaf: Vec<u64> = Vec::with_capacity(freq.len());
     for (s, &f) in freq.iter().enumerate() {
         if f != 0 {
-            leaf.push((f as u64, s as i32));
+            leaf.push((f as u64) << 9 | s as u64);
         }
     }
-    leaf.sort();
+    leaf.sort_unstable();
     let m = leaf.len();
 
     if m == 1 {
@@ -292,7 +305,7 @@ pub fn code_lengths(freq: &[u32], limit: i32) -> Vec<i32> {
     let mut parent = vec![-1i32; 2 * m - 1];
 
     for k in 0..m {
-        w[k] = leaf[k].0;
+        w[k] = leaf[k] >> 9;
     }
 
     let mut li = 0usize;
@@ -327,7 +340,7 @@ pub fn code_lengths(freq: &[u32], limit: i32) -> Vec<i32> {
         if depth[k] > limit {
             return package_merge(freq, limit);
         }
-        len[leaf[k].1 as usize] = depth[k];
+        len[(leaf[k] & 511) as usize] = depth[k];
     }
 
     len
@@ -379,12 +392,13 @@ fn package_merge(freq: &[u32], limit: i32) -> Vec<i32> {
         let mut merged = Vec::with_capacity(leaves.len() + pk.len());
         let (mut a, mut b) = (0usize, 0usize);
         while a < leaves.len() && b < pk.len() {
-            if pool[leaves[a] as usize].w < pool[pk[b] as usize].w {
-                merged.push(leaves[a]);
-                a += 1;
-            } else {
+            // a leaf first when they weigh the same, as std::merge
+            if pool[pk[b] as usize].w < pool[leaves[a] as usize].w {
                 merged.push(pk[b]);
                 b += 1;
+            } else {
+                merged.push(leaves[a]);
+                a += 1;
             }
         }
         merged.extend_from_slice(&leaves[a..]);
@@ -435,32 +449,33 @@ fn write_weights_fse(out: &mut Vec<u8>, w: &[i32]) -> bool {
     }
 
     let desc = write_fse(&norm, log);
-    let mut bw = BackWriter::new();
+    let mut bits = vec![0u8; n + 16]; // (at most 6 bits for each weight)
+    let mut bw = BitOut::new(&mut bits);
     // the states of the last two symbols are free; walk each chain backward
-    let mut st = [0u16; 2];
-    st[(n - 1) & 1] = enc.start(w[n - 1] as usize);
-    st[(n - 2) & 1] = enc.start(w[n - 2] as usize);
+    let mut st = [0u32; 2];
+    st[(n - 1) & 1] = enc.start(w[n - 1] as usize) as u32;
+    st[(n - 2) & 1] = enc.start(w[n - 2] as usize) as u32;
 
     let mut j = n - 2;
     while j > 0 {
         j -= 1;
-        let (next, v, nb) = enc.step(w[j] as usize, st[j & 1] as u32);
-        st[j & 1] = next;
-        bw.put(v as u64, nb);
+        st[j & 1] = enc.step(w[j] as usize, st[j & 1], &mut bw);
+        bw.flush();
     }
 
-    bw.put(st[1] as u64, log);
-    bw.put(st[0] as u64, log);
-    bw.finish();
+    bw.add(st[1] as u64, log as u32);
+    bw.add(st[0] as u64, log as u32);
+    let size = bw.finish();
+    bits.truncate(size);
 
-    if 1 + desc.len() + bw.out.len() >= 128 || desc.len() + bw.out.len() > 127 {
+    if 1 + desc.len() + bits.len() >= 128 || desc.len() + bits.len() > 127 {
         return false;
     }
 
     let at = out.len();
-    out.push((desc.len() + bw.out.len()) as u8);
+    out.push((desc.len() + bits.len()) as u8);
     out.extend_from_slice(&desc);
-    out.extend_from_slice(&bw.out);
+    out.extend_from_slice(&bits);
     // the decoder must read back exactly these weights (ends are subtle)
     match read_huf(&out[at..]) {
         Ok((check, _)) => {
@@ -495,6 +510,23 @@ fn raw_literals(out: &mut Vec<u8>, lit: &[u8]) {
     out.extend_from_slice(lit);
 }
 
+/// How often each byte occurs: in four tables, so that equal bytes in a row do
+/// not wait for each other's count.
+fn histogram(p: &[u8]) -> [u32; 256] {
+    let mut f = [[0u32; 256]; 4];
+    let mut fours = p.chunks_exact(4);
+    for q in &mut fours {
+        f[0][q[0] as usize] += 1;
+        f[1][q[1] as usize] += 1;
+        f[2][q[2] as usize] += 1;
+        f[3][q[3] as usize] += 1;
+    }
+    for &b in fours.remainder() {
+        f[0][b as usize] += 1;
+    }
+    std::array::from_fn(|b| f[0][b] + f[1][b] + f[2][b] + f[3][b])
+}
+
 /// The literals section: Huffman-coded when it pays, else RLE or raw.
 fn encode_literals(out: &mut Vec<u8>, lit: &[u8]) {
     let n = lit.len();
@@ -503,9 +535,12 @@ fn encode_literals(out: &mut Vec<u8>, lit: &[u8]) {
         return;
     }
 
-    let mut freq = [0u32; 256];
-    for &b in lit {
-        freq[b as usize] += 1;
+    let freq = histogram(lit);
+
+    // near-random bytes: no code shorter than 8 bits worth having
+    if freq.iter().all(|&f| f as usize <= n / 128 + 4) {
+        raw_literals(out, lit);
+        return;
     }
 
     let mut distinct = 0;
@@ -590,36 +625,47 @@ fn encode_literals(out: &mut Vec<u8>, lit: &[u8]) {
         }
     }
 
-    let stream = |o: &mut Vec<u8>, q: &[u8]| {
-        // room for the stream up front (codes are at most 11 bits); each
-        // code fits its length, so no mask
-        let mut bw = BackWriter::with_capacity(q.len() * 2 + 16);
-        for &b in q.iter().rev() {
-            bw.put_code(code[b as usize] as u64, len[b as usize]);
+    // a symbol's code, and its length in the top byte
+    let both: [u32; 256] = std::array::from_fn(|k| code[k] as u32 | (len[k] as u32) << 24);
+    let stream = |to: &mut [u8], q: &[u8]| -> usize {
+        let mut bw = BitOut::new(to);
+        let (fives, rest) = q.split_at(q.len() / 5 * 5);
+        for &b in rest.iter().rev() {
+            let c = both[b as usize];
+            bw.add((c & 0xFFFF) as u64, c >> 24);
         }
-        bw.finish();
-        o.extend_from_slice(&bw.out);
+        bw.flush();
+        for five in fives.rchunks_exact(5) {
+            // 5 codes of at most 11 bits
+            for &b in five.iter().rev() {
+                let c = both[b as usize];
+                bw.add((c & 0xFFFF) as u64, c >> 24);
+            }
+            bw.flush();
+        }
+        bw.finish()
     };
 
-    let mut body = tree.clone();
+    let mut body = tree;
     let four = n >= 1024;
+    let at = body.len();
+    body.resize(at + 6 + (bits / 8) as usize + 4 + 16, 0);
+    let mut end = at;
 
     if !four {
-        stream(&mut body, lit);
+        end += stream(&mut body[at..], lit);
     } else {
-        let seg = n.div_ceil(4);
-        let mut s = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-        for (k, slot) in s.iter_mut().enumerate() {
-            let from = seg * k;
-            stream(slot, &lit[from..std::cmp::min(seg, n - from) + from]);
-        }
-        put_le(&mut body, s[0].len() as u64, 2);
-        put_le(&mut body, s[1].len() as u64, 2);
-        put_le(&mut body, s[2].len() as u64, 2);
-        for x in s.iter() {
-            body.extend_from_slice(x);
+        end += 6;
+        for (k, seg) in lit.chunks(n.div_ceil(4)).enumerate() {
+            let size = stream(&mut body[end..], seg);
+            if k < 3 {
+                body[at + 2 * k..at + 2 * k + 2].copy_from_slice(&(size as u16).to_le_bytes());
+            }
+            end += size;
         }
     }
+
+    body.truncate(end);
 
     if body.len() + 5 >= n {
         raw_literals(out, lit);
@@ -774,17 +820,32 @@ fn encode_block(out: &mut Vec<u8>, lit: &[u8], seqs: &[Seq], rep: &mut [u32; 3])
     out.push((ll_mode << 6 | of_mode << 4 | m_mode << 2) as u8);
     out.extend_from_slice(&desc);
 
-    let mut bw = BackWriter::new();
-    let extras = |bw: &mut BackWriter, k: usize| {
-        bw.put(
-            (seqs[k].ll - LL_BASE[llc[k] as usize]) as u64,
-            LL_BITS[llc[k] as usize] as i32,
-        );
-        bw.put(
-            (seqs[k].ml - ML_BASE[mlc[k] as usize]) as u64,
-            ML_BITS[mlc[k] as usize] as i32,
-        );
-        bw.put((ofv[k] - (1u32 << ofc[k])) as u64, ofc[k] as i32);
+    let extra_bits: usize = (0..n)
+        .map(|k| {
+            LL_BITS[llc[k] as usize] as usize + ML_BITS[mlc[k] as usize] as usize + ofc[k] as usize
+        })
+        .sum();
+    let at = out.len();
+    out.resize(at + (extra_bits + n * 26 + 64) / 8 + 16, 0);
+    let mut bw = BitOut::new(&mut out[at..]);
+    // at most 16 + 16 + 31 bits, rarely more than 30
+    let extras = |bw: &mut BitOut, k: usize| {
+        let (lc, mc, c) = (llc[k] as usize, mlc[k] as usize, ofc[k] as u32);
+        let (a, b) = (LL_BITS[lc] as u32, ML_BITS[mc] as u32);
+
+        if a + b + c > 30 {
+            bw.flush();
+        }
+
+        bw.add((seqs[k].ll - LL_BASE[lc]) as u64, a);
+        bw.add((seqs[k].ml - ML_BASE[mc]) as u64, b);
+
+        if a + b + c > 30 {
+            bw.flush();
+        }
+
+        bw.add((ofv[k] - (1u32 << c)) as u64, c);
+        bw.flush();
     };
     // an RLE table has one state and moves without bits
     let mut sl = tl.as_ref().map_or(0, |t| t.start(llc[n - 1] as usize)) as u32;
@@ -792,39 +853,32 @@ fn encode_block(out: &mut Vec<u8>, lit: &[u8], seqs: &[Seq], rep: &mut [u32; 3])
     let mut sm = tm.as_ref().map_or(0, |t| t.start(mlc[n - 1] as usize)) as u32;
     extras(&mut bw, n - 1);
 
-    let mut k = n - 1;
-    while k > 0 {
-        k -= 1;
+    for k in (0..n - 1).rev() {
+        // at most 8 + 9 + 9 bits of states
         if let Some(t) = &to {
-            let (next, v, nb) = t.step(ofc[k] as usize, so);
-            so = next as u32;
-            bw.put(v as u64, nb);
+            so = t.step(ofc[k] as usize, so, &mut bw);
         }
         if let Some(t) = &tm {
-            let (next, v, nb) = t.step(mlc[k] as usize, sm);
-            sm = next as u32;
-            bw.put(v as u64, nb);
+            sm = t.step(mlc[k] as usize, sm, &mut bw);
         }
         if let Some(t) = &tl {
-            let (next, v, nb) = t.step(llc[k] as usize, sl);
-            sl = next as u32;
-            bw.put(v as u64, nb);
+            sl = t.step(llc[k] as usize, sl, &mut bw);
         }
         extras(&mut bw, k);
     }
 
     if let Some(t) = &tm {
-        bw.put(sm as u64, t.log);
+        bw.add(sm as u64, t.log as u32);
     }
     if let Some(t) = &to {
-        bw.put(so as u64, t.log);
+        bw.add(so as u64, t.log as u32);
     }
     if let Some(t) = &tl {
-        bw.put(sl as u64, t.log);
+        bw.add(sl as u64, t.log as u32);
     }
 
-    bw.finish();
-    out.extend_from_slice(&bw.out);
+    let size = bw.finish();
+    out.truncate(at + size);
 }
 
 /// The encoder's match-search settings for a level.
@@ -1012,17 +1066,11 @@ pub fn params(level: i32) -> Params {
     // as zstd's own levels: 4-byte matches rarely pay for their offset, and
     // taking them keeps the matcher from striding over data without useful
     // matches (random bytes, float mantissas)
-    p.minmatch = if level <= 1 {
-        6
-    } else if level <= 15 {
-        5
-    } else {
-        4
-    };
+    p.minmatch = if level <= 15 { 5 } else { 4 };
     p
 }
 
-/// Hash-chain LZ77 over one frame's data.
+/// Hash-chain LZ77 over one frame's data (levels 4 and up).
 struct Matcher<'a> {
     src: &'a [u8],
     n: usize,
@@ -1032,10 +1080,6 @@ struct Matcher<'a> {
     head: Vec<u32>,
     prev: Vec<u32>,
     next_insert: usize,
-    /// The search now: `pr`'s, or less where matches gain little. (Whether
-    /// there are chains, and what goes into them, is up to `pr.depth`.)
-    depth: i32,
-    lazy: i32,
 }
 
 impl<'a> Matcher<'a> {
@@ -1053,8 +1097,6 @@ impl<'a> Matcher<'a> {
             head,
             prev,
             next_insert: 0,
-            depth: pr.depth,
-            lazy: pr.lazy,
         }
     }
 
@@ -1066,16 +1108,6 @@ impl<'a> Matcher<'a> {
 
     fn insert_upto(&mut self, end_in: usize) {
         let end = std::cmp::min(end_in, if self.n >= 4 { self.n - 3 } else { 0 });
-
-        if self.pr.depth == 1 {
-            // no chains: only the newest position per hash is kept
-            while self.next_insert < end {
-                let h = self.hash(self.next_insert);
-                self.head[h] = self.next_insert as u32 + 1;
-                self.next_insert += 1;
-            }
-            return;
-        }
 
         if end - std::cmp::min(end, self.next_insert) <= 2 {
             // one or two positions (the common call from find and the parse
@@ -1127,9 +1159,6 @@ impl<'a> Matcher<'a> {
     #[inline]
     fn find(&mut self, i: usize, end: usize, rep0: u32) -> (usize, u32) {
         let mut off = 0u32;
-        if self.pr.depth == 1 {
-            self.next_insert = std::cmp::max(self.next_insert, i); // skipped literals are not indexed
-        }
         // usually a no-op (the previous find inserted up to here): not a call
         if self.next_insert < i {
             self.insert_upto(i);
@@ -1148,7 +1177,7 @@ impl<'a> Matcher<'a> {
         // same value insert_upto would compute again)
         let h = ((cur.wrapping_mul(2654435761)) >> self.hshift) as usize;
         let nice = self.pr.nice as usize;
-        let depth = self.depth;
+        let depth = self.pr.depth;
 
         if best < nice && best < maxlen {
             // else nothing can be longer
@@ -1177,9 +1206,6 @@ impl<'a> Matcher<'a> {
                         }
                     }
                 }
-                if depth == 1 {
-                    break;
-                }
                 let nx = prev[c & wmask];
                 if nx >= cand {
                     break; // the ring slot was reused: older entries are gone
@@ -1191,9 +1217,7 @@ impl<'a> Matcher<'a> {
         // insert i (insert_upto(i + 1)), with the hash already in hand
         let limit = if self.n >= 4 { self.n - 3 } else { 0 };
         if self.next_insert == i && i < limit {
-            if self.pr.depth != 1 {
-                self.prev[i & self.wmask as usize] = self.head[h];
-            }
+            self.prev[i & self.wmask as usize] = self.head[h];
             self.head[h] = i as u32 + 1;
             self.next_insert = i + 1;
         } else {
@@ -1225,12 +1249,12 @@ fn parse_block(m: &mut Matcher, bs: usize, be: usize, rep0_in: u32) -> (Vec<Seq>
         if len == 0 {
             // the longer the run without a match, the larger the step (data
             // with no matches goes fast)
-            i += 1 + ((i - anchor) >> (if m.pr.depth == 1 { 6 } else { 8 }));
+            i += 1 + ((i - anchor) >> 8);
             continue;
         }
 
         let mut step = 0;
-        while step < m.lazy && i + 1 < stop && len < m.pr.nice as usize {
+        while step < m.pr.lazy && i + 1 < stop && len < m.pr.nice as usize {
             let (len2, off2) = m.find(i + 1, be, rep0);
             // a longer match one byte later pays for the extra literal and a
             // costlier offset
@@ -1253,10 +1277,6 @@ fn parse_block(m: &mut Matcher, bs: usize, be: usize, rep0_in: u32) -> (Vec<Seq>
         });
         rep0 = off;
 
-        if m.pr.depth == 1 && len > 4 {
-            m.next_insert = std::cmp::max(m.next_insert, i + len - 2); // index only the match's tail
-        }
-
         i += len;
         anchor = i;
         let up_to = std::cmp::min(i, stop);
@@ -1267,7 +1287,186 @@ fn parse_block(m: &mut Matcher, bs: usize, be: usize, rep0_in: u32) -> (Vec<Seq>
     (seqs, lit)
 }
 
-/// One frame for n <= 2 GiB.
+/// The finders of levels 1 to 3: hash tables of the newest positions only, no
+/// chains. Level 1 looks up 6 bytes; levels 2 and 3 look up 8 bytes and 5, and
+/// take the longer match.
+struct QuickMatcher<'a> {
+    src: &'a [u8],
+    window: usize,
+    lbits: u32,
+    sbits: u32,
+    /// Positions; 0 is also an empty entry (checked like any other). `longs`
+    /// is empty at level 1.
+    longs: Vec<u32>,
+    shorts: Vec<u32>,
+    rep0: u32,
+    rep1: u32,
+}
+
+impl<'a> QuickMatcher<'a> {
+    fn new(src: &'a [u8], pr: Params, two: bool) -> QuickMatcher<'a> {
+        // small tables stay in the processor's nearest caches: these bits for
+        // frames up to 256 KiB, up to 2 more above
+        let bits_for = |bits: i32| pr.wlog.min(bits + (pr.wlog - 18).clamp(0, 2)) as u32;
+        let (lbits, sbits) = (bits_for(15), bits_for(14));
+        QuickMatcher {
+            src,
+            window: 1usize << pr.wlog,
+            lbits,
+            sbits,
+            longs: vec![0u32; if two { 1usize << lbits } else { 0 }],
+            shorts: vec![0u32; 1usize << sbits],
+            rep0: 1,
+            rep1: 4,
+        }
+    }
+
+    /// Put position `i` in the entry of the 8 bytes `v`; returns what it held.
+    #[inline(always)]
+    fn swap_long(&mut self, v: u64, i: u32) -> usize {
+        let h = v.wrapping_mul(0xCF1B_BCDC_B7A5_6463) >> (64 - self.lbits);
+        std::mem::replace(&mut self.longs[h as usize], i) as usize
+    }
+
+    /// The same for the first 6 bytes of `v`, or 5 with two tables.
+    #[inline(always)]
+    fn swap_short<const TWO: bool>(&mut self, v: u64, i: u32) -> usize {
+        let h = (v << if TWO { 24 } else { 16 }).wrapping_mul(0x9FB2_1C65_1E98_DF25)
+            >> (64 - self.sbits);
+        std::mem::replace(&mut self.shorts[h as usize], i) as usize
+    }
+
+    #[inline(always)]
+    fn index<const TWO: bool>(&mut self, i: usize) {
+        let v = rd64(self.src, i);
+        self.swap_short::<TWO>(v, i as u32);
+        if TWO {
+            self.swap_long(v, i as u32);
+        }
+    }
+
+    /// The sequences for the block `[bs, be)`.
+    fn parse<const TWO: bool>(&mut self, bs: usize, be: usize) -> (Vec<Seq>, Vec<u8>) {
+        let src = self.src;
+        let mut seqs: Vec<Seq> = Vec::new();
+        let mut lits = vec![0u8; be - bs + 32];
+        let mut nlit = 0usize;
+        let mut i = bs.max(1);
+        let mut anchor = bs;
+        let stop = be.saturating_sub(9); // 8 bytes are read at i + 1
+
+        while i < stop {
+            let v = rd64(src, i);
+            let v1 = rd64(src, i + 1);
+            let pos = i;
+            let (mut at, mut from, mut len) = (i, 0usize, 0usize);
+            let cs = self.swap_short::<TWO>(v, pos as u32);
+            let cl = if TWO {
+                self.swap_long(v, pos as u32)
+            } else {
+                0
+            };
+            let rep0 = self.rep0 as usize;
+
+            if rep0 <= i && v1 as u32 == rd32(src, i + 1 - rep0) {
+                at = i + 1;
+                from = at - rep0;
+                len = 4;
+            } else if TWO {
+                if i - cl <= self.window && rd64(src, cl) == v {
+                    from = cl;
+                    len = 8;
+                } else if i - cs <= self.window && (rd64(src, cs) ^ v) << 24 == 0 {
+                    let c1 = self.swap_long(v1, pos as u32 + 1);
+
+                    if i + 1 - c1 <= self.window && rd64(src, c1) == v1 {
+                        at = i + 1;
+                        from = c1;
+                        len = 8;
+                    } else {
+                        from = cs;
+                        len = 5;
+                    }
+                }
+            } else if i - cs <= self.window && v as u32 == rd32(src, cs) {
+                from = cs;
+                len = 4;
+            }
+
+            if len == 0 {
+                // the longer the run without a match, the larger the step
+                let run = i - anchor;
+                i += if TWO { 1 + (run >> 8) } else { 2 + (run >> 7) };
+                continue;
+            }
+
+            len += Matcher::common(at + len, from + len, src, be - at - len);
+
+            while at > anchor && from > 0 && src[at - 1] == src[from - 1] {
+                at -= 1;
+                from -= 1;
+                len += 1;
+            }
+
+            // a run of literals: 16 bytes at a time where the block has as
+            // many more (they are overwritten by the next)
+            let run = at - anchor;
+            if run <= 16 && be - anchor >= 16 {
+                lits[nlit..nlit + 16].copy_from_slice(&src[anchor..anchor + 16]);
+            } else {
+                lits[nlit..nlit + run].copy_from_slice(&src[anchor..at]);
+            }
+            nlit += run;
+            let off = (at - from) as u32;
+            seqs.push(Seq {
+                ll: run as u32,
+                ml: len as u32,
+                off,
+            });
+
+            if off != self.rep0 {
+                self.rep1 = self.rep0;
+                self.rep0 = off;
+            }
+
+            i = at + len;
+            anchor = i;
+
+            if i >= stop {
+                break;
+            }
+
+            // two positions inside the match, for later ones
+            self.index::<TWO>(pos + 2);
+            self.index::<TWO>(i - 2);
+
+            // the offset before, right after a match (two interleaved
+            // patterns): no literals between
+            while i < stop && self.rep1 as usize <= i {
+                let back = self.rep1 as usize;
+                if rd32(src, i) != rd32(src, i - back) {
+                    break;
+                }
+                let l2 = 4 + Matcher::common(i + 4, i + 4 - back, src, be - i - 4);
+                seqs.push(Seq {
+                    ll: 0,
+                    ml: l2 as u32,
+                    off: self.rep1,
+                });
+                std::mem::swap(&mut self.rep0, &mut self.rep1);
+                self.index::<TWO>(i);
+                i += l2;
+                anchor = i;
+            }
+        }
+
+        let rest = be - anchor;
+        lits[nlit..nlit + rest].copy_from_slice(&src[anchor..be]);
+        lits.truncate(nlit + rest);
+        (seqs, lits)
+    }
+}
+
 /// Whether every byte of a non-empty `b` equals the first: 8 bytes per
 /// compare, a block of 64 at a time without an early exit inside it (the
 /// byte-at-a-time test with its exit per byte cost 6 instructions a byte).
@@ -1286,6 +1485,7 @@ fn all_same(b: &[u8]) -> bool {
     blocks.remainder().iter().all(|&x| x == b[0])
 }
 
+/// One frame for n <= 2 GiB.
 fn compress_frame(out: &mut Vec<u8>, src: &[u8], level: i32) {
     let n = src.len();
     let mut pr = params(level);
@@ -1325,7 +1525,11 @@ fn compress_frame(out: &mut Vec<u8>, src: &[u8], level: i32) {
         },
     );
 
-    let mut m = Matcher::new(src, pr);
+    let (mut chains, mut quick) = if level <= 3 {
+        (None, Some(QuickMatcher::new(src, pr, level > 1)))
+    } else {
+        (Some(Matcher::new(src, pr)), None)
+    };
     let mut rep = [1u32, 4, 8];
     let mut body: Vec<u8> = Vec::new();
     let bmax = 128usize << 10;
@@ -1340,25 +1544,21 @@ fn compress_frame(out: &mut Vec<u8>, src: &[u8], level: i32) {
         if size > 0 && all_same(b) {
             put_le(out, ((last as usize) | (1 << 1) | (size << 3)) as u64, 3);
             out.push(b[0]);
-            m.insert_upto(be.saturating_sub(8));
+            if let Some(m) = &mut chains {
+                m.insert_upto(be.saturating_sub(8));
+            }
         } else {
             let saved = rep;
             body.clear();
 
             if size >= 16 {
-                let (seqs, lit) = parse_block(&mut m, bs, be, rep[0]);
+                let (seqs, lit) = match (&mut chains, &mut quick) {
+                    (Some(m), _) => parse_block(m, bs, be, rep[0]),
+                    (_, Some(q)) if level > 1 => q.parse::<true>(bs, be),
+                    (_, Some(q)) => q.parse::<false>(bs, be),
+                    _ => unreachable!("one of the finders is there"),
+                };
                 encode_block(&mut body, &lit, &seqs, &mut rep);
-
-                if level == 2 || level == 3 {
-                    // short matches that hardly pay (a byte plane of noisy
-                    // doubles) are the slowest data there is: after such a
-                    // block, only the newest candidate is tried, until a block
-                    // compresses better. Higher levels search on, as they are
-                    // asked to
-                    let poor = body.len() > size / 20 * 13;
-                    m.depth = if poor { 1 } else { pr.depth };
-                    m.lazy = if poor { 0 } else { pr.lazy };
-                }
             }
 
             if size >= 16 && body.len() < size {
