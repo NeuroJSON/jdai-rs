@@ -16,6 +16,8 @@ use crate::{parallel, BadData, Result};
 pub const SLACK: usize = 32;
 /// The most a block decodes to.
 pub const BLOCK_MAX: usize = 128 << 10;
+/// The most states a sequence table has.
+const STATES: usize = 1 << 9;
 /// The zstd frame magic, little-endian.
 pub const MAGIC: u32 = 0xFD2FB528;
 
@@ -32,7 +34,7 @@ pub static PARALLEL_DECODES: std::sync::atomic::AtomicUsize =
 
 /// A decoding state for sequences: the code's value base and extra bits, and
 /// the next state.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct SeqEntry {
     pub value: u32,
     pub next: u16,
@@ -49,7 +51,10 @@ pub struct FrameState {
     ml: FseTable,
     have: [bool; 3],
     rep: [u32; 3],
-    seq: [Vec<SeqEntry>; 3],
+    /// 512 entries each (tables have at most 9 bits), so that a masked state
+    /// needs no check.
+    seq: [[SeqEntry; STATES]; 3],
+    /// A block's literals: always `BLOCK_MAX + SLACK` long, `nlit` of them set.
     lit: Vec<u8>,
     nlit: usize,
 }
@@ -64,19 +69,9 @@ impl FrameState {
             ml: FseTable::default(),
             have: [false; 3],
             rep: [1, 4, 8],
-            seq: [Vec::new(), Vec::new(), Vec::new()],
-            lit: Vec::new(),
+            seq: [[SeqEntry::default(); STATES]; 3],
+            lit: vec![0; BLOCK_MAX + SLACK],
             nlit: 0,
-        }
-    }
-
-    fn table(&self, which: usize) -> &FseTable {
-        if which == 0 {
-            &self.ll
-        } else if which == 1 {
-            &self.of
-        } else {
-            &self.ml
         }
     }
 
@@ -129,9 +124,7 @@ fn literals(fs: &mut FrameState, p: &[u8]) -> Result<usize> {
             if hdr + size > p.len() {
                 return Err(corrupt("truncated raw literals"));
             }
-            fs.lit.clear();
-            fs.lit.extend_from_slice(&p[hdr..hdr + size]);
-            fs.lit.resize(size + SLACK, 0);
+            fs.lit[..size].copy_from_slice(&p[hdr..hdr + size]);
             fs.nlit = size;
             return Ok(hdr + size);
         }
@@ -139,8 +132,7 @@ fn literals(fs: &mut FrameState, p: &[u8]) -> Result<usize> {
         if hdr + 1 > p.len() {
             return Err(corrupt("truncated RLE literals"));
         }
-        fs.lit.clear();
-        fs.lit.resize(size + SLACK, p[hdr]);
+        fs.lit[..size].fill(p[hdr]);
         fs.nlit = size;
         return Ok(hdr + 1);
     }
@@ -192,8 +184,6 @@ fn literals(fs: &mut FrameState, p: &[u8]) -> Result<usize> {
         return Err(corrupt("literals reuse a Huffman tree that does not exist"));
     }
 
-    fs.lit.clear();
-    fs.lit.resize(regen + SLACK, 0);
     fs.nlit = regen;
 
     if !four {
@@ -284,12 +274,13 @@ fn table_for(fs: &mut FrameState, which: usize, mode: i32, p: &[u8]) -> Result<u
     let used = table_read(fs, which, mode, p)?;
 
     if mode != 3 {
-        let t = fs.table(which).clone();
-        let q = &mut fs.seq[which];
-        q.clear();
-        q.reserve(t.e.len());
+        let t = match which {
+            0 => &fs.ll,
+            1 => &fs.of,
+            _ => &fs.ml,
+        };
 
-        for e in t.e.iter() {
+        for (e, x) in t.e.iter().zip(fs.seq[which].iter_mut()) {
             let sym = e.symbol as usize;
             let (value, extra) = if which == 0 {
                 (LL_BASE[sym], LL_BITS[sym])
@@ -298,93 +289,83 @@ fn table_for(fs: &mut FrameState, which: usize, mode: i32, p: &[u8]) -> Result<u
             } else {
                 (ML_BASE[sym], ML_BITS[sym])
             };
-            q.push(SeqEntry {
+            *x = SeqEntry {
                 value,
                 next: e.base,
                 nbits: e.nbits,
                 extra,
-            });
+            };
         }
     }
 
     Ok(used)
 }
 
-/// Copy `n` bytes from `src` to `dst`, 16 at a time where the slice allows
-/// (the C++ `wide_copy` writes up to 15 bytes past `dst + n` into the
-/// buffer's slack; here the slices are exact, which the block decoder's
-/// size checks make equivalent).
-#[inline]
+/// Copy `n` bytes of literals, 16 at a time: up to 15 bytes past `dst[n]`
+/// are written when the slices have them (what follows is not decoded yet).
+#[inline(always)]
 fn wide_copy(dst: &mut [u8], src: &[u8], n: usize) {
-    let mut k = 0;
-    while k + 16 <= n {
-        dst[k..k + 16].copy_from_slice(&src[k..k + 16]);
-        k += 16;
-    }
-    if k < n {
-        dst[k..n].copy_from_slice(&src[k..n]);
+    // most runs are this short: one branch, rarely taken
+    if let (Some(d), Some(s)) = (dst.first_chunk_mut::<16>(), src.first_chunk::<16>()) {
+        *d = *s;
+        if n > 16 {
+            dst[16..n].copy_from_slice(&src[16..n]);
+        }
+    } else {
+        dst[..n].copy_from_slice(&src[..n]);
     }
 }
 
-/// The match copy of a block: `out[d..]` receives `ml` bytes from `out[s..]`
-/// (the two ranges may overlap; the C++ copies forward 8 or 16 bytes at a
-/// time, which is what makes an overlapping copy well defined).
-fn match_copy(out: &mut [u8], s: usize, d: usize, ml: usize, off: usize) {
-    if off >= 16 {
-        // the source is at least 16 bytes behind: forward 16-byte chunks never
-        // read a byte they write in the same chunk
-        let mut i = 0;
-        while i + 16 <= ml {
-            let (left, right) = out.split_at_mut(d + i);
-            let src = &left[s + i..s + i + 16];
-            right[..16].copy_from_slice(src);
-            i += 16;
+/// The match copy of a block: `out[d..]` receives `ml` bytes from
+/// `out[d - off..]` (the two ranges may overlap, and then repeat the `off`
+/// bytes before `d`). Like [`wide_copy`], it may write up to 15 bytes more.
+#[inline(always)]
+fn match_copy(out: &mut [u8], d: usize, ml: usize, off: usize) {
+    let s = d - off;
+    if off >= 16 && d + 16 <= out.len() {
+        out.copy_within(s..s + 16, d);
+        if ml > 16 {
+            match_rest(out, d, 16, ml, off);
         }
-        if i < ml {
-            let n = ml - i;
-            let (left, right) = out.split_at_mut(d + i);
-            let src = &left[s + i..s + i + n];
-            right[..n].copy_from_slice(src);
-        }
-    } else if off >= 8 {
-        let mut i = 0;
-        while i + 8 <= ml {
-            let (left, right) = out.split_at_mut(d + i);
-            let src = &left[s + i..s + i + 8];
-            right[..8].copy_from_slice(src);
-            i += 8;
-        }
-        if i < ml {
-            let n = ml - i;
-            let (left, right) = out.split_at_mut(d + i);
-            let src = &left[s + i..s + i + n];
-            right[..n].copy_from_slice(src);
-        }
-    } else if off == 1 {
+    } else {
+        match_rest(out, d, 0, ml, off);
+    }
+}
+
+/// [`match_copy`] from the `i`-th byte on (`i` is 0 or at most `off`).
+fn match_rest(out: &mut [u8], d: usize, mut i: usize, ml: usize, off: usize) {
+    let s = d - off;
+    if off == 1 {
         let v = out[s];
         out[d..d + ml].fill(v); // a run of one byte (common in shuffled planes)
+        return;
+    }
+    if off >= ml {
+        out.copy_within(s + i..s + ml, d + i);
+        return;
+    }
+    if off < 16 {
+        // a short period: byte by byte until a multiple of it is 16 or more
+        let step = 16usize.div_ceil(off) * off;
+        let head = std::cmp::min(ml, step);
+        for k in i..head {
+            out[d + k] = out[s + k];
+        }
+        i = head;
+    }
+    // `back` bytes before d + i repeat the match: copy as many at a time,
+    // and then there are twice as many
+    let mut back = if off < 16 {
+        16usize.div_ceil(off) * off
     } else {
-        // a short period: the first 8 bytes one by one, then 8 at a time from
-        // step back (the smallest multiple of the period at least 8, so a copy
-        // never reads bytes it writes); step < 8 + off keeps the source at or
-        // after s
-        let head = std::cmp::min(ml, 8);
-        for i in 0..head {
-            out[d + i] = out[s + i];
-        }
-        let step = 8usize.div_ceil(off) * off;
-        let mut i = 8;
-        while i + 8 <= ml {
-            let (left, right) = out.split_at_mut(d + i);
-            let src = &left[d + i - step..d + i - step + 8];
-            right[..8].copy_from_slice(src);
-            i += 8;
-        }
-        if i < ml {
-            let n = ml - i;
-            let (left, right) = out.split_at_mut(d + i);
-            let src = &left[d + i - step..d + i - step + n];
-            right[..n].copy_from_slice(src);
+        off
+    };
+    while i < ml {
+        let n = std::cmp::min(back, ml - i);
+        out.copy_within(d + i - back..d + i - back + n, d + i);
+        i += n;
+        if back < 4096 && d + i >= s + 2 * back {
+            back *= 2;
         }
     }
 }
@@ -402,7 +383,8 @@ fn get_fast(br: &mut BackReader, nb: u32) -> u32 {
 }
 
 /// Decode a compressed block into `out[pos..]`; returns the new end (an index
-/// into `out`). `base` is where the frame's data started in `out`.
+/// into `out`). `base` is where the frame's data started in `out`. The copies
+/// are wide where `out` goes on for 16 bytes more, exact at its end.
 fn block(fs: &mut FrameState, p: &[u8], out: &mut [u8], base: usize, pos: usize) -> Result<usize> {
     let mut at = literals(fs, p)?;
 
@@ -430,7 +412,7 @@ fn block(fs: &mut FrameState, p: &[u8], out: &mut [u8], base: usize, pos: usize)
         at += 1;
     }
 
-    let d_end = pos + BLOCK_MAX;
+    let d_end = std::cmp::min(pos + BLOCK_MAX, out.len());
     let mut lit_at = 0usize; // index into fs.lit
     let mut d = pos;
     let mut r0 = fs.rep[0];
@@ -457,19 +439,16 @@ fn block(fs: &mut FrameState, p: &[u8], out: &mut [u8], base: usize, pos: usize)
         }
 
         let mut br = BackReader::with_end(&p[at..], p.len() - at)?;
-        // the tables are read-only here; clone them so the frame state stays
-        // borrow-free across the sequence loop
-        let tl: Vec<SeqEntry> = fs.seq[0].clone();
-        let to: Vec<SeqEntry> = fs.seq[1].clone();
-        let tm: Vec<SeqEntry> = fs.seq[2].clone();
+        let (tl, to, tm) = (&fs.seq[0], &fs.seq[1], &fs.seq[2]);
+        let lit = &fs.lit[..];
         let mut sl = br.read(fs.ll.log as u32) as usize;
         let mut so = br.read(fs.of.log as u32) as usize;
         let mut sm = br.read(fs.ml.log as u32) as usize;
 
         for k in 0..nseq {
-            let el = tl[sl];
-            let eo = to[so];
-            let em = tm[sm];
+            let el = tl[sl & (STATES - 1)];
+            let eo = to[so & (STATES - 1)];
+            let em = tm[sm & (STATES - 1)];
             let (ofv, ml, ll);
 
             if br.far(24) {
@@ -477,7 +456,8 @@ fn block(fs: &mut FrameState, p: &[u8], out: &mut [u8], base: usize, pos: usize)
                 br.reload_fast();
                 ofv = eo.value + get_fast(&mut br, eo.extra as u32);
 
-                if eo.extra > 24 {
+                let extra = em.extra as u32 + el.extra as u32;
+                if eo.extra as u32 + extra > 56 {
                     br.reload_fast();
                 }
 
@@ -485,7 +465,9 @@ fn block(fs: &mut FrameState, p: &[u8], out: &mut [u8], base: usize, pos: usize)
                 ll = el.value + get_fast(&mut br, el.extra as u32);
 
                 if k + 1 < nseq {
-                    br.reload_fast();
+                    if eo.extra as u32 + extra > 30 {
+                        br.reload_fast(); // else 7 + 30 + 26 bits of states fit in the box
+                    }
                     sl = el.next as usize + get_fast(&mut br, el.nbits as u32) as usize;
                     sm = em.next as usize + get_fast(&mut br, em.nbits as u32) as usize;
                     so = eo.next as usize + get_fast(&mut br, eo.nbits as u32) as usize;
@@ -539,7 +521,7 @@ fn block(fs: &mut FrameState, p: &[u8], out: &mut [u8], base: usize, pos: usize)
                 return Err(corrupt("a block that decodes to more than 128 KiB"));
             }
 
-            wide_copy(&mut out[d..], &fs.lit[lit_at..], ll as usize);
+            wide_copy(&mut out[d..], &lit[lit_at..], ll as usize);
             lit_at += ll as usize;
             d += ll as usize;
 
@@ -547,8 +529,7 @@ fn block(fs: &mut FrameState, p: &[u8], out: &mut [u8], base: usize, pos: usize)
                 return Err(corrupt("a match before the start of the frame"));
             }
 
-            let s = d - off as usize;
-            match_copy(out, s, d, ml as usize, off as usize);
+            match_copy(out, d, ml as usize, off as usize);
             d += ml as usize;
         }
 
@@ -650,38 +631,40 @@ fn frame_header(p: &[u8], at_in: usize) -> Result<FrameHeader> {
     Ok(h)
 }
 
-/// One frame (`at` is after its magic number), appended to `out`; returns
-/// where the frame ends.
-fn decode_frame(p: &[u8], at_in: usize, limit: usize, out: &mut Vec<u8>) -> Result<usize> {
-    let h = frame_header(p, at_in)?;
-    let fcs = h.fcs;
-    let checksum = h.checksum;
-    let mut at = h.at;
-    let start = out.len();
+/// The blocks and the checksum of a frame.
+struct Blocks<'a> {
+    p: &'a [u8],
+    at: usize,
+    fcs: u64,
+    checksum: bool,
+    fs: FrameState,
+}
 
-    if fcs != !0u64 && fcs < (1u64 << 32) && (limit == 0 || start + fcs as usize <= limit) {
-        // at least doubled: frames decoded one after another into `out` would
-        // otherwise each reallocate it and copy all the output before them
-        let need = start + fcs as usize;
-        if need > out.capacity() {
-            let mut cap = std::cmp::max(need, 2 * out.capacity());
-            if limit != 0 {
-                cap = std::cmp::min(cap, std::cmp::max(need, limit));
-            }
-            out.reserve(cap);
-        }
+impl<'a> Blocks<'a> {
+    /// The frame whose header is at `at` (after its magic number).
+    fn new(p: &'a [u8], at: usize) -> Result<Blocks<'a>> {
+        let h = frame_header(p, at)?;
+        Ok(Blocks {
+            p,
+            at: h.at,
+            fcs: h.fcs,
+            checksum: h.checksum,
+            fs: FrameState::new(),
+        })
     }
 
-    let mut fs = FrameState::new();
-
-    loop {
+    /// Decode the next block into `out[pos..]`; returns the new end and
+    /// whether it was the last. Matches may reach back to `start` only, where
+    /// the frame's data begin.
+    fn next(&mut self, out: &mut [u8], start: usize, pos: usize) -> Result<(usize, bool)> {
+        let p = self.p;
+        let at = self.at;
         if at + 3 > p.len() {
             return Err(corrupt("a truncated block header"));
         }
         let bh = (p[at] as u32) | (p[at + 1] as u32) << 8 | (p[at + 2] as u32) << 16;
-        at += 3;
-        let last = bh & 1 != 0;
-        let type_ = ((bh >> 1) & 3) as usize;
+        let at = at + 3;
+        let type_ = (bh >> 1) & 3;
         let size = (bh >> 3) as usize;
 
         if type_ == 3 {
@@ -690,71 +673,97 @@ fn decode_frame(p: &[u8], at_in: usize, limit: usize, out: &mut Vec<u8>) -> Resu
         if size > BLOCK_MAX {
             return Err(corrupt("a block larger than 128 KiB"));
         }
-
-        if type_ == 1 {
-            if at + 1 > p.len() {
-                return Err(corrupt("a truncated RLE block"));
-            }
-            if limit != 0 && out.len() + size > limit {
-                return Err(BadData(
-                    "the decompressed data exceed the size limit".into(),
-                ));
-            }
-            out.resize(out.len() + size, p[at]);
-            at += 1;
-            if last {
-                break;
-            }
-            continue;
-        }
-
-        if at + size > p.len() {
+        let held = if type_ == 1 { 1 } else { size };
+        if at + held > p.len() {
             return Err(corrupt("a truncated block"));
         }
-
-        if type_ == 0 {
-            if limit != 0 && out.len() + size > limit {
-                return Err(BadData(
-                    "the decompressed data exceed the size limit".into(),
-                ));
-            }
-            out.extend_from_slice(&p[at..at + size]);
-        } else {
-            // matches may reach back into earlier blocks of the frame only:
-            // block() indexes the frame output from its start (the C++ passes
-            // out.data() for the same reason), so it borrows the whole buffer
-            let pos = out.len();
-            out.resize(pos + BLOCK_MAX + SLACK, 0);
-            let end = block(&mut fs, &p[at..at + size], &mut out[..], start, pos)?;
-            out.truncate(end);
-            if limit != 0 && end > limit {
-                return Err(BadData(
-                    "the decompressed data exceed the size limit".into(),
-                ));
-            }
+        if type_ != 2 && size > out.len() - pos {
+            return Err(corrupt("a block past the end of its frame"));
         }
 
-        at += size;
+        let end = match type_ {
+            0 => {
+                out[pos..pos + size].copy_from_slice(&p[at..at + size]);
+                pos + size
+            }
+            1 => {
+                out[pos..pos + size].fill(p[at]);
+                pos + size
+            }
+            _ => block(&mut self.fs, &p[at..at + size], out, start, pos)?,
+        };
+        self.at = at + held;
+        Ok((end, bh & 1 != 0))
+    }
+
+    /// Check the whole frame's data against its header and checksum; returns
+    /// where the frame ends.
+    fn finish(&self, data: &[u8]) -> Result<usize> {
+        if self.fcs != !0u64 && data.len() as u64 != self.fcs {
+            return Err(corrupt("the frame's content size does not match"));
+        }
+        if !self.checksum {
+            return Ok(self.at);
+        }
+        if self.at + 4 > self.p.len() {
+            return Err(corrupt("a truncated content checksum"));
+        }
+        if xxh64(data, 0) as u32 != rd32(self.p, self.at) {
+            return Err(corrupt("the content checksum does not match"));
+        }
+        Ok(self.at + 4)
+    }
+}
+
+/// One frame (`at` is after its magic number) written over `out[pos..]`,
+/// which grows as needed; returns where the frame and its data end.
+fn decode_frame(
+    p: &[u8],
+    at: usize,
+    limit: usize,
+    out: &mut Vec<u8>,
+    start: usize,
+) -> Result<(usize, usize)> {
+    let mut b = Blocks::new(p, at)?;
+    let mut pos = start;
+
+    loop {
+        let need = pos + BLOCK_MAX + SLACK;
+        if out.len() < need {
+            // at least doubled: the blocks would otherwise each reallocate it
+            out.resize(std::cmp::max(need, 2 * out.len()), 0);
+        }
+        let (end, last) = b.next(out, start, pos)?;
+        if limit != 0 && end > limit {
+            return Err(BadData(
+                "the decompressed data exceed the size limit".into(),
+            ));
+        }
+        pos = end;
         if last {
             break;
         }
     }
 
-    if fcs != !0u64 && out.len() - start != fcs as usize {
+    Ok((b.finish(&out[start..pos])?, pos))
+}
+
+/// A frame (`at` is after its magic number) whose data fill `out` exactly.
+fn decode_frame_into(p: &[u8], at: usize, out: &mut [u8]) -> Result<()> {
+    let mut b = Blocks::new(p, at)?;
+    let mut pos = 0;
+    loop {
+        let (end, last) = b.next(out, 0, pos)?;
+        pos = end;
+        if last {
+            break;
+        }
+    }
+    b.finish(&out[..pos])?;
+    if pos != out.len() {
         return Err(corrupt("the frame's content size does not match"));
     }
-
-    if checksum {
-        if at + 4 > p.len() {
-            return Err(corrupt("a truncated content checksum"));
-        }
-        if xxh64(&out[start..], 0) as u32 != rd32(p, at) {
-            return Err(corrupt("the content checksum does not match"));
-        }
-        at += 4;
-    }
-
-    Ok(at)
+    Ok(())
 }
 
 /// Where a frame (`at` after its magic number) ends, from its block headers
@@ -818,27 +827,25 @@ fn pool() -> &'static std::sync::Mutex<FramePool> {
     })
 }
 
-/// An empty frame buffer with room for at least `cap` bytes: one from the pool
-/// when it has one (its pages already faulted in), else a fresh allocation.
-fn take_frame(cap: usize) -> Vec<u8> {
-    let mut b = {
+/// A frame buffer of `size` bytes to write over: one from the pool when it has
+/// one (its pages already faulted in, its old bytes still there), else zeros.
+fn take_frame(size: usize) -> Vec<u8> {
+    let held = {
         let mut g = pool().lock().unwrap_or_else(|e| e.into_inner());
-        let at = g.bufs.iter().rposition(|buf| buf.capacity() >= cap);
-        match at {
-            Some(i) => {
-                let buf = std::mem::take(&mut g.bufs[i]);
-                g.held -= buf.capacity();
-                g.bufs.swap_remove(i);
-                buf
-            }
-            None => Vec::new(),
-        }
+        let at = g.bufs.iter().rposition(|buf| buf.capacity() >= size);
+        at.map(|i| {
+            let buf = g.bufs.swap_remove(i);
+            g.held -= buf.capacity();
+            buf
+        })
     };
-    b.clear();
-    if b.capacity() < cap {
-        b.reserve(cap);
+    match held {
+        Some(mut b) => {
+            b.resize(size, 0);
+            b
+        }
+        None => vec![0; size],
     }
-    b
 }
 
 /// A frame buffer back to the pool, dropped when it is too small or the pool
@@ -851,56 +858,47 @@ fn give_frame(b: Vec<u8>) {
     let mut g = pool().lock().unwrap_or_else(|e| e.into_inner());
     if g.held + cap <= POOL_MAX {
         g.held += cap;
-        let mut b = b;
-        b.clear();
         g.bufs.push(b);
     }
 }
 
-/// Several large frames with declared sizes: decoded on threads (the output
-/// is the same). Returns false when the stream is not of that shape or a
-/// frame fails (the serial decoder reports the problem in its own words).
-fn decode_parallel(
-    p: &[u8],
-    limit: usize,
-    out: &mut Vec<u8>,
-    dst: Option<&mut [u8]>,
-    dst_size: usize,
-    keep: Option<&mut Vec<Vec<u8>>>,
-    keep_offset: Option<&mut Vec<usize>>,
-) -> bool {
-    struct Frame {
-        at: usize,
-        size: usize,
-    }
+/// A frame with a declared size: where it starts (after its magic number) and
+/// how much it decodes to.
+struct Frame {
+    at: usize,
+    size: usize,
+}
 
+/// The stream's frames and their total size, when every one declares its size
+/// and the total is no more than its blocks can hold (so a small file cannot
+/// ask for much memory); `None` leaves the stream to the serial decoder, which
+/// reports a problem in its own words.
+fn frames_of(p: &[u8]) -> Option<(Vec<Frame>, usize)> {
     let mut frames: Vec<Frame> = Vec::new();
     let mut total = 0u64;
     let mut at = 0usize;
 
     while at < p.len() {
         if p.len() - at < 8 {
-            return false;
+            return None;
         }
         let magic = rd32(p, at);
         if (magic & 0xFFFFFFF0) == 0x184D2A50 {
             // a skippable frame
             let len = rd32(p, at + 4) as usize;
             if len > p.len() - at - 8 {
-                return false;
+                return None;
             }
             at += 8 + len;
             continue;
         }
         if magic != MAGIC {
-            return false;
+            return None;
         }
-        let (end, h) = match frame_end(p, at + 4) {
-            Ok(v) => v,
-            Err(_) => return false,
-        };
-        if h.fcs == !0u64 || h.fcs > (1u64 << 40) {
-            return false;
+        let (end, h) = frame_end(p, at + 4).ok()?;
+        // a block takes at least 4 bytes
+        if h.fcs > ((end - at) as u64 / 4 + 1) * BLOCK_MAX as u64 {
+            return None;
         }
         frames.push(Frame {
             at: at + 4,
@@ -910,109 +908,55 @@ fn decode_parallel(
         at = end;
     }
 
-    let ncpu = parallel::threads();
-    let into = dst.is_some() || keep.is_some();
+    Some((frames, usize::try_from(total).ok()?))
+}
 
-    if frames.len() < 2
-        || (ncpu < 2 && !into)
-        || total < (1u64 << 20)
-        || (limit != 0 && total > limit as u64)
-        || total > (1u64 << 40)
-    {
-        return false;
+/// Decode each frame into its own slice, on threads when there are several
+/// and much to do. False when one fails.
+fn decode_frames(p: &[u8], tasks: Vec<(usize, &mut [u8])>, total: usize) -> bool {
+    let nt = if total < (1 << 20) {
+        1
+    } else {
+        std::cmp::min(tasks.len(), parallel::threads())
+    };
+    if nt < 2 {
+        return tasks
+            .into_iter()
+            .all(|(at, out)| decode_frame_into(p, at, out).is_ok());
     }
-
-    if dst.is_some() && total as usize != dst_size {
-        return false;
-    }
-
-    let mut offset = vec![0usize; frames.len()];
-    for i in 1..frames.len() {
-        offset[i] = offset[i - 1] + frames[i - 1].size;
-    }
-
-    // each frame decodes into a buffer from the global pool (its pages already
-    // faulted in from an earlier decode, as the C++ pool does); a failure
-    // leaves the slot empty and the size check below hands the stream to the
-    // serial decoder. The slots are filled by move (no copy through a lock),
-    // and the buffers go back to the pool once the output holds their bytes.
-    let slots: Vec<std::sync::Mutex<Option<Vec<u8>>>> = (0..frames.len())
-        .map(|_| std::sync::Mutex::new(None))
-        .collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let next = &next;
-    let slots = &slots;
-    let frames = &frames;
-    std::thread::scope(|s| {
-        let nthreads = std::cmp::min(frames.len(), ncpu);
-        for _ in 0..nthreads {
-            s.spawn(move || loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if i >= frames.len() {
-                    break;
-                }
-                // `decode_frame` appends to what it is given, so the buffer
-                // starts empty and only carries the frame's content size
-                let mut part = take_frame(frames[i].size);
-                let r = decode_frame(p, frames[i].at, frames[i].size, &mut part);
-                if r.is_ok() && part.len() == frames[i].size {
-                    // the slot starts empty, so this move cannot fail
-                    let mut g = slots[i].lock().unwrap();
-                    *g = Some(part);
-                } else {
-                    give_frame(part);
-                }
-            });
-        }
-    });
-
-    let mut parts: Vec<Vec<u8>> = slots
-        .iter()
-        .map(|c| {
-            let mut g = c.lock().unwrap();
-            std::mem::take(&mut *g).unwrap_or_default()
-        })
-        .collect();
-
-    let ok = parts
-        .iter()
-        .enumerate()
-        .all(|(i, part)| part.len() == frames[i].size);
 
     #[cfg(test)]
     PARALLEL_DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    if let (Some(k), Some(ko)) = (keep, keep_offset) {
-        if ok {
-            // the caller takes the buffers as they are, decoded and in order
-            k.extend(std::mem::take(&mut parts));
-            ko.extend_from_slice(&offset);
-            return true;
+    let ok = std::sync::atomic::AtomicBool::new(true);
+    let tasks = std::sync::Mutex::new(tasks.into_iter());
+    let work = || loop {
+        let task = tasks.lock().unwrap_or_else(|e| e.into_inner()).next();
+        let Some((at, out)) = task else { break };
+        if decode_frame_into(p, at, out).is_err() {
+            ok.store(false, std::sync::atomic::Ordering::Relaxed);
         }
-    } else if ok {
-        if let Some(d) = dst {
-            for (i, part) in parts.iter().enumerate() {
-                d[offset[i]..offset[i] + part.len()].copy_from_slice(part);
-            }
-        } else {
-            // the frames are already in order, so appending them reserves once
-            // and copies each across, with no zero-fill of the whole output
-            out.reserve(total as usize);
-            for part in parts.iter() {
-                out.extend_from_slice(part);
-            }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..nt {
+            s.spawn(work);
         }
+        work();
+    });
+    ok.load(std::sync::atomic::Ordering::Relaxed)
+}
 
-        // the output holds their bytes now: every buffer goes back to the pool
-        for part in parts {
-            give_frame(part);
-        }
-        return true;
+/// Decode the frames one after another into `dst`, whose size is their total.
+fn decode_in_order(p: &[u8], frames: &[Frame], dst: &mut [u8]) -> bool {
+    let total = dst.len();
+    let mut rest = dst;
+    let mut tasks = Vec::with_capacity(frames.len());
+    for f in frames {
+        let (piece, tail) = rest.split_at_mut(f.size);
+        tasks.push((f.at, piece));
+        rest = tail;
     }
-
-    // a frame failed (or the keep path did not fit): drop the buffers, and the
-    // serial decoder reports the problem in its own words
-    false
+    decode_frames(p, tasks, total)
 }
 
 /// The element ranges the shuffle path splits the payload on.
@@ -1026,89 +970,65 @@ pub fn zstd_decompress_into(p: &[u8], dst: &mut [u8], shuffle: usize) -> bool {
         shuffle = 0; // not whole elements: no shuffle was applied
     }
 
-    let mut parts: Vec<Vec<u8>> = Vec::new();
-    let mut offset: Vec<usize> = Vec::new();
+    let known = frames_of(p);
 
-    if shuffle > 1
-        && decode_parallel(
-            p,
-            0,
-            &mut Vec::new(),
-            None,
-            0,
-            Some(&mut parts),
-            Some(&mut offset),
-        )
-    {
-        let total: usize = parts.iter().map(|x| x.len()).sum();
-        if total != dst.len() {
+    if let (true, Some((frames, total))) = (shuffle > 1, &known) {
+        if *total != dst.len() {
             return false;
+        }
+
+        // each frame into a buffer from the pool; dst is then made from the
+        // byte planes in them
+        let mut parts: Vec<Vec<u8>> = frames.iter().map(|f| take_frame(f.size)).collect();
+        let tasks = frames
+            .iter()
+            .zip(parts.iter_mut())
+            .map(|(f, b)| (f.at, &mut b[..]))
+            .collect();
+        if !decode_frames(p, tasks, *total) {
+            return false;
+        }
+        let mut offset = Vec::with_capacity(parts.len());
+        let mut sum = 0;
+        for b in &parts {
+            offset.push(sum);
+            sum += b.len();
         }
 
         let es = shuffle;
         let count = dst.len() / es;
-        let ranges = count.div_ceil(SHUFFLE_RANGE);
-        let nt = std::cmp::min(ranges, parallel::threads());
-        let parts = &parts;
-        let offset = &offset;
-        // each worker owns a contiguous span of element ranges, so its piece
-        // of dst is disjoint from the others' (the C++ writes the ranges in
-        // parallel; the pieces keep that borrow-safe)
-        let mut pieces: Vec<&mut [u8]> = Vec::with_capacity(nt);
-        {
-            // the spans are contiguous and cover dst, so each piece is the
-            // next slice of what is left
-            let mut rest: &mut [u8] = dst;
-            for t in 0..nt {
-                let r0 = t * ranges / nt;
-                let r1 = (t + 1) * ranges / nt;
-                let len = if r1 == ranges {
-                    rest.len()
-                } else {
-                    (r1 - r0) * SHUFFLE_RANGE * es
-                };
-                let (piece, tail) = rest.split_at_mut(len);
-                pieces.push(piece);
-                rest = tail;
-            }
-        }
-        std::thread::scope(|s| {
-            for (t, piece) in pieces.into_iter().enumerate() {
-                let r0 = t * ranges / nt;
-                let r1 = (t + 1) * ranges / nt;
-                s.spawn(move || {
-                    for r in r0..r1 {
-                        let mut u = r * SHUFFLE_RANGE;
-                        let u1 = std::cmp::min(count, u + SHUFFLE_RANGE);
-                        while u < u1 {
-                            // the longest run from u whose every plane lies
-                            // inside one frame's output
-                            let mut run = u1 - u;
-                            let mut planes: Vec<&[u8]> = Vec::with_capacity(es);
-                            for b in 0..es {
-                                let pos = b * count + u;
-                                let k = offset.partition_point(|&x| x <= pos) - 1;
-                                planes.push(&parts[k][pos - offset[k]..]);
-                                run = std::cmp::min(run, offset[k] + parts[k].len() - pos);
-                            }
-                            // the piece starts at element r0 * SHUFFLE_RANGE
-                            let at = (u - r0 * SHUFFLE_RANGE) * es;
-                            unshuffle_planes(&planes, &mut piece[at..at + run * es], run, es);
-                            u += run;
-                        }
-                    }
-                });
+        let pieces: Vec<(usize, &mut [u8])> =
+            dst.chunks_mut(SHUFFLE_RANGE * es).enumerate().collect();
+        parallel::each_task(pieces, *total, |(r, piece)| {
+            let first = r * SHUFFLE_RANGE;
+            let u1 = first + piece.len() / es;
+            let mut u = first;
+            let mut planes: Vec<&[u8]> = Vec::with_capacity(es);
+            while u < u1 {
+                // the longest run from u whose every plane lies inside one
+                // frame's output
+                let mut run = u1 - u;
+                planes.clear();
+                for b in 0..es {
+                    let pos = b * count + u;
+                    let k = offset.partition_point(|&x| x <= pos) - 1;
+                    planes.push(&parts[k][pos - offset[k]..]);
+                    run = std::cmp::min(run, offset[k] + parts[k].len() - pos);
+                }
+                let at = (u - first) * es;
+                unshuffle_planes(&planes, &mut piece[at..at + run * es], run, es);
+                u += run;
             }
         });
+
+        for b in parts {
+            give_frame(b);
+        }
         return true;
     }
 
-    if shuffle <= 1 {
-        let mut none = Vec::new();
-        let size = dst.len();
-        if decode_parallel(p, 0, &mut none, Some(dst), size, None, None) {
-            return true;
-        }
+    if let Some((frames, total)) = &known {
+        return *total == dst.len() && decode_in_order(p, frames, dst);
     }
 
     let all = match zstd_decompress(p, dst.len()) {
@@ -1132,12 +1052,23 @@ pub fn zstd_decompress_into(p: &[u8], dst: &mut [u8], shuffle: usize) -> bool {
 
 /// Decompress a zstd stream (any number of frames, skippable frames allowed).
 pub fn zstd_decompress(p: &[u8], limit: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-
-    if decode_parallel(p, limit, &mut out, None, 0, None, None) {
-        return Ok(out);
+    if let Some((frames, total)) = frames_of(p) {
+        if limit == 0 || total <= limit {
+            let mut out = vec![0; total];
+            if decode_in_order(p, &frames, &mut out) {
+                return Ok(out);
+            }
+        }
     }
 
+    // a size that is not declared, or a problem, which this loop reports
+    decode_serial(p, limit)
+}
+
+/// The frames one after another into a buffer that grows.
+fn decode_serial(p: &[u8], limit: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
     let mut at = 0usize;
     while at < p.len() {
         if p.len() - at < 4 {
@@ -1159,9 +1090,10 @@ pub fn zstd_decompress(p: &[u8], limit: usize) -> Result<Vec<u8>> {
         if magic != MAGIC {
             return Err(corrupt("not a zstd frame"));
         }
-        at = decode_frame(p, at + 4, limit, &mut out)?;
+        (at, pos) = decode_frame(p, at + 4, limit, &mut out, pos)?;
     }
 
+    out.truncate(pos);
     Ok(out)
 }
 
@@ -1186,5 +1118,59 @@ mod tests {
             0x01, 0x00, 0x00, 0x00,
         ];
         assert!(zstd_decompress(&p, 0).is_err());
+    }
+
+    /// Damaged streams: no panic, and the decoder that fills an exact slice
+    /// agrees with the one that has room to spare.
+    #[test]
+    fn damaged_streams_agree() {
+        let mut x = 88172645463325252u64;
+        let mut rand = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut data: Vec<u8> = Vec::new();
+        while data.len() < 9000 {
+            let period = 1 + (rand() % 40) as usize;
+            let from = data.len().saturating_sub(period);
+            for k in 0..(rand() % 300) as usize {
+                let b = data.get(from + k).copied().unwrap_or(rand() as u8);
+                data.push(if rand() % 50 == 0 { rand() as u8 } else { b });
+            }
+        }
+        for level in [1, 3, 5, 9] {
+            let z = crate::zstd::zstd_compress(&data, level);
+            assert_eq!(zstd_decompress(&z, 0).unwrap(), data);
+            assert_eq!(decode_serial(&z, 0).unwrap(), data);
+            let (mut good, mut bad) = (0, 0);
+            for _ in 0..3000 {
+                let mut m = z.clone();
+                for _ in 0..1 + rand() % 2 {
+                    let at = 4 + (rand() as usize) % (m.len() - 4);
+                    m[at] ^= 1 << (rand() % 8);
+                }
+                let Some((frames, total)) = frames_of(&m) else {
+                    continue;
+                };
+                if total > 1 << 20 {
+                    continue;
+                }
+                let mut out = vec![0; total];
+                let ok = decode_in_order(&m, &frames, &mut out);
+                match decode_serial(&m, 0) {
+                    Ok(v) => {
+                        assert!(ok && v == out);
+                        good += 1;
+                    }
+                    Err(_) => {
+                        assert!(!ok);
+                        bad += 1;
+                    }
+                }
+            }
+            assert!(good + bad > 1000);
+        }
     }
 }

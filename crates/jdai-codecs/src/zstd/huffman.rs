@@ -5,17 +5,21 @@
 //! table from weights, the tree description reader (direct or FSE-coded),
 //! single-stream and four-stream decoding.
 
-use super::bits::{highbit32, BackReader};
+use super::bits::{highbit32, rd64, BackReader};
 use super::fse::read_fse;
 use crate::Result;
 
-/// The decoding table: `entry[v]` is `symbol | nbits << 8`, indexed by the
+/// The most entries a table has: codes are at most 11 bits long.
+const ENTRIES: usize = 1 << 11;
+
+/// The decoding table: `entry[v]` is `nbits | symbol << 8`, indexed by the
 /// next `maxbits` bits of the stream.
 #[derive(Clone, Default)]
 pub struct HufTable {
     /// The longest code's length.
     pub maxbits: i32,
-    /// `entry[v]` is `symbol | nbits << 8`, indexed by the next `maxbits` bits.
+    /// `entry[v]` is `nbits | symbol << 8`, indexed by the next `maxbits`
+    /// bits; always 2048 long, so that a masked index needs no check.
     pub entry: Vec<u16>,
 }
 
@@ -57,7 +61,7 @@ pub fn build_huf(w_in: &[i32]) -> Result<HufTable> {
 
     let mut h = HufTable {
         maxbits,
-        entry: vec![0u16; 1usize << maxbits],
+        entry: vec![0u16; ENTRIES],
     };
     let mut pos = 0u32;
 
@@ -67,9 +71,8 @@ pub fn build_huf(w_in: &[i32]) -> Result<HufTable> {
                 continue;
             }
             let span = 1u32 << (weight - 1);
-            for k in 0..span {
-                h.entry[(pos + k) as usize] = s as u16 | ((maxbits + 1 - weight) as u16) << 8;
-            }
+            let e = (maxbits + 1 - weight) as u16 | (s as u16) << 8;
+            h.entry[pos as usize..(pos + span) as usize].fill(e);
             pos += span;
         }
     }
@@ -159,8 +162,8 @@ pub fn huf_symbol(h: &HufTable, br: &mut BackReader) -> Result<u8> {
         br.peek(mb)
     };
     let e = h.entry[v as usize];
-    br.set_used(used + (e >> 8) as u32);
-    Ok(e as u8)
+    br.set_used(used + (e & 255) as u32);
+    Ok((e >> 8) as u8)
 }
 
 fn huf_check(br: &BackReader) -> Result<()> {
@@ -204,26 +207,65 @@ pub fn huf_four(
     ];
     let last = total - 3 * seg;
     let both = std::cmp::min(seg, last);
-    let mb = h.maxbits as u32;
-    let sh = 64 - mb;
+    let sh = 64 - h.maxbits as u32;
     let mut k = 0usize;
 
     // Fast path: each stream is at least 8 bytes past its start, so a reload
     // leaves fewer than 8 bits used and five symbols of at most 11 bits fit
-    // in the box.
-    while k + 5 <= both && r.iter().all(|x| x.far(8)) {
-        for x in r.iter_mut() {
-            x.reload_fast();
-        }
-        for j in 0..5 {
-            for (i, br) in r.iter_mut().enumerate() {
-                let (b, used) = br.box_and_used();
-                let e = h.entry[((b << used) >> sh) as usize];
-                br.set_box_and_used(b, used + (e >> 8) as u32);
-                out[i * seg + k + j] = e as u8;
+    // in the box. The boxes are shifted as their bits are used; a 1 put in
+    // the lowest bit (never one of the 62 bits looked at) moves along and
+    // tells at the next reload how many were used.
+    if let Some(te) = h.entry.first_chunk::<ENTRIES>() {
+        let (s0, s1, s2, s3) = (r[0].bytes(), r[1].bytes(), r[2].bytes(), r[3].bytes());
+        let ((mut q0, mut u0), (mut q1, mut u1)) = (r[0].place(), r[1].place());
+        let ((mut q2, mut u2), (mut q3, mut u3)) = (r[2].place(), r[3].place());
+        let (o0, rest) = out.split_at_mut(seg);
+        let (o1, rest) = rest.split_at_mut(seg);
+        let (o2, o3) = rest.split_at_mut(seg);
+        let open = |s: &[u8], q: &mut usize, u: u32| -> u64 {
+            *q -= (u >> 3) as usize;
+            (rd64(s, *q) | 1) << (u & 7)
+        };
+        let symbol = |b: &mut u64| -> u8 {
+            let e = te[(*b >> (sh & 63)) as usize & (ENTRIES - 1)];
+            *b <<= e & 63;
+            (e >> 8) as u8
+        };
+        let runs = o0[..both]
+            .as_chunks_mut::<5>()
+            .0
+            .iter_mut()
+            .zip(o1[..both].as_chunks_mut::<5>().0)
+            .zip(o2[..both].as_chunks_mut::<5>().0)
+            .zip(o3[..both].as_chunks_mut::<5>().0);
+
+        for (((c0, c1), c2), c3) in runs {
+            if q0 < 8 || q1 < 8 || q2 < 8 || q3 < 8 {
+                break;
             }
+            let mut b0 = open(s0, &mut q0, u0);
+            let mut b1 = open(s1, &mut q1, u1);
+            let mut b2 = open(s2, &mut q2, u2);
+            let mut b3 = open(s3, &mut q3, u3);
+            for j in 0..5 {
+                c0[j] = symbol(&mut b0);
+                c1[j] = symbol(&mut b1);
+                c2[j] = symbol(&mut b2);
+                c3[j] = symbol(&mut b3);
+            }
+            u0 = b0.trailing_zeros();
+            u1 = b1.trailing_zeros();
+            u2 = b2.trailing_zeros();
+            u3 = b3.trailing_zeros();
+            k += 5;
         }
-        k += 5;
+
+        if k > 0 {
+            r[0].jump(q0, u0);
+            r[1].jump(q1, u1);
+            r[2].jump(q2, u2);
+            r[3].jump(q3, u3);
+        }
     }
 
     while k < both {

@@ -144,11 +144,24 @@ impl<'a> BackReader<'a> {
         (self.box_, self.used)
     }
 
-    /// Set the window state after an unchecked read (fast paths only).
+    /// Where the window starts and how many of its bits are used.
     #[inline]
-    pub fn set_box_and_used(&mut self, box_: u64, used: u32) {
-        self.box_ = box_;
+    pub fn place(&self) -> (usize, u32) {
+        (self.ptr, self.used)
+    }
+
+    /// Put the window at `ptr` with `used` of its bits used (after a fast
+    /// loop that kept its own windows).
+    pub fn jump(&mut self, ptr: usize, used: u32) {
+        self.ptr = ptr;
         self.used = used;
+        self.box_ = rd64(self.start, ptr);
+    }
+
+    /// The stream's bytes.
+    #[inline]
+    pub fn bytes(&self) -> &'a [u8] {
+        self.start
     }
 
     /// Move the window back by whole bytes and reload it (the unchecked fast
