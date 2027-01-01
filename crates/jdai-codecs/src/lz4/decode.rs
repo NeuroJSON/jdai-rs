@@ -10,6 +10,7 @@
 //! would see.
 
 use super::{read16, MINMATCH};
+use crate::copies::{match_copy, wide_copy};
 
 /// `read_variable_length`: the variable-length literal or match length.
 /// Returns `None` on the `rvl_error` paths of the C original.
@@ -42,101 +43,6 @@ fn read_variable_length(
         if s != 255 {
             return Some(length);
         }
-    }
-}
-
-/// Copy a match of `len` bytes to `out[op..]` from `out[match_at..]`, in
-/// place. The C original (`LZ4_memcpy_using_offset`) copies eight bytes at a
-/// time, overshooting the end by up to seven into the buffer's slack; here the
-/// buffer may be exactly the decoded size (the reader decodes straight into
-/// it), so the eight-byte copies stay in bounds and the odd tail goes a byte
-/// at a time. An offset of one, two or four repeats a short pattern: the
-/// pattern is built once into a local and copied eight bytes at a time, which
-/// is what makes a long run of one byte (a field of zeros, say) decode fast
-/// instead of a byte at a time.
-#[inline]
-fn copy_match_inplace(out: &mut [u8], op: usize, match_at: usize, len: usize, offset: usize) {
-    let cpy = op + len;
-
-    // A pattern of one, two or four bytes, repeated to sixteen. Sixteen (not
-    // eight) so a long run of one byte — a field of zeros — copies in half the
-    // iterations. The C original's `LZ4_memcpy_using_offset` switches on
-    // exactly these three offsets (three falls through to the base copy below,
-    // which does not need a period that divides the chunk).
-    if offset == 1 || offset == 2 || offset == 4 {
-        let mut v = [0u8; 16];
-
-        for k in 0..16 {
-            v[k] = out[match_at + (k % offset)];
-        }
-
-        let mut d = op;
-
-        while d + 16 <= cpy {
-            out[d..d + 16].copy_from_slice(&v);
-            d += 16;
-        }
-
-        while d < cpy {
-            out[d] = v[(d - op) % offset];
-            d += 1;
-        }
-
-        return;
-    }
-
-    // An offset under eight that is not one of the pattern offsets above
-    // (three, five, six, seven): the match overlaps itself within any word, so
-    // copy a byte at a time — the source chases the destination by the offset
-    // and each byte sees the one the match needs. Rare, and correctness first.
-    if offset < 8 {
-        let mut d = op;
-        let mut s = match_at;
-        while d < cpy {
-            out[d] = out[s];
-            d += 1;
-            s += 1;
-        }
-        return;
-    }
-
-    // Eight bytes at a time, reading each chunk into a local first so the copy
-    // stays well-defined; the offset is at least eight, so the source never
-    // overlaps the chunk being written and the local is a formality.
-    let mut d = op;
-    let mut s = match_at;
-
-    while d + 8 <= cpy {
-        let mut chunk = [0u8; 8];
-        chunk.copy_from_slice(&out[s..s + 8]);
-        out[d..d + 8].copy_from_slice(&chunk);
-        d += 8;
-        s += 8;
-    }
-
-    while d < cpy {
-        out[d] = out[s];
-        d += 1;
-        s += 1;
-    }
-}
-
-/// Copy literals with `LZ4_wildCopy8` semantics: eight bytes at a time from
-/// the input into the output. The two buffers never overlap here.
-#[inline]
-fn wild_copy8(out: &mut [u8], op: usize, src: &[u8], at: usize, len: usize) {
-    let cpy = op + len;
-    let mut d = op;
-    let mut s = at;
-    while d + 8 <= cpy {
-        out[d..d + 8].copy_from_slice(&src[s..s + 8]);
-        d += 8;
-        s += 8;
-    }
-    while d < cpy {
-        out[d] = src[s];
-        d += 1;
-        s += 1;
     }
 }
 
@@ -215,11 +121,9 @@ pub(crate) fn decode_block(src: &[u8], dst: &mut [u8]) -> Option<usize> {
                     op += length;
                 }
             } else if iend >= 17 && ip <= iend - 17 {
-                // Literals are at most 14 bytes; copy a 16-byte stripe. The
-                // C original copies sixteen and lets the extra bytes be
-                // overwritten; copying only what is needed is equivalent.
-                let n = length.min(16);
-                dst[op..op + n].copy_from_slice(&src[ip..ip + n]);
+                // Literals are at most 14 bytes; copy a 16-byte stripe and let
+                // the extra bytes be overwritten.
+                wide_copy(&mut dst[op..], &src[ip..], length);
                 ip += length;
                 op += length;
             } else {
@@ -253,9 +157,8 @@ pub(crate) fn decode_block(src: &[u8], dst: &mut [u8]) -> Option<usize> {
                 ip = lip;
                 length += addl + MINMATCH;
                 if op + length >= oend - 64 {
-                    let (nip, nop) = safe_match_copy(
-                        src, dst, ip, op, length, match_at, offset, iend, oend, true,
-                    )?;
+                    let (nip, nop) =
+                        safe_match_copy(src, dst, ip, op, length, offset, iend, oend, true)?;
                     ip = nip;
                     op = nop;
                     if op >= oend {
@@ -266,9 +169,8 @@ pub(crate) fn decode_block(src: &[u8], dst: &mut [u8]) -> Option<usize> {
             } else {
                 length += MINMATCH;
                 if op + length >= oend - 64 {
-                    let (nip, nop) = safe_match_copy(
-                        src, dst, ip, op, length, match_at, offset, iend, oend, true,
-                    )?;
+                    let (nip, nop) =
+                        safe_match_copy(src, dst, ip, op, length, offset, iend, oend, true)?;
                     ip = nip;
                     op = nop;
                     if op >= oend {
@@ -282,6 +184,11 @@ pub(crate) fn decode_block(src: &[u8], dst: &mut [u8]) -> Option<usize> {
                 // copies happen one after another, so a later chunk sees an
                 // earlier one's output when the match overlaps itself (the
                 // C original's sequential `LZ4_memcpy` calls do the same).
+                if offset >= 18 {
+                    dst.copy_within(match_at..match_at + 18, op);
+                    op += length;
+                    continue;
+                }
                 if offset >= 8 && match_at + 18 <= oend {
                     let c0: [u8; 8] = dst[match_at..match_at + 8].try_into().unwrap();
                     dst[op..op + 8].copy_from_slice(&c0);
@@ -299,7 +206,7 @@ pub(crate) fn decode_block(src: &[u8], dst: &mut [u8]) -> Option<usize> {
             if cpy > oend {
                 return None;
             }
-            copy_match_inplace(dst, op, match_at, length, offset);
+            match_copy(dst, op, length, offset);
             op = cpy;
         }
     }
@@ -321,8 +228,7 @@ pub(crate) fn decode_block(src: &[u8], dst: &mut [u8]) -> Option<usize> {
 
         // Two-stage shortcut for the most common case.
         if length != 15 && ip < shortiend && shortoend.is_some_and(|e| op <= e) {
-            let n = length.min(16);
-            dst[op..op + n].copy_from_slice(&src[ip..ip + n]);
+            wide_copy(&mut dst[op..], &src[ip..], length);
             op += length;
             ip += length;
 
@@ -354,9 +260,7 @@ pub(crate) fn decode_block(src: &[u8], dst: &mut [u8]) -> Option<usize> {
 
             // The second stage did not work out; the info is ready, so run
             // the match copy from here.
-            let (nip, nop) = safe_match_copy(
-                src, dst, ip, op, length, match_at, offset, iend, oend, false,
-            )?;
+            let (nip, nop) = safe_match_copy(src, dst, ip, op, length, offset, iend, oend, false)?;
             ip = nip;
             op = nop;
             continue;
@@ -390,7 +294,7 @@ pub(crate) fn decode_block(src: &[u8], dst: &mut [u8]) -> Option<usize> {
             done = true;
             continue;
         } else {
-            wild_copy8(dst, op, src, ip, length);
+            dst[op..cpy].copy_from_slice(&src[ip..ip + length]);
             ip += length;
             op = cpy;
         }
@@ -413,13 +317,10 @@ pub(crate) fn decode_block(src: &[u8], dst: &mut [u8]) -> Option<usize> {
         if offset == 0 || offset > op {
             return None;
         }
-        let match_at = op - offset;
 
         // Get the match length.
         length = (token & 15) as usize;
-        let (nip, nop) = safe_match_copy(
-            src, dst, ip, op, length, match_at, offset, iend, oend, false,
-        )?;
+        let (nip, nop) = safe_match_copy(src, dst, ip, op, length, offset, iend, oend, false)?;
         ip = nip;
         op = nop;
     }
@@ -449,7 +350,7 @@ fn safe_literal_copy(
         dst[op..cpy].copy_from_slice(&src[ip..ip + length]);
         Some((iend, cpy, true))
     } else {
-        wild_copy8(dst, op, src, ip, length);
+        dst[op..cpy].copy_from_slice(&src[ip..ip + length]);
         Some((ip + length, cpy, false))
     }
 }
@@ -470,7 +371,6 @@ fn safe_match_copy(
     mut ip: usize,
     op: usize,
     mut length: usize,
-    match_at: usize,
     offset: usize,
     iend: usize,
     oend: usize,
@@ -490,7 +390,7 @@ fn safe_match_copy(
     if cpy > oend {
         return None;
     }
-    copy_match_inplace(dst, op, match_at, length, offset);
+    match_copy(dst, op, length, offset);
     Some((ip, cpy))
 }
 

@@ -40,6 +40,7 @@ pub mod xz;
 pub mod zmat;
 pub mod zstd;
 
+mod copies;
 mod deflate;
 pub use deflate::{deflate_raw, inflate_raw, inflate_raw_consumed};
 pub use lz4::{lz4_compress, lz4_decompress, lz4_decompress_into};
